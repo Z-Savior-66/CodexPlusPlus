@@ -50,33 +50,32 @@ fn github_payload_selects_platform_installer() {
 }
 
 #[test]
-fn latest_json_payload_selects_platform_installer_without_github_api_shape() {
+fn fork_manifest_selects_windows_installer_over_portable_zip() {
+    let release_url = "https://github.com/Z-Savior-66/CodexPlusPlus/releases/tag/v2.8.1";
+    let installer_name = "CodexPlusPlus-2.8.1-windows-x64-setup.exe";
+    let download_base = "https://github.com/Z-Savior-66/CodexPlusPlus/releases/download/v2.8.1";
+    let installer_url = format!("{download_base}/{installer_name}");
     let release = release_from_latest_json_payload(&json!({
-        "version": "v1.1.6",
-        "url": "https://github.com/BigPizzaV3/CodexPlusPlus/releases/tag/v1.1.6",
+        "version": "v2.8.1",
+        "url": release_url,
         "body": "静态更新描述",
         "assets": [
-            {"name": "source.zip", "url": "https://example.test/source.zip"},
-            {"name": "CodexPlusPlus-1.1.6-windows-x64-setup.exe", "url": "https://example.test/setup.exe"},
-            {"name": "CodexPlusPlus-1.1.6-macos-x64.dmg", "url": "https://example.test/app.dmg"}
+            {"name": "CodexPlusPlus-2.8.1-windows-x64.zip", "url": format!("{download_base}/CodexPlusPlus-2.8.1-windows-x64.zip")},
+            {"name": installer_name, "url": installer_url},
+            {"name": "SHA256SUMS.txt", "url": format!("{download_base}/SHA256SUMS.txt")}
         ]
     }))
     .unwrap();
 
-    assert_eq!(release.version, "v1.1.6");
+    assert_eq!(release.version, "v2.8.1");
+    assert_eq!(release.url, release_url);
     assert_eq!(release.body, "静态更新描述");
     if cfg!(windows) {
-        assert_eq!(
-            release.asset_name.as_deref(),
-            Some("CodexPlusPlus-1.1.6-windows-x64-setup.exe")
-        );
-    } else if cfg!(target_os = "macos") {
-        assert_eq!(
-            release.asset_name.as_deref(),
-            Some("CodexPlusPlus-1.1.6-macos-x64.dmg")
-        );
+        assert_eq!(release.asset_name.as_deref(), Some(installer_name));
+        assert_eq!(release.asset_url.as_deref(), Some(installer_url.as_str()));
     } else {
         assert_eq!(release.asset_name.as_deref(), None);
+        assert_eq!(release.asset_url.as_deref(), None);
     }
 }
 
@@ -247,6 +246,32 @@ fn downloaded_installer_requires_complete_marker_with_matching_size() {
     std::fs::write(&path, b"abcdef").unwrap();
     std::fs::remove_file(dir.path().join("pkg.dmg.complete")).unwrap();
     assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_none());
+}
+
+#[test]
+fn downloaded_installer_does_not_reuse_same_name_from_another_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let upstream = Release {
+        version: "v2.8.1".to_string(),
+        url: String::new(),
+        body: String::new(),
+        asset_name: Some("CodexPlusPlus-2.8.1-windows-x64-setup.exe".to_string()),
+        asset_url: Some("https://upstream.example.test/setup.exe".to_string()),
+    };
+    let fork = Release {
+        asset_url: Some("https://fork.example.test/setup.exe".to_string()),
+        ..upstream.clone()
+    };
+
+    let path = download_asset_to(&upstream, b"abcdef", dir.path()).unwrap();
+    assert!(codex_plus_core::update::downloaded_installer(&fork, dir.path()).is_none());
+
+    // 旧标记只有字节数，无法证明来自哪个更新源。
+    std::fs::write(path.with_extension("exe.complete"), "6").unwrap();
+    assert!(codex_plus_core::update::downloaded_installer(&fork, dir.path()).is_none());
+
+    assert_eq!(download_asset_to(&fork, b"ghijkl", dir.path()).unwrap(), path);
+    assert_eq!(codex_plus_core::update::downloaded_installer(&fork, dir.path()), Some((path, 6)));
 }
 
 #[test]
