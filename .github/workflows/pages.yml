@@ -20,6 +20,8 @@ concurrency:
 
 jobs:
   deploy:
+    # 未启用 Pages 的仓库不需要部署网站。
+    if: ${{ github.event.repository.has_pages }}
     runs-on: ubuntu-latest
     environment:
       name: github-pages

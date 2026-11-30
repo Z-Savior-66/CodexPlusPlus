@@ -32,6 +32,7 @@ async function reference(page, wall, fitMode, opacity) {
   }, {wall,fitMode,opacity});
   await page.waitForTimeout(50);
 }
+// 固定测试图标边缘的栅格化，避免合成层改变抗锯齿后干扰壁纸像素比较。
 const fixture = (theme, photo, gif, zoom = 1) => `<!doctype html><html><head><style>
   html,body{margin:0;width:100%;height:100%;overflow:hidden;color:${theme==="dark"?"#eee":"#171717"};background:${theme==="dark"?"#181818":"#fafafa"};font:14px Arial}
   *{box-sizing:border-box}#shell{zoom:${zoom};height:100vh}nav{width:15%;height:100%;background:${theme==="dark"?"#343434":"#ededed"};float:left}
@@ -44,7 +45,7 @@ const fixture = (theme, photo, gif, zoom = 1) => `<!doctype html><html><head><st
   #preview{display:none;position:fixed;inset:0;background:#242424ee;z-index:99}#preview img{width:200px;height:200px;margin:20px}
   </style></head><body><div id="shell"><nav>Navigation<br><button>Native menu</button><div class="translucent">Tree capsules</div></nav>
   <main><button id="menu" role="menuitem">Application</button><button id="model">Model selection</button><button>Summary</button>
-  <h3>Ordinary text and <svg width="20" height="20"><circle cx="10" cy="10" r="8" fill="#62c879"/></svg> icons</h3>
+  <h3>Ordinary text and <svg width="20" height="20" shape-rendering="crispEdges"><circle cx="10" cy="10" r="8" fill="#62c879"/></svg> icons</h3>
   <div id="unknown">Unknown component with custom paint</div><div class="translucent"><input value="Input field"><textarea>Composer</textarea></div>
   <div id="thread"><div id="pictures"><div id="attachment"><img id="photo" class="media" src="${photo}"><button id="remove">X</button></div><img id="gif" class="media" src="${gif}">
   <canvas id="canvas" class="media" width="64" height="64"></canvas><video id="video" class="media" autoplay muted playsinline></video></div><div id="tail"></div></div>
