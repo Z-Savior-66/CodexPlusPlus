@@ -200,8 +200,8 @@ jobs:
     # PR / 推送 main 只做 cargo check：Windows、Linux 编不到 macOS 专属代码（录屏、objc 等），
     # 双架构通用包（ad-hoc 签名）只在手动触发此工作流时构建，用于测试。
     name: macOS DMG (universal)
-    # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
-    runs-on: macos-15
+    # 普通检查用 Intel runner 避开 ARM64 runner 的排队，手动打包仍在 ARM64 runner 上构建。
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'macos-15' || 'macos-15-intel' }}
     env:
       # 与 Info.plist 的 LSMinimumSystemVersion 一致，不随 runner 的 SDK 抬高 C 依赖的最低系统版本。
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -250,7 +250,7 @@ jobs:
 
       - name: Check macOS build
         if: github.event_name != 'workflow_dispatch'
-        run: cargo check --workspace --all-targets
+        run: cargo check --workspace --all-targets --target aarch64-apple-darwin
 
       - name: Build universal macOS DMG
         if: github.event_name == 'workflow_dispatch'
