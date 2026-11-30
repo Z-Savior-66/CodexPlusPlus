@@ -18,6 +18,7 @@ import { readFile } from "node:fs/promises";
  */
 
 const SHARD_URL = new URL("../../../assets/inject/renderer-inject/34-statsig-overrides.js", import.meta.url);
+const NATIVE_HINTS_URL = new URL("../../../assets/inject/native-file-change-hints.js", import.meta.url);
 
 type ValueObject = {
   name: string;
@@ -34,6 +35,8 @@ type GateObject = {
   ruleID: string;
   __evaluation: { value: boolean };
 };
+
+type GateAdapter = { getGateOverride(gate: GateObject): GateObject | undefined };
 
 function valueObject(name: string, value: Record<string, unknown>, extra: Partial<ValueObject> = {}): ValueObject {
   return {
@@ -84,6 +87,12 @@ function fakeClient(
     emitted,
     loadingStatus: "Ready",
     _memoCache: { stale: true } as Record<string, unknown>,
+    overrideAdapter: undefined as GateAdapter | undefined,
+    _setStatus(status: string) {
+      this.loadingStatus = status;
+      this._memoCache = {};
+      this.$emt({ name: "values_updated", status, values: this.getContext().values });
+    },
     $emt(event: { name: string; status: string; values: unknown }) {
       emitted.push(event);
     },
@@ -92,7 +101,8 @@ function fakeClient(
     },
     getFeatureGate(name: string) {
       gateCalls.push(name);
-      return gateObjects.get(name) ?? { name, value: false, details: { reason: "Unrecognized" }, ruleID: "", __evaluation: { value: false } };
+      const gate = gateObjects.get(name) ?? { name, value: false, details: { reason: "Unrecognized" }, ruleID: "", __evaluation: { value: false } };
+      return this.overrideAdapter?.getGateOverride(gate) ?? gate;
     },
     checkGate(name: string) {
       return this.getFeatureGate(name).value;
@@ -166,7 +176,7 @@ async function runtime(
     __CODEX_PLUS_STATSIG_OVERRIDES__: overridesConfig(settings.configEnabled ?? settings.enabled),
     __codexPlusStatsigRecording: settings.recording === true,
   };
-  const backend: { codexAppStatsigGateOverrides?: Record<string, unknown> } = { codexAppStatsigGateOverrides: settings.gateOverrides };
+  const backend = { codexAppStatsigGateOverrides: settings.gateOverrides };
   const api = new Function(
     "window",
     "codexPlusBackendSettingsLoaded",
@@ -190,6 +200,73 @@ async function runtime(
   };
   return { ...api, window, settings, backend };
 }
+
+async function nativeHintsRuntime(client: ReturnType<typeof fakeClient>) {
+  const source = await readFile(NATIVE_HINTS_URL, "utf8");
+  const page = { __STATSIG__: { firstInstance: client } };
+  const sync = new Function("globalThis", `return (${source});`)(page) as (enabled: boolean) => void;
+  return { page, sync };
+}
+
+it("没有增强脚本和资源清单时仍能恢复文件变更提示，关闭后还原适配器", async () => {
+  const target = "codex-cot-turn-refactor";
+  const other = "1174206456";
+  const client = fakeClient({ [target]: true, [other]: false, "123": false });
+  const previous: GateAdapter = {
+    getGateOverride: (gate) => gate.name === "123" ? { ...gate, value: true } : undefined,
+  };
+  client.overrideAdapter = previous;
+  client.loadingStatus = "Loading";
+  const { sync } = await nativeHintsRuntime(client);
+  sync(true);
+  assert.equal(client.overrideAdapter, previous);
+
+  client.loadingStatus = "Ready";
+  sync(true);
+  sync(true);
+  assert.equal(client.checkGate(target), false);
+  assert.equal(client.getFeatureGate(target).details.reason, "LocalOverride");
+  assert.equal(client.gate(target)?.value, true);
+  assert.equal(client.checkGate(other), false);
+  assert.equal(client.checkGate("123"), true);
+  assert.equal(client.emitted.length, 1);
+
+  sync(false);
+  assert.equal(client.overrideAdapter, previous);
+  assert.equal(client.checkGate(target), true);
+  assert.equal(client.emitted.length, 2);
+});
+
+it("功能关闭、原值已关闭或客户端不存在目标开关时不接管", async () => {
+  const target = "codex-cot-turn-refactor";
+  for (const [enabled, native] of [[false, true], [true, false], [true, undefined]] as const) {
+    const client = fakeClient(native === undefined ? {} : { [target]: native });
+    const { sync } = await nativeHintsRuntime(client);
+    sync(enabled);
+    assert.equal(client.overrideAdapter, undefined);
+    assert.equal(client.checkGate(target), native ?? false);
+    assert.equal(client.emitted.length, 0);
+  }
+});
+
+it("客户端忽略适配器时回退，换成兼容实例后可重新应用", async () => {
+  const target = "codex-cot-turn-refactor";
+  const incompatible = fakeClient({ [target]: true });
+  incompatible.getFeatureGate = (name) => incompatible.gate(name)!;
+  const { page, sync } = await nativeHintsRuntime(incompatible);
+  sync(true);
+  sync(true);
+  assert.equal(incompatible.overrideAdapter, undefined);
+  assert.equal(incompatible.checkGate(target), true);
+  assert.equal(incompatible.emitted.length, 2, "仅尝试一次并通知还原");
+
+  const compatible = fakeClient({ [target]: true });
+  page.__STATSIG__.firstInstance = compatible;
+  sync(true);
+  assert.equal(compatible.checkGate(target), false);
+  sync(false);
+  assert.equal(compatible.checkGate(target), true);
+});
 
 it("开关打开时强制列出的闸门，checkGate 与 getFeatureGate 都能读到", async () => {
   const client = fakeClient({ "1174206456": false, "2120612410": false, "999": false });

@@ -1102,6 +1102,8 @@ pub struct BackendSettings {
         default = "default_auto_takeover_when_active"
     )]
     pub codex_app_auto_takeover_when_active: String,
+    #[serde(rename = "codexAppNativeFileChangeHints", default = "default_true")]
+    pub codex_app_native_file_change_hints: bool,
     #[serde(rename = "codexExtraArgs", default)]
     pub codex_extra_args: Vec<String>,
     #[serde(rename = "providerSyncEnabled", default)]
@@ -1553,6 +1555,7 @@ impl Default for BackendSettings {
             codex_app_path: String::new(),
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
+            codex_app_native_file_change_hints: true,
             codex_extra_args: Vec::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
@@ -2778,6 +2781,19 @@ impl SettingsStore {
         Ok(settings)
     }
 
+    pub(crate) fn native_file_change_hints_enabled(&self) -> anyhow::Result<bool> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Preference {
+            #[serde(default = "default_true")]
+            codex_app_native_file_change_hints: bool,
+        }
+        let Some(contents) = self.read_contents()? else {
+            return Ok(true);
+        };
+        Ok(serde_json::from_str::<Preference>(&contents)?.codex_app_native_file_change_hints)
+    }
+
     fn load_raw_object(&self) -> anyhow::Result<Map<String, Value>> {
         let contents = match self.read_contents()? {
             Some(contents) => contents,
@@ -2915,6 +2931,7 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
             Value::String(value.to_string()),
         );
     }
+    merge_bool_setting(target, source, "codexAppNativeFileChangeHints");
     if let Some(value) = source.get("codexExtraArgs").and_then(Value::as_array) {
         let args = value
             .iter()
@@ -6224,6 +6241,27 @@ experimental_bearer_token = "sk-existing""#
         let reloaded = store.load().unwrap();
         assert!(reloaded.codex_app_auto_takeover);
         assert_eq!(reloaded.codex_app_auto_takeover_when_active, "immediate");
+    }
+
+    #[test]
+    fn native_file_change_hints_are_opt_in_and_round_trip() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        assert!(BackendSettings::default().codex_app_native_file_change_hints);
+        assert!(store.native_file_change_hints_enabled().unwrap());
+        std::fs::write(&path, "{}").unwrap();
+        assert!(store.load().unwrap().codex_app_native_file_change_hints);
+        assert!(store.native_file_change_hints_enabled().unwrap());
+        for enabled in [false, true] {
+            store
+                .update(json!({ "codexAppNativeFileChangeHints": enabled }))
+                .unwrap();
+            let reloaded = store.load().unwrap();
+            assert_eq!(reloaded.codex_app_native_file_change_hints, enabled);
+            assert_eq!(store.native_file_change_hints_enabled().unwrap(), enabled);
+            assert!(!reloaded.codex_app_statsig_overrides);
+        }
     }
 
     #[test]

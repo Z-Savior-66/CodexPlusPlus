@@ -2514,6 +2514,73 @@ async fn degraded_packaged_launch_captures_identity_before_monitoring_and_keeps_
 }
 
 #[tokio::test]
+async fn file_change_hints_can_start_after_launch_with_enhancements_disabled() {
+    use tokio::io::AsyncReadExt;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let temp = tempfile::tempdir().unwrap();
+    let app_dir = temp.path().join("Codex.app");
+    std::fs::create_dir(&app_dir).unwrap();
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let settings = BackendSettings {
+        enhancements_enabled: false,
+        relay_profiles_enabled: false,
+        codex_app_native_file_change_hints: false,
+        ..BackendSettings::default()
+    };
+    let settings_path = temp.path().join("settings.json");
+    let store = codex_plus_core::settings::SettingsStore::new(settings_path.clone());
+    store.save(&settings).unwrap();
+    let mut hooks = FakeHooks::new(events.clone()).with_settings(settings);
+    hooks.native_file_change_hints_settings_path = Some(settings_path);
+    let handle = launch_and_inject_with_hooks(
+        LaunchOptions {
+            app_dir: Some(app_dir),
+            debug_port: listener.local_addr().unwrap().port(),
+            status_store: StatusStore::new(temp.path().join("latest-status.json")),
+            ..LaunchOptions::default()
+        },
+        &hooks,
+    )
+    .await
+    .unwrap();
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept())
+            .await
+            .is_err()
+    );
+
+    store
+        .update(serde_json::json!({ "codexAppNativeFileChangeHints": true }))
+        .unwrap();
+    let (mut connection, _) = tokio::time::timeout(std::time::Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let expected = b"GET /json/version ";
+    let mut request = [0; 18];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        connection.read_exact(&mut request),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(&request, expected);
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("inject:") || event.starts_with("start-helper:"))
+    );
+    handle.wait_for_codex_exit().await.unwrap();
+}
+
+#[tokio::test]
 async fn standalone_quota_unlock_disabled_does_not_connect_to_cdp() {
     let _state = crate::common::IsolatedTestState::new();
     let temp = tempfile::tempdir().unwrap();
@@ -2859,6 +2926,7 @@ struct FakeHooks {
     directory: Arc<tempfile::TempDir>,
     events: Arc<Mutex<Vec<String>>>,
     settings: BackendSettings,
+    native_file_change_hints_settings_path: Option<PathBuf>,
     launch_result: CodexLaunch,
     launch_error: Option<String>,
     inject_error: Option<String>,
@@ -2883,6 +2951,7 @@ impl FakeHooks {
             directory: Arc::new(tempfile::tempdir().unwrap()),
             events,
             settings: BackendSettings::default(),
+            native_file_change_hints_settings_path: None,
             launch_result: CodexLaunch::Process {
                 command: vec!["codex".to_string()],
                 wait_strategy: codex_plus_core::launcher::ProcessWaitStrategy::TrackedChild,
@@ -2995,6 +3064,10 @@ impl LaunchHooks for FakeHooks {
     async fn load_settings(&self) -> anyhow::Result<BackendSettings> {
         self.event("load-settings");
         Ok(self.settings.clone())
+    }
+
+    fn native_file_change_hints_settings_path(&self) -> Option<PathBuf> {
+        self.native_file_change_hints_settings_path.clone()
     }
 
     async fn start_native_browser_compatibility(&self, settings: &BackendSettings) {

@@ -551,6 +551,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 自动接管官方 App（与 Rust `codex_app_auto_takeover` 对应）。 */
   codexAppAutoTakeover: boolean;
   codexAppAutoTakeoverWhenActive: string;
+  codexAppNativeFileChangeHints: boolean;
   claudeAppExtensions?: boolean;
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
@@ -1650,6 +1651,7 @@ const defaultSettings: BackendSettings = {
   codexAppPath: "",
   codexAppAutoTakeover: false,
   codexAppAutoTakeoverWhenActive: "defer",
+  codexAppNativeFileChangeHints: true,
   claudeDesktopLocal: { enabled: false, model: "", localization: true, voiceInput: true, computerUse: false, backgroundMode: false },
   codexExtraArgs: [],
   dictation: defaultDictationSettings(),
@@ -5578,13 +5580,18 @@ export function App() {
             // 设置与安装维护合在一页：左侧分类目录，右侧限宽列表。
             <div className="settings-page codex-settings-page">
               <div className="sectioned-body">
-                {/* 常用的在上：应用与入口、开机启动、自动接管；额外启动参数和手动启动收进最后的「高级」。 */}
+                {/* 额外启动参数和手动启动收进最后的「高级」。 */}
                 <MaintenanceScreen
                   overview={overview}
                   launchPending={launchPending}
                   watcher={watcher}
                   autoTakeover={autoTakeover}
                   settings={settings}
+                  nativeFileChangeHints={settingsForm.codexAppNativeFileChangeHints}
+                  onNativeFileChangeHintsChange={(enabled) => setSettingsForm((form) => ({
+                    ...form,
+                    codexAppNativeFileChangeHints: enabled,
+                  }))}
                   launchForm={launchForm}
                   onLaunchFormChange={setLaunchForm}
                   actions={actions}
@@ -11032,6 +11039,8 @@ function MaintenanceScreen({
   watcher,
   autoTakeover,
   settings,
+  nativeFileChangeHints,
+  onNativeFileChangeHintsChange,
   launchForm,
   onLaunchFormChange,
   actions,
@@ -11042,6 +11051,8 @@ function MaintenanceScreen({
   watcher: WatcherResult | null;
   autoTakeover: AutoTakeoverResult | null;
   settings: SettingsResult | null;
+  nativeFileChangeHints: boolean;
+  onNativeFileChangeHintsChange: (enabled: boolean) => void;
   launchForm: { appPath: string; debugPort: string; helperPort: string };
   onLaunchFormChange: (next: { appPath: string; debugPort: string; helperPort: string }) => void;
   actions: Actions;
@@ -11182,6 +11193,23 @@ function MaintenanceScreen({
               </Menu>
             </CxRow>
           ) : null}
+        </CxCard>
+      </CxSection>
+      <CxSection id="codex-settings-chat" title={t("聊天界面")}>
+        <CxCard className="cx-set-switches">
+          <label className="switch-row">
+            <input
+              checked={nativeFileChangeHints}
+              disabled={!settings}
+              onChange={(event) => onNativeFileChangeHintsChange(event.currentTarget.checked)}
+              type="checkbox"
+            />
+            <span>
+              <strong>{t("恢复原生文件变更提示")}</strong>
+              <small>{t("恢复输入框上方的变更统计，回复下方带「撤销／审核」的文件卡片")}</small>
+            </span>
+            <ToggleVisual />
+          </label>
         </CxCard>
       </CxSection>
       <CxSection id="codex-settings-manual-launch" title={t("高级")}>
@@ -15406,6 +15434,7 @@ function codexSettingsSections() {
     { id: "codex-settings-check", label: t("应用与入口") },
     { id: "codex-settings-startup", label: t("开机启动") },
     { id: "codex-settings-takeover", label: t("自动接管") },
+    { id: "codex-settings-chat", label: t("聊天界面") },
     // 额外启动参数和手动启动都在「高级」里。
     { id: "codex-settings-manual-launch", label: t("高级") },
   ];
@@ -16965,7 +16994,7 @@ function settingsNavEntries(focus: AgentFocus, codexAvailable: boolean): Setting
     { key: "update", label: t("版本与更新"), icon: Download, route: "settings", sections: ["app-settings-update"], group: "app", keywords: "update version 更新 版本" },
     { key: "logs", label: t("日志与诊断"), icon: ScrollText, route: "settings", sections: ["app-settings-logs", "app-settings-diagnostics"], group: "app", keywords: "logs diagnostics 日志 诊断" },
     { key: "about", label: t("关于"), icon: Info, route: "settings", sections: ["app-settings-about"], group: "app", keywords: "about github 关于" },
-    { key: "codex", label: "Codex", icon: AppWindow, route: "agentSettings", group: "agent", keywords: "codex launch args takeover 启动参数 接管 维护 修复" },
+    { key: "codex", label: "Codex", icon: AppWindow, route: "agentSettings", group: "agent", keywords: "codex launch args takeover file changes diff 启动参数 接管 维护 修复 文件变更 提示" },
     { key: "gateway", label: t("网关"), icon: SlidersHorizontal, route: "gatewaySettings", group: "agent", keywords: "gateway port key 网关 端口 监听" },
     { key: "cache", label: t("缓存清理"), icon: Trash2, route: "agentCache", group: "tools", keywords: "cache clean 缓存 清理" },
     { key: "computerUse", label: "Computer Use", icon: MousePointerClick, route: "computerUse", group: "beta", keywords: "computer use mcp" },

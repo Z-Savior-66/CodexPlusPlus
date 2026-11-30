@@ -74,6 +74,7 @@ pub mod native_auth;
 pub mod native_browser;
 pub mod native_browser_connection;
 pub(crate) mod native_fast;
+mod native_file_change_hints;
 pub(crate) mod native_predictions;
 pub mod native_thread_goal;
 pub mod official_login;
