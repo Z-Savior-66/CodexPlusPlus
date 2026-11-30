@@ -8,9 +8,9 @@ use serde_json::{Value, json};
 #[cfg(any(target_os = "macos", test))]
 pub mod macos;
 
-pub const DEFAULT_REPOSITORY: &str = "BigPizzaV3/CodexPlusPlus";
+pub const DEFAULT_REPOSITORY: &str = "Z-Savior-66/CodexPlusPlus";
 pub const DEFAULT_LATEST_JSON_URL: &str =
-    "https://github.com/BigPizzaV3/CodexPlusPlus/releases/latest/download/latest.json";
+    "https://github.com/Z-Savior-66/CodexPlusPlus/releases/latest/download/latest.json";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -304,8 +304,7 @@ where
     Ok(path)
 }
 
-/// 下载完成的标记文件：安装包旁边的 `<安装包>.complete`，内容是安装包字节数。
-/// 只有标记在、且字节数和安装包一致，才算下好了（下到一半退出、或文件被改过都不算）。
+/// 下载完成的标记记录字节数和下载地址，避免切换更新源后复用同名安装包。
 fn completion_marker(path: &Path) -> PathBuf {
     let mut name = path.file_name().map(|name| name.to_os_string()).unwrap_or_default();
     name.push(".complete");
@@ -315,8 +314,14 @@ fn completion_marker(path: &Path) -> PathBuf {
 /// 这个版本的安装包是否已经完整下载：返回路径和字节数。
 pub fn downloaded_installer(release: &Release, download_dir: &Path) -> Option<(PathBuf, u64)> {
     let name = release.asset_name.as_ref()?;
+    let expected_url = release.asset_url.as_deref()?;
     let path = download_dir.join(safe_asset_name(name).ok()?);
-    let expected: u64 = std::fs::read_to_string(completion_marker(&path)).ok()?.trim().parse().ok()?;
+    let marker = std::fs::read_to_string(completion_marker(&path)).ok()?;
+    let (size, url) = marker.split_once('\n')?;
+    if url != expected_url {
+        return None;
+    }
+    let expected: u64 = size.parse().ok()?;
     let actual = std::fs::metadata(&path).ok()?.len();
     (expected > 0 && expected == actual).then_some((path, actual))
 }
@@ -503,7 +508,9 @@ pub fn download_asset_to(
     let partial = path.with_file_name(partial_name);
     std::fs::write(&partial, bytes)?;
     std::fs::rename(&partial, &path)?;
-    std::fs::write(&marker, bytes.len().to_string())?;
+    if let Some(url) = &release.asset_url {
+        std::fs::write(&marker, format!("{}\n{url}", bytes.len()))?;
+    }
     // 历史安装包会一直留在 updates/ 里占磁盘（#2544）：每次下载成功后只保留
     // 最近 `UPDATE_KEEP_INSTALLERS` 个安装包（含本次），其余删除。清理失败
     // 不影响本次更新。
