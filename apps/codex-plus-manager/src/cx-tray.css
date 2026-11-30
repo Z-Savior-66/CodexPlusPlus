@@ -110,9 +110,13 @@
 
 .tray-panel .tp-body .tp-button {
   border: 1px solid hsl(var(--border));
-  border-radius: 8px;
   background: transparent;
   color: hsl(var(--foreground) / 0.9);
+}
+
+.tray-panel .tp-body .tp-button,
+.tray-panel .tp-body .tp-codex-actions > .tp-button[data-variant="primary"] {
+  border-radius: 8px;
 }
 
 .tray-panel .tp-body .tp-button:hover:not(:disabled) {
