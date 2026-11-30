@@ -198,7 +198,7 @@ jobs:
 
   macos-dmg:
     # PR / 推送 main 只做 cargo check：Windows、Linux 编不到 macOS 专属代码（录屏、objc 等），
-    # 这里是唯一的编译检查。双架构通用包（ad-hoc 签名）只在手动触发时打，发版走 release-assets.yml。
+    # 双架构通用包（ad-hoc 签名）只在手动触发此工作流时构建，用于测试。
     name: macOS DMG (universal)
     # macos-14 镜像 2026-11-02 退役，期间还有计划性停机（任务分配 runner 前就被取消）。
     runs-on: macos-15
@@ -224,7 +224,6 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # 推送时只有 check 产物；发版用的 release 依赖缓存由 release-cache.yml 单独维护。
           shared-key: macos
           save-if: ${{ github.ref == 'refs/heads/main' }}
 

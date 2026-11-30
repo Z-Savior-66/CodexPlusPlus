@@ -326,7 +326,7 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
 }
 
 #[test]
-fn github_release_workflow_builds_one_universal_macos_dmg() {
+fn github_release_workflow_only_publishes_windows_packages() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow = manifest_dir
         .parent()
@@ -336,18 +336,12 @@ fn github_release_workflow_builds_one_universal_macos_dmg() {
         .join(".github/workflows/release-assets.yml");
     let workflow = std::fs::read_to_string(&workflow).expect("read release assets workflow");
 
-    // 两个 target 分别编译并上传，再由通用包 job 合并。
-    assert!(workflow.contains("target: [x86_64-apple-darwin, aarch64-apple-darwin]"));
-    assert!(workflow.contains("name: macos-bin-${{ matrix.target }}"));
-    assert!(workflow.contains("needs: [prepare, macos-build]"));
-    assert!(workflow.contains("name: macos-bin-x86_64-apple-darwin"));
-    assert!(workflow.contains("name: macos-bin-aarch64-apple-darwin"));
-    assert!(workflow.contains("UNIVERSAL_SKIP_BUILD: \"1\""));
-    assert!(workflow.contains("build-universal.sh \"$VERSION\""));
-
-    // 发布产物仍是单个通用包，不应恢复分架构安装包。
-    assert!(!workflow.contains("matrix.arch"));
-    assert!(!workflow.contains("macos-15-intel"));
+    assert!(workflow.contains("runs-on: windows-latest"));
+    assert!(workflow.contains("-windows-x64-setup.exe"));
+    assert!(workflow.contains("-windows-x64.zip"));
+    assert!(!workflow.contains("runs-on: macos-"));
+    assert!(!workflow.contains(".dmg"));
+    assert!(!workflow.contains(".deb"));
 }
 
 #[test]
@@ -363,7 +357,7 @@ fn github_release_workflow_uploads_static_latest_json() {
 
     assert!(workflow.contains("latest-json:"));
     assert!(workflow.contains("latest.json"));
-    assert!(workflow.contains("gh release upload \"$TAG\" latest.json --clobber"));
+    assert!(workflow.contains("gh release upload \"$TAG\" SHA256SUMS.txt latest.json --clobber"));
 }
 
 #[test]
