@@ -294,24 +294,26 @@ pub struct LaunchHandle {
     pub status_store: StatusStore,
     status_started_at_ms: u64,
     helper_started: bool,
-    isolated_quota_gate: Option<Arc<IsolatedQuotaGateRuntime>>,
+    isolated_quota_gate: Option<Arc<LaunchScopedTask>>,
+    native_file_change_hints: Option<Arc<LaunchScopedTask>>,
     /// 启用中拓展的启动前后声明：Codex 退出后跑 `launch.after`。
     extension_launches: Vec<(String, Value, crate::extension_launch::ExtensionLaunch)>,
     extension_launch_context: crate::extension_launch::LaunchContext,
     hooks: Arc<dyn LaunchHooks>,
 }
 
-struct IsolatedQuotaGateRuntime {
+struct LaunchScopedTask {
     shutdown: tokio::sync::watch::Sender<bool>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
-impl IsolatedQuotaGateRuntime {
-    fn start(debug_port: u16) -> Arc<Self> {
+impl LaunchScopedTask {
+    fn start<F>(run: impl FnOnce(tokio::sync::watch::Receiver<bool>) -> F) -> Arc<Self>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
         let (shutdown, receiver) = tokio::sync::watch::channel(false);
-        let task = tokio::spawn(crate::bridge::supervise_isolated_api_quota_gate(
-            debug_port, receiver,
-        ));
+        let task = tokio::spawn(run(receiver));
         Arc::new(Self {
             shutdown,
             task: Mutex::new(Some(task)),
@@ -334,7 +336,7 @@ impl IsolatedQuotaGateRuntime {
     }
 }
 
-impl Drop for IsolatedQuotaGateRuntime {
+impl Drop for LaunchScopedTask {
     fn drop(&mut self) {
         // 最后一个会话 handle 被释放时也必须取消，包括等待 future 被提前丢弃。
         self.shutdown.send_replace(true);
@@ -361,12 +363,19 @@ impl LaunchHandle {
         }
     }
 
+    pub async fn stop_native_file_change_hints(&self) {
+        if let Some(runtime) = &self.native_file_change_hints {
+            runtime.stop().await;
+        }
+    }
+
     pub async fn wait_for_codex_exit(&self) -> anyhow::Result<()> {
         let result = self
             .hooks
             .wait_for_codex_exit(&self.launch, self.debug_port)
             .await;
         self.stop_isolated_api_quota_gate().await;
+        self.stop_native_file_change_hints().await;
         if self.helper_started {
             self.hooks.shutdown_helper(self.helper_port).await;
         }
@@ -436,6 +445,10 @@ pub trait LaunchHooks: Send + Sync {
     fn select_debug_port(&self, requested: u16) -> u16;
     fn select_helper_port(&self, requested: u16) -> u16;
     async fn load_settings(&self) -> anyhow::Result<BackendSettings>;
+    /// 实例读取的设置文件；模拟启动默认不连接桌面端。
+    fn native_file_change_hints_settings_path(&self) -> Option<PathBuf> {
+        None
+    }
     fn codex_home_dir(&self) -> PathBuf {
         crate::relay_config::default_codex_home_dir()
     }
@@ -1173,8 +1186,18 @@ where
         }
 
         // 全部可失败的启动步骤完成后才创建，错误清理路径不会遗留监督任务。
-        let isolated_quota_gate = should_start_isolated_quota_gate(&settings)
-            .then(|| IsolatedQuotaGateRuntime::start(debug_port));
+        let isolated_quota_gate = should_start_isolated_quota_gate(&settings).then(|| {
+            LaunchScopedTask::start(|stop| {
+                crate::bridge::supervise_isolated_api_quota_gate(debug_port, stop)
+            })
+        });
+        let native_file_change_hints = hooks
+            .native_file_change_hints_settings_path()
+            .map(|path| {
+                LaunchScopedTask::start(|stop| {
+                    crate::native_file_change_hints::supervise(debug_port, path, stop)
+                })
+            });
         Ok(LaunchHandle {
             debug_port,
             helper_port,
@@ -1184,6 +1207,7 @@ where
             status_started_at_ms,
             helper_started,
             isolated_quota_gate,
+            native_file_change_hints,
             extension_launches,
             extension_launch_context,
             hooks: Arc::clone(&hooks),
@@ -1330,6 +1354,10 @@ impl LaunchHooks for DefaultLaunchHooks {
 
     async fn load_settings(&self) -> anyhow::Result<BackendSettings> {
         SettingsStore::default().load()
+    }
+
+    fn native_file_change_hints_settings_path(&self) -> Option<PathBuf> {
+        Some(crate::paths::default_settings_path())
     }
 
     fn cleanup_unsupported_config(&self, settings: &BackendSettings) -> anyhow::Result<()> {
@@ -8294,7 +8322,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let runtime = IsolatedQuotaGateRuntime::start(listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let runtime = LaunchScopedTask::start(|stop| {
+            crate::bridge::supervise_isolated_api_quota_gate(port, stop)
+        });
         let clone = Arc::clone(&runtime);
         runtime.stop().await;
         assert!(*runtime.shutdown.borrow());
@@ -8312,7 +8343,10 @@ mod tests {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .unwrap();
-        let runtime = IsolatedQuotaGateRuntime::start(listener.local_addr().unwrap().port());
+        let port = listener.local_addr().unwrap().port();
+        let runtime = LaunchScopedTask::start(|stop| {
+            crate::bridge::supervise_isolated_api_quota_gate(port, stop)
+        });
         let mut receiver = runtime.shutdown.subscribe();
         let task = runtime.task.lock().await.take().unwrap();
         let clone = Arc::clone(&runtime);

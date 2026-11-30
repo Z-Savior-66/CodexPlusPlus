@@ -688,6 +688,7 @@ async fn run_embedded_session(
             mark_session_closing(hooks.session_state.as_ref().unwrap());
             hooks.core.stop_bridge_watchdog().await;
             handle.stop_isolated_api_quota_gate().await;
+            handle.stop_native_file_change_hints().await;
             stopped_by_host = host_stop;
             result
         }
@@ -1163,6 +1164,10 @@ impl LaunchHooks for LauncherHooks {
 
     async fn load_settings(&self) -> anyhow::Result<codex_plus_core::settings::BackendSettings> {
         self.core.load_settings().await
+    }
+
+    fn native_file_change_hints_settings_path(&self) -> Option<PathBuf> {
+        self.core.native_file_change_hints_settings_path()
     }
 
     async fn start_native_browser_compatibility(

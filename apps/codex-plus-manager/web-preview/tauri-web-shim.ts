@@ -22,6 +22,7 @@ const demoSettings = {
   codexAppPath: "/Applications/Codex.app",
   codexAppAutoTakeover: false,
   codexAppAutoTakeoverWhenActive: "defer",
+  codexAppNativeFileChangeHints: true,
   codexExtraArgs: [],
   dictation: {
     enabled: false,
