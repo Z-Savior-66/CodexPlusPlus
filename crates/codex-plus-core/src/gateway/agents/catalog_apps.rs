@@ -15,7 +15,8 @@ use serde_json::{Map, Value, json};
 use crate::gateway::agents::catalog_core::{opencode_provider, output_limit};
 use crate::gateway::agents::files::{parse_jsonc, strip_jsonc, yaml_block};
 use crate::gateway::agents::{
-    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, Wiring, object_entry,
+    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
+    Preferences, Wiring, object_entry,
 };
 
 pub static SPECS: &[AgentSpec] = &[
@@ -410,13 +411,14 @@ fn desktop_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const CLAUDE_DESKTOP: AgentSpec = AgentSpec {
     id: "claude-desktop",
+    preferences: Preferences::ReadOnly,
     name: "Claude Desktop",
     binary: "",
     wire: AgentWire::Anthropic,
     detect: desktop_detect,
     config_path: desktop_path,
     write: desktop_write,
-    hint: "完全退出并重新打开 Claude Desktop 后生效（Code 与 Cowork 走网关，无需 Anthropic 登录）；非 Claude 模型在它的选择器里以真实名字显示（底层 id 是 claude-gw- / mythos-gw- 开头的别名），有思考档位的模型带思考等级菜单，选中的档位按模型实有档位套用",
+    hint: "完全退出并重新打开 Claude Desktop 后生效（Code 与 Cowork 走本地服务，无需 Anthropic 登录）；非 Claude 模型在它的选择器里以真实名字显示（底层 id 是 claude-gw- / mythos-gw- 开头的别名），有思考档位的模型带思考等级菜单，选中的档位按模型实有档位套用",
 };
 
 fn desktop_local_path(env: &AgentEnv) -> PathBuf {
@@ -438,13 +440,14 @@ fn desktop_local_write(
 
 pub static CLAUDE_DESKTOP_LOCAL: AgentSpec = AgentSpec {
     id: "claude-desktop-local",
+    preferences: Preferences::ReadOnly,
     name: "Claude Desktop 本地模式",
     binary: "",
     wire: AgentWire::Anthropic,
     detect: |env| env.os == Os::Mac && desktop_detect(env),
     config_path: desktop_local_path,
     write: desktop_local_write,
-    hint: "从 Codex++ 启动原版 Claude Desktop 后生效；本地兼容服务通过进程环境连接网关，不修改官方应用或部署模式",
+    hint: "从 Codex++ 启动原版 Claude Desktop 后生效；本地兼容服务通过进程环境连接本地服务，不修改官方应用或部署模式",
 };
 
 // ---------------------------------------------------------------- Zed
@@ -499,6 +502,13 @@ fn zed_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const ZED: AgentSpec = AgentSpec {
     id: "zed",
+    preferences: Preferences::Editable {
+        section: None,
+        fields: &[
+            ("ui_font_size", PreferenceKind::PositiveNumber),
+            ("buffer_font_size", PreferenceKind::PositiveNumber),
+        ],
+    },
     name: "Zed",
     binary: "zed",
     wire: AgentWire::Chat,
@@ -509,7 +519,7 @@ pub const ZED: AgentSpec = AgentSpec {
     },
     config_path: zed_path,
     write: zed_write,
-    hint: "在 Zed 的 Agent 面板模型菜单里选 codexplus 下的模型；Zed 首次会要 API Key（存在系统钥匙串里），填这个 Agent 的网关 token",
+    hint: "在 Zed 的 Agent 面板模型菜单里选 codexplus 下的模型；Zed 首次会要 API Key（存在系统钥匙串里），填这个 Agent 的本地服务 token",
 };
 
 // ---------------------------------------------------------------- VS Code 系
@@ -805,6 +815,7 @@ fn vscode_write(
 
 pub const VSCODE: AgentSpec = AgentSpec {
     id: "vscode",
+    preferences: Preferences::VSCODE,
     name: "VS Code Chat",
     binary: "code",
     wire: AgentWire::Chat,
@@ -816,6 +827,7 @@ pub const VSCODE: AgentSpec = AgentSpec {
 
 pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
     id: "vscode-insiders",
+    preferences: Preferences::VSCODE,
     name: "VS Code Insiders Chat",
     binary: "code-insiders",
     wire: AgentWire::Chat,
@@ -827,6 +839,7 @@ pub const VSCODE_INSIDERS: AgentSpec = AgentSpec {
 
 pub const VSCODIUM: AgentSpec = AgentSpec {
     id: "vscodium",
+    preferences: Preferences::VSCODE,
     name: "VSCodium Chat",
     binary: "codium",
     wire: AgentWire::Chat,
@@ -903,6 +916,7 @@ fn zoo_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const ZOO_CODE: AgentSpec = AgentSpec {
     id: "zoo-code",
+    preferences: Preferences::ReadOnly,
     name: "Zoo Code",
     binary: "",
     wire: AgentWire::Chat,
@@ -960,13 +974,14 @@ fn air_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const JETBRAINS_AIR: AgentSpec = AgentSpec {
     id: "jetbrains-air",
+    preferences: Preferences::ReadOnly,
     name: "JetBrains Air",
     binary: "",
     wire: AgentWire::Chat,
     detect: |env| air_dir(env).is_dir(),
     config_path: |env| air_dir(env).join("acp.json"),
     write: air_write,
-    hint: "在 Air 新建任务时从 Agent 菜单选 Codex++，模型菜单里是网关的模型；需要本机装有 OpenCode",
+    hint: "在 Air 新建任务时从 Agent 菜单选 Codex++，模型菜单里是本地服务的模型；需要本机装有 OpenCode",
 };
 
 // ---------------------------------------------------------------- Copilot (JetBrains)
@@ -1054,6 +1069,7 @@ fn copilot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const COPILOT_JETBRAINS: AgentSpec = AgentSpec {
     id: "copilot-jetbrains",
+    preferences: Preferences::ReadOnly,
     name: "Copilot (JetBrains)",
     binary: "",
     wire: AgentWire::Chat,
@@ -1103,6 +1119,7 @@ fn pencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const PENCIL: AgentSpec = AgentSpec {
     id: "pencil",
+    preferences: Preferences::ReadOnly,
     name: "Pencil",
     binary: "",
     wire: AgentWire::Chat,
@@ -1170,6 +1187,7 @@ fn openpencil_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyho
 
 pub const OPENPENCIL: AgentSpec = AgentSpec {
     id: "openpencil",
+    preferences: Preferences::ReadOnly,
     name: "OpenPencil",
     binary: "",
     wire: AgentWire::Chat,
@@ -1354,6 +1372,7 @@ fn raycast_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const RAYCAST: AgentSpec = AgentSpec {
     id: "raycast",
+    preferences: Preferences::ReadOnly,
     name: "Raycast",
     binary: "",
     wire: AgentWire::Chat,
@@ -1445,6 +1464,7 @@ fn t3_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resul
 
 pub const T3_CODE: AgentSpec = AgentSpec {
     id: "t3code",
+    preferences: Preferences::ReadOnly,
     name: "T3 Code",
     binary: "",
     wire: AgentWire::Anthropic,
@@ -1555,6 +1575,7 @@ fn astrbot_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const ASTRBOT: AgentSpec = AgentSpec {
     id: "astrbot",
+    preferences: Preferences::ReadOnly,
     name: "AstrBot",
     binary: "astrbot",
     wire: AgentWire::Chat,
@@ -1678,6 +1699,7 @@ fn openclaw_write(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const OPENCLAW: AgentSpec = AgentSpec {
     id: "openclaw",
+    preferences: Preferences::ReadOnly,
     name: "OpenClaw",
     binary: "openclaw",
     wire: AgentWire::Chat,

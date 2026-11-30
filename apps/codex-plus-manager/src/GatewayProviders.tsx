@@ -1,16 +1,27 @@
-/** 本地网关 · 供应商：网关自己的供应商池（可开关、排序、编辑、删除），右上角「添加供应商」打开目录弹窗。
+/** 本地网关 · 供应商：网关自己的共享供应商（可开关、排序、编辑、删除），右上角「添加供应商」打开目录弹窗。
  *
- * 与直连模式完全独立：这里的增删改只动 gateway.json；「导入…」是把直连模式的供应商复制一份过来。
+ * 这里的增删改只动 gateway.json；「导入…」是把 Claude、Grok 等来源的供应商复制一份过来。Codex 的直连供应商不用导：
+ * 能共享的默认就以引用的方式在这里（卡片上标「来自 Codex」），地址、Key、模型在 Codex「连接与供应商」里改，这里只读、不能删。
  */
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { closestCenter, DndContext, KeyboardSensor, PointerSensor, useSensor, useSensors, type DragEndEvent } from "@dnd-kit/core";
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { CSS as DndCSS } from "@dnd-kit/utilities";
 import { invoke } from "@tauri-apps/api/core";
 import { createPortal } from "react-dom";
 import { appConfirm } from "./app-dialog";
+import {
+  abandonResetCardOperation,
+  beginResetCardOperation,
+  finishResetCardOperation,
+  pendingResetCardOperation,
+  resetCardUsable,
+  resetOutcomeSettled,
+  soonestResetCardExpiry,
+  usableResetCardCount,
+} from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { t, tf } from "./i18n";
+import { getLanguage, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { ProviderBalancePoolBadge, RelayBillingPoolBadge, RelayBillingPoolLabel, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -27,6 +38,7 @@ import {
   importCandidates,
   memberStatus,
   pendingImportCount,
+  pendingImports,
   presetAdded,
   presetHost,
   poolExcludeToggle,
@@ -56,24 +68,23 @@ import {
   type SubscriptionView,
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
+import { AccountQuotaDetails } from "./ProviderQuotaPanel";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
-import { ProviderWindowsDialog, windowSummary, withUnlistedWindows } from "./ProviderWindowsDialog";
+import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
-import { ProviderReasoningDialog, reasoningSummary } from "./ProviderReasoningDialog";
-import { ProviderModelsDialog } from "./ProviderModelsDialog";
-import { ProviderSyncDialog } from "./ProviderSyncDialog";
-import { ProviderMetaSyncDialog } from "./ProviderMetaSyncDialog";
-import type { MetaSyncKind } from "./provider-meta-sync-model";
+import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
+import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { ProviderTestDialog } from "./ProviderTestDialog";
-import { gatewayJump } from "./gateway-store";
+import { takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
-import { singleAgent, visibleAgents } from "./agent-focus-model";
-import { useAgentFocus } from "./agent-focus-store";
+import { useModalShell } from "./use-modal-shell";
+import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
+import { useSponsorPresets } from "./sponsor-store";
 
 /** 能在网关里直接登录的订阅。 */
-type AccountKind = "chatgpt" | "chatgpt-api" | "copilot" | "grok" | `sub:${string}`;
+export type AccountKind = "chatgpt" | "chatgpt-api" | "copilot" | "grok" | `sub:${string}`;
 type DeviceCode = { deviceCode: string; userCode: string; verificationUri: string; interval: number; expiresIn: number; title?: string; hint?: string };
 
 const ACCOUNT_LABELS: Record<string, string> = { chatgpt: "ChatGPT", "chatgpt-api": "ChatGPT API", copilot: "GitHub Copilot", grok: "SuperGrok" };
@@ -109,7 +120,159 @@ type FormState = ProviderFormState;
 const MODEL_CHIP_PREVIEW = 6;
 const MODEL_CHIP_COLLAPSE = 8;
 
-/** 供应商池上次用的视图（切页再回来保持）。 */
+/** 共享供应商上次用的视图（切页再回来保持）。 */
+
+/** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
+function creditTime(value: number | null | undefined, missing: string): string {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
+  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+/**
+ * ChatGPT 账号的「额度重置卡」，信息口径对齐 CLIProxyAPI 配额页：剩几张、每张什么时候到手、
+ * 什么时候过期，按用户确认用掉一张。
+ *
+ * 未确认的标识由页面存储及后端账号记录共同保留，切页或重启后仍复用同一次操作。
+ */
+function ResetCreditsRow({ entry, busy, run }: { entry: GatewayPoolEntry; busy: string | null; run: Run }) {
+  const cards = entry.resetCredits ?? null;
+  const usable = usableResetCardCount(entry);
+  const soonest = soonestResetCardExpiry(entry);
+  const [requestId, setRequestId] = useState<string | null>(null);
+  const [operationError, setOperationError] = useState("");
+  const consuming = useRef(false);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    try { setRequestId(pendingResetCardOperation(localStorage, entry.id)); setOperationError(""); }
+    catch { setOperationError(t("无法读取上次重置操作，请先核实结果")); }
+    // 只为让「可用 / 到期」随时间翻过去；卡的到期时间只精确到分钟，30 秒足够。
+    const timer = setInterval(() => tick((value) => value + 1), 30_000);
+    return () => clearInterval(timer);
+  }, [entry.id]);
+  const asking = useRef(false);
+  // 展开详情、还没有读数或读数超过两分钟才真的打上游：这一步只读，不消耗卡。
+  // 用户没点，所以走后台：不占全局 busy，失败也不弹窗（界面仍显示「尚未查询」或旧读数）。
+  useEffect(() => {
+    if (!entry.enabled || asking.current) return;
+    if (cards && Date.now() - cards.observedAtMs < 120_000) return;
+    asking.current = true;
+    void run(`cards:${entry.id}`, "refresh_gateway_reset_credits", { id: entry.id }, t("刷新重置卡"), true, { background: true, quiet: true })
+      .finally(() => { asking.current = false; });
+  }, [entry.id, entry.enabled, cards?.observedAtMs]);
+  const consume = async () => {
+    if (consuming.current) return;
+    consuming.current = true;
+    try {
+      const ok = await appConfirm(t("将消耗 1 张重置卡，请确认后重置账号额度。未确认的上次操作会优先核实。"), { title: t("重置 Codex 配额"), confirmText: t("确认重置"), danger: true });
+      if (!ok) return;
+      const id = beginResetCardOperation(localStorage, entry.id, () => crypto.randomUUID());
+      setRequestId(id);
+      let outcome: unknown;
+      // 不再静默：成功（含「此前已生效」）和没扣卡的确定结果都要明确提示，提示文字由后端按结果给出。
+      await run(`consume:${entry.id}`, "consume_gateway_reset_card", { id: entry.id, requestId: id }, t("使用重置卡"), false, {
+        onResult: (result) => { outcome = (result as { resetOutcome?: unknown }).resetOutcome; },
+      });
+      // 确定结果（含无卡、无需重置、被拒绝）才结束操作；结果未知时保留同一标识。
+      if (resetOutcomeSettled(outcome)) { finishResetCardOperation(localStorage, entry.id, id); setRequestId(null); }
+      setOperationError("");
+    } catch { setOperationError(t("重置操作未确认，请保留原操作并稍后重试")); }
+    finally { consuming.current = false; }
+  };
+  // 记录卡住（一直结果未知、或本地记录损坏）时的出口：用户确认后放弃，下次另起新请求。
+  const abandon = async () => {
+    if (consuming.current) return;
+    consuming.current = true;
+    try {
+      const ok = await appConfirm(t("放弃后，上次未确认的重置操作不再重试，下次使用会发起新的请求。若上次其实已经生效，可能会再扣一张重置卡。建议先刷新额度确认上次是否已重置。"), { title: t("放弃上次重置操作"), confirmText: t("放弃并重新开始"), danger: true });
+      if (!ok) return;
+      const done = await run(`consume:${entry.id}`, "abandon_gateway_reset_operation", { id: entry.id }, t("放弃上次重置操作"));
+      if (!done) return;
+      try { abandonResetCardOperation(localStorage, entry.id); } catch { /* 存储不可用时后端记录已清，下次使用会换新标识 */ }
+      setRequestId(null);
+      setOperationError("");
+    } finally { consuming.current = false; }
+  };
+  const listed = (cards?.credits ?? []).filter((card) => resetCardUsable(card) || card.status !== "redeemed").slice(0, 6);
+  return (
+    <div className="gw-detail-row gw-reset-row">
+      <span className="gw-detail-label">{t("重置券")}</span>
+      <div className="gw-detail-value gw-reset-value">
+        {cards === null ? (
+          <span className="gw-muted">{t("尚未查询")}</span>
+        ) : (
+          <>
+            <span className="gw-reset-count" data-tone={usable ? "ok" : "none"}>
+              {usable === null ? t("可用张数未知") : tf("{0} 张可用", [String(usable)])}
+            </span>
+            {soonest ? <span className="gw-reset-expiry">{tf("最近到期 {0}", [creditTime(soonest, t("未知"))])}</span> : null}
+            {listed.length ? (
+              <ul className="gw-reset-list">
+                {listed.map((card) => (
+                  <li data-tone={resetCardUsable(card) ? "ok" : "done"} key={card.id}>
+                    <span>{tf("获得 {0}", [creditTime(card.grantedAtMs, t("未知"))])}</span>
+                    <span>{tf("到期 {0}", [creditTime(card.expiresAtMs, t("未提供到期时间"))])}</span>
+                    {resetCardUsable(card) ? null : <span className="gw-muted">{t("已用、已失效或状态未知")}</span>}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <span className="gw-muted">{usable === null ? t("尚无卡片明细，可用张数未知") : usable > 0 ? t("接口只返回汇总数") : t("这个账号没有可用的重置卡")}</span>
+            )}
+          </>
+        )}
+        {requestId ? <span className="gw-reset-pending">{t("上次结果未确认：再点一次会用同一请求标识重试")}</span> : null}
+        {operationError ? <span role="alert" className="gw-reset-pending">{operationError}</span> : null}
+      </div>
+      <span className="gw-detail-actions">
+        <button
+          className="gw-text-button gw-sync-button"
+          disabled={busy !== null}
+          onClick={() => void run(`cards:${entry.id}`, "refresh_gateway_reset_credits", { id: entry.id }, t("刷新重置卡"), true)}
+          type="button"
+        >
+          <RefreshCw className={busy === `cards:${entry.id}` ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
+          {t("刷新")}
+        </button>
+        <button
+          className="gw-text-button"
+          disabled={busy !== null || (!usable && !requestId)}
+          onClick={() => void consume()}
+          title={requestId ? t("核实上次重置操作") : usable ? t("消耗一张重置卡，重置账号额度") : t("没有可用的重置卡")}
+          type="button"
+        >
+          {requestId ? t("核实上次操作") : t("使用一张")}
+        </button>
+        {requestId || operationError ? (
+          <button
+            className="gw-text-button"
+            disabled={busy !== null}
+            onClick={() => void abandon()}
+            title={t("放弃上次未确认的重置操作，下次使用发起新的请求")}
+            type="button"
+          >
+            {t("放弃并重新开始")}
+          </button>
+        ) : null}
+      </span>
+    </div>
+  );
+}
+
+/** 折叠状态下的重置券张数：和 5h / 每周额度条并排，一眼看出还有没有牌可打。 */
+function ResetCardsChip({ entry }: { entry: GatewayPoolEntry }) {
+  const usable = usableResetCardCount(entry);
+  if (usable === null) return null;
+  const soonest = soonestResetCardExpiry(entry);
+  return (
+    <span
+      className="gw-reset-chip"
+      data-tone={usable ? "ok" : "none"}
+      title={soonest ? tf("最近一张 {0} 到期", [creditTime(soonest, t("未知"))]) : usable ? t("未提供到期时间") : t("没有重置卡")}
+    >
+      {tf("重置券 {0}", [String(usable)])}
+    </span>
+  );
+}
 
 export function ProvidersView({
   payload,
@@ -123,14 +286,12 @@ export function ProvidersView({
   notify: Notify;
 }) {
   const pool = payload?.pool ?? [];
-  const [query, setQuery] = useState("");
+  // 搜索词、展开的那一家、「已关闭」折叠状态在切换页签后保留。
+  const [query, setQuery] = useGatewayViewState("providers.query", "");
   // 从别的页跳过来指定了供应商：展开那一家并滚到它。读完就清掉。
-  const [expanded, setExpanded] = useState<string | null>(() => {
-    const jumped = gatewayJump.provider;
-    gatewayJump.provider = null;
-    return jumped;
-  });
-  const jumpedTo = useRef(expanded);
+  const [jumped] = useState(() => takeGatewayJump("provider"));
+  const [expanded, setExpanded] = useGatewayViewState<string | null>("providers.expanded", null, jumped ?? undefined);
+  const jumpedTo = useRef(jumped);
   useEffect(() => {
     const id = jumpedTo.current;
     jumpedTo.current = null;
@@ -160,7 +321,7 @@ export function ProvidersView({
   const { active: onList, inactive: offList } = providerPoolSections(ordered, query);
   const visible = ordered.filter((entry) => onList.includes(entry) || offList.includes(entry));
   // 关掉的供应商默认折叠在「已关闭」里；搜索时、或者一家都没开时照常全列出来。从别的页跳到某家时先展开，免得它正好藏在折叠里。
-  const [offOpen, setOffOpen] = useState(Boolean(expanded));
+  const [offOpen, setOffOpen] = useGatewayViewState("providers.offOpen", false, jumped ? true : undefined);
   const collapseOff = onList.length > 0 && offList.length > 0 && !needle;
   const renderRow = (entry: GatewayPoolEntry) => (
     <PoolRow
@@ -169,7 +330,7 @@ export function ProvidersView({
       entry={entry}
       expanded={expanded === entry.id}
       key={entry.id}
-      onEdit={() => setForm({ mode: "edit", entry })}
+      onEdit={(focus) => setForm({ mode: "edit", entry, focus })}
       loggingIn={Boolean(entry.account) && loginPending === entry.account}
       onRelogin={() => void login(entry.account as AccountKind)}
       onToggleExpand={() => setExpanded(expanded === entry.id ? null : entry.id)}
@@ -265,9 +426,9 @@ export function ProvidersView({
       ) : null}
       {payload !== null && pool.length === 0 ? (
         <div className="gw-card gw-pool-empty">
-          <strong>{t("供应商池还是空的")}</strong>
+          <strong>{t("共享供应商还是空的")}</strong>
           {pendingImports ? (
-            <span>{tf("直连模式里有 {0} 个供应商，可以一次导入网关；之后两边各改各的。也可以登录订阅，或添加新的厂商 API、中转站。", [pendingImports])}</span>
+            <span>{tf("直连模式里有 {0} 个供应商，可以一次导入本地服务；之后两边各改各的。也可以登录订阅，或添加新的厂商 API、中转站。", [pendingImports])}</span>
           ) : (
             <span>{t("登录订阅，或添加厂商 API、中转站的 Key。所有接入的 Agent 共用这里的供应商。")}</span>
           )}
@@ -317,11 +478,12 @@ export function ProvidersView({
  * 只用自己的 `pending`。关掉 Copilot 验证码弹窗、按 Esc 或点「取消登录」都会让后端中止这次登录
  * （释放回调端口、停止轮询）；开始新的登录时后端也会中止上一次。
  */
-function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notify) {
+export function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notify) {
   const [pending, setPending] = useState<AccountKind | null>(null);
   const [deviceCode, setDeviceCode] = useState<DeviceCode | null>(null);
   // 私有接口订阅：先选登录方式（或粘贴凭据），确认后才开始。
-  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[] } | null>(null);
+  // `providerId`：在一家里点「添加账号」，登录的账号加进这一家。
+  const [choosing, setChoosing] = useState<{ item: SubscriptionView; skip?: GatewayAgentId[]; providerId?: string } | null>(null);
   // 当前这次登录的序号：取消或开始新的登录后，旧登录的收尾不再改界面。
   const attempt = useRef(0);
   // 私有接口订阅的 `login()` 要等选登录方式 → 登录这一整段结束才返回：调用方（添加供应商）
@@ -341,7 +503,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
     void invoke("cancel_gateway_login").catch(() => undefined);
   };
   /** 私有接口订阅的登录：开始 → （验证码弹窗 / 浏览器）→ 等完成后加进池里。 */
-  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[]) => {
+  const loginSubscription = async (item: SubscriptionView, method: SubscriptionLoginMethod, input: string, skip?: GatewayAgentId[], providerId?: string) => {
     const kind: AccountKind = `sub:${item.id}`;
     const id = ++attempt.current;
     const current = () => attempt.current === id;
@@ -375,7 +537,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
       } else if (start.openUrl) {
         void notify(title, start.message || t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
       }
-      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip }, title, false, { background: true });
+      await run(`login:${kind}`, "finish_gateway_subscription_login", { kind: item.id, start, skipAgents: skip, providerId }, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -385,8 +547,8 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
     }
   };
   /** 登录订阅账号：ChatGPT / ChatGPT API / SuperGrok 走浏览器登录；Copilot 先显示验证码，再等你在 GitHub 上授权。
-   * `skip` 是新添加时取消勾选的 Agent；重新登录已有账号时不传。 */
-  const login = async (kind: AccountKind, skip?: GatewayAgentId[]) => {
+   * `skip` 是新添加时取消勾选的 Agent；重新登录已有账号时不传。`providerId` 给了时登录的账号加进这一家。 */
+  const login = async (kind: AccountKind, skip?: GatewayAgentId[], providerId?: string) => {
     const subscription = subscriptionOf(payload, kind);
     if (kind.startsWith("sub:")) {
       if (!subscription) {
@@ -396,7 +558,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
       settleChooser();
       return new Promise<void>((resolve) => {
         chooserDone.current = resolve;
-        setChoosing({ item: subscription, skip });
+        setChoosing({ item: subscription, skip, providerId });
       });
     }
     const id = ++attempt.current;
@@ -421,11 +583,11 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
         // 拿验证码期间已经取消了。
         if (!current()) return;
         setDeviceCode(code);
-        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip }, title, false, { background: true });
+        await run("login:copilot", "finish_gateway_copilot_login", { code, skipAgents: skip, providerId }, title, false, { background: true });
         return;
       }
       void notify(title, t("已在浏览器打开登录页，登录完成后回到这里。5 分钟内有效。"), "info");
-      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip ? { skipAgents: skip } : undefined, title, false, { background: true });
+      await run(`login:${kind}`, BROWSER_LOGIN_COMMANDS[kind], skip || providerId ? { skipAgents: skip, providerId } : undefined, title, false, { background: true });
     } finally {
       if (current()) {
         setPending(null);
@@ -441,7 +603,7 @@ function useAccountLogin(payload: GatewayPayload | null, run: Run, notify: Notif
         setChoosing(null);
         settleChooser();
       }}
-      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip)}
+      onStart={(method, input) => void loginSubscription(choosing.item, method, input, choosing.skip, choosing.providerId)}
     />
   ) : deviceCode ? (
     <DeviceCodeDialog code={deviceCode} notify={notify} onCancel={cancel} />
@@ -483,7 +645,7 @@ function LocalLoginsCard({ found, busy, pending, onImport, onDismiss }: { found:
   return (
     <div className="gw-local-logins">
       <div className="gw-local-logins-line">
-        <button aria-expanded={open} className="gw-pool-off-toggle gw-local-logins-toggle" onClick={() => setOpen(!open)} title={t("来自这些官方客户端的登录文件，导入时复制一份登录凭据进网关。不想看到这条提示，可以在「网关」页关掉「发现本机已登录的订阅账号」。")} type="button">
+        <button aria-expanded={open} className="gw-pool-off-toggle gw-local-logins-toggle" onClick={() => setOpen(!open)} title={t("来自这些官方客户端的登录文件，导入时复制一份登录凭据进本地服务。不想看到这条提示，可以在「本地服务设置」里关掉「发现本机已登录的订阅账号」。")} type="button">
           <ChevronRight className="h-3.5 w-3.5" />
           {tf("发现 {0} 个本机已登录的订阅账号：{1}", [found.length, names])}
           <span className="gw-local-logins-action">{t("导入")}</span>
@@ -511,7 +673,7 @@ function LocalLoginsCard({ found, busy, pending, onImport, onDismiss }: { found:
 }
 
 /** 「添加供应商」整套流程：目录弹窗 → 填写表单或订阅登录，顶部可选给哪些 Agent 用。
- * 供应商池和总览都用它；流程结束（添加成功、取消或登录结束）时调 `onClose`。 */
+ * 共享供应商和总览都用它；流程结束（添加成功、取消或登录结束）时调 `onClose`。 */
 export function ProviderAdder({
   payload,
   busy,
@@ -519,6 +681,11 @@ export function ProviderAdder({
   notify,
   onClose,
   startWith = "catalog",
+  includeAgents = [],
+  owner,
+  scope,
+  directOnly = false,
+  onSubmitDraft,
 }: {
   payload: GatewayPayload | null;
   busy: string | null;
@@ -527,20 +694,46 @@ export function ProviderAdder({
   onClose: () => void;
   /** 「import」：引导卡片点进来，直接打开从直连模式导入。 */
   startWith?: "catalog" | "import";
+  /** 不管「添加供应商时自动加入」怎么设都预先勾上的 Agent（从 Claude 页添加时勾上 Claude Desktop）。 */
+  includeAgents?: GatewayAgentId[];
+  /** 从哪个 Agent 的页面加的：Claude 页传 `claude`，记进供应商，两边的「显示其他 Agent 的供应商」按它筛。 */
+  owner?: "claude";
+  /** 当前所在 Agent 视角（codex / claude / claude-desktop）：独立模式下去掉底部全局 Agent 勾选，按当前 Agent 默认归属与协议。 */
+  scope?: "codex" | "claude" | "claude-desktop";
+  /** 直连模式下打开目录时，不列出只能经本地服务代登录的订阅账号。 */
+  directOnly?: boolean;
+  /** 可选的自定义提交（例如 Codex 原生协议写进直连列表）：返回 "done" 关闭，"cancel" 保持打开，"fallback" 继续走共享池创建。 */
+  onSubmitDraft?: (draft: ProviderDraft) => Promise<"done" | "fallback" | "cancel">;
 }) {
-  // 这次添加给哪些 Agent 用：按各 Agent 的「添加供应商时自动加入」预选。
-  const [picked, setPicked] = useState<GatewayAgentId[]>(() => defaultProviderAgents(payload));
+  const effectiveScope = scope ?? owner;
+  // 独立模式下按所在页只给当前 Agent 打开（其它 Agent 记入 skipAgents，需要时随时在它自己的页面拨开）；
+  // 非独立入口（例如旧总览）仍按各 Agent 的「添加供应商时自动加入」预选并允许勾选。
+  const [picked, setPicked] = useState<GatewayAgentId[]>(() => {
+    if (effectiveScope === "codex") return ["codex"];
+    if (effectiveScope === "claude") return includeAgents.length ? [...new Set<GatewayAgentId>(includeAgents)] : ["claude"];
+    if (effectiveScope === "claude-desktop") return includeAgents.length ? [...new Set<GatewayAgentId>(includeAgents)] : ["claude-desktop"];
+    return [...new Set([...defaultProviderAgents(payload), ...includeAgents])];
+  });
   const skipAgents = skippedAgents(payload, picked);
   const [catalogOpen, setCatalogOpen] = useState(startWith === "catalog");
   const [importOnly, setImportOnly] = useState(startWith === "import");
   const [form, setForm] = useState<FormState | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
   const { login, dialog } = useAccountLogin(payload, run, notify);
-  const agentPicks = <AgentPicks onChange={setPicked} payload={payload} picked={picked} />;
+  const agentPicks = effectiveScope ? null : <AgentPicks onChange={setPicked} payload={payload} picked={picked} />;
+  const defaultProtocol = effectiveScope === "claude" || effectiveScope === "claude-desktop" ? "anthropicMessages" : effectiveScope === "codex" ? "responses" : undefined;
   const submit = async (draft: ProviderDraft) => {
     if (!form || form.mode === "edit") return;
+    if (onSubmitDraft) {
+      const outcome = await onSubmitDraft(draft);
+      if (outcome === "done") {
+        onClose();
+        return;
+      }
+      if (outcome === "cancel") return;
+    }
     const input = providerInput(draft);
-    if (await run("add:create", "create_gateway_provider", { input, source: form.mode === "preset" ? `preset:${form.preset.key}` : "custom", skipAgents }, t("添加供应商"))) onClose();
+    if (await run("add:create", "create_gateway_provider", { input, source: form.mode === "preset" ? `preset:${form.preset.key}` : "custom", skipAgents, ...(owner ? { owner } : {}) }, t("添加供应商"))) onClose();
   };
   return (
     <>
@@ -548,6 +741,7 @@ export function ProviderAdder({
         <ProviderCatalog
           agentPicks={agentPicks}
           busy={busy}
+          directOnly={directOnly}
           notify={notify}
           onClose={onClose}
           onCustom={() => { setCatalogOpen(false); setForm({ mode: "custom" }); }}
@@ -557,8 +751,10 @@ export function ProviderAdder({
             void login(kind, skipAgents).finally(onClose);
           }}
           onPreset={(preset) => { setCatalogOpen(false); setForm({ mode: "preset", preset }); }}
+          owner={owner}
           payload={payload}
           run={run}
+          scope={effectiveScope}
           skipAgents={skipAgents}
         />
       ) : null}
@@ -572,13 +768,28 @@ export function ProviderAdder({
             setLoggingIn(true);
             void login("chatgpt", skipAgents).finally(onClose);
           }}
+          owner={owner}
           payload={payload}
           run={run}
           skipAgents={skipAgents}
         />
       ) : null}
       {loggingIn ? dialog : null}
-      {form ? <ProviderFormDialog agentPicks={agentPicks} busy={busy} form={form} onCancel={onClose} onSubmit={(draft) => void submit(draft)} /> : null}
+      {form ? (
+        <ProviderFormDialog
+          agentPicks={agentPicks}
+          busy={busy}
+          defaultProtocol={defaultProtocol}
+          form={form}
+          onCancel={() => {
+            setForm(null);
+            if (startWith === "catalog") setCatalogOpen(true);
+            else onClose();
+          }}
+          onSubmit={(draft) => void submit(draft)}
+          submitLabel={effectiveScope ? t("添加供应商") : t("添加到共享供应商")}
+        />
+      ) : null}
     </>
   );
 }
@@ -602,12 +813,16 @@ function PoolRow({
   expanded: boolean;
   dragging: boolean;
   onToggleExpand: () => void;
-  onEdit: () => void;
+  /** 打开编辑弹窗；「headers」时直接滚到请求头一节。 */
+  onEdit: (focus?: "headers") => void;
   onRelogin: () => void;
   /** 这个账号类型正在登录（浏览器 / 设备码），按钮显示进行中。 */
   loggingIn: boolean;
 }) {
   const enabled = providerEnabled(entry);
+  // 引用 Codex 直连供应商的：地址、Key、模型、窗口、思考等级、请求头都归直连供应商，这里只读，也不能单独删；
+  // 价格、代理、限速、开关是共享供应商自己的，照常能改。
+  const linked = Boolean(entry.linkedCodexRelay);
   // 拖动中跟手移动，松手时 200ms 滑到新位置；拖着的那一行本身不加过渡，免得跟不上指针。
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: entry.id });
   const status = memberStatus(payload, entry.id);
@@ -629,46 +844,44 @@ function PoolRow({
   };
   const sub = (entry.account
     ? [t("订阅登录"), tf("{0} 个模型", [entry.models.length])]
-    : [protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length])]
+    : [linked ? t("来自 Codex") : "", protocolLabel(entry.protocol), presetHost(entry.baseUrl), tf("{0} 个模型", [entry.models.length])]
   ).filter(Boolean).join(" · ");
   // 价格、代理各开各的弹窗。
   const [extrasOpen, setExtrasOpen] = useState<"price" | "proxy" | null>(null);
   const [limitsOpen, setLimitsOpen] = useState(false);
-  const [modelsOpen, setModelsOpen] = useState(false);
-  const [windowsOpen, setWindowsOpen] = useState(false);
+  // 模型弹窗：「edit」直接编辑，「sync」打开就从上游同步（「从上游同步」按钮和「+N 新模型」都走这个）。
+  const [modelsOpen, setModelsOpen] = useState<"edit" | "sync" | null>(null);
+  // 窗口 / 思考等级弹窗：「sync」时打开就展开「从上游同步」。
+  const [windowsOpen, setWindowsOpen] = useState<"edit" | "sync" | null>(null);
   // 生图模型单独一行，「模型」里只列能聊天的。
   const imageModels = entry.imageModels ?? [];
   const chatModels = entry.models.filter((model) => !imageModels.some((image) => image.toLowerCase() === model.toLowerCase()));
   const [allModels, setAllModels] = useState(false);
   const modelsCollapsible = chatModels.length > MODEL_CHIP_COLLAPSE;
   const shownModels = modelsCollapsible && !allModels ? chatModels.slice(0, MODEL_CHIP_PREVIEW) : chatModels;
-  const [reasoningOpen, setReasoningOpen] = useState(false);
+  const [reasoningOpen, setReasoningOpen] = useState<"edit" | "sync" | null>(null);
   // 「测试」弹窗：null 时用当前选中的 Key，给了标识就只用那个 Key；undefined 表示没打开。
   const [testKey, setTestKey] = useState<string | null | undefined>(undefined);
   const reasoning = reasoningSummary(entry);
-  const saveReasoning = async (modelMetadata: string) => {
-    if (await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata }, t("保存思考等级"))) setReasoningOpen(false);
+  // 从上游同步上下文窗口 / 思考等级（#2807）在两个弹窗里：填入后随保存写入；
+  // 保存时仍是上游值的再按同步写一遍，记成「同步来的」，下次同步才默认跟着上游更新。订阅账号的模型接口不带这些资料。
+  const metaSyncable = !entry.account && entry.models.length > 0;
+  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[]) => {
+    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata }, t("保存思考等级")))) return;
+    if (synced.length) await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks: synced }, t("从上游同步思考等级"), true);
+    setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
-  const saveWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }) => {
-    if (await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口"))) setWindowsOpen(false);
-  };
-  // 从上游同步上下文窗口 / 思考等级（#2807）：先列差异，勾选后才写入。订阅账号的模型接口不带这些资料。
-  const [metaSync, setMetaSync] = useState<MetaSyncKind | null>(null);
-  const metaSyncable = !entry.account && entry.models.length > 0;
-  const applyWindowsSync = async (picks: Array<{ model: string; window: number }>) => {
-    if (await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks }, t("从上游同步上下文窗口"))) setMetaSync(null);
-  };
-  const applyReasoningSync = async (picks: Array<{ model: string; levels: string[]; defaultLevel: string | null }>) => {
-    if (await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks }, t("从上游同步思考等级"))) setMetaSync(null);
+  const saveWindows = async (modelWindows: Record<string, number>, fallback: number | null, autoCompact: { models: Record<string, number>; fallback: number | null }, synced: WindowSyncPick[]) => {
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact }, t("保存上下文窗口")))) return;
+    if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
+    setWindowsOpen(null);
   };
   const newModels = entry.upstreamNew?.length ?? 0;
-  const [syncOpen, setSyncOpen] = useState(false);
-  const applySync = async (remove: string[], add: string[]) => {
-    if (await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove, add }, t("从上游同步"))) setSyncOpen(false);
-  };
-  const saveModels = async (models: string[], defaultModel: string) => {
-    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) setModelsOpen(false);
+  const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
+    // 同步勾选的改动先按同步写（被删模型的价格、窗口、思考等级一并清掉），再写最终列表和默认模型。
+    if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
+    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) setModelsOpen(null);
   };
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
@@ -684,7 +897,7 @@ function PoolRow({
     if (await run(`limits:${entry.id}`, "save_gateway_provider_limits", { id: entry.id, rpm, concurrency }, t("保存限速"))) setLimitsOpen(false);
   };
   const remove = async () => {
-    const ok = await appConfirm(tf("从网关删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
+    const ok = await appConfirm(tf("从本地服务删除「{0}」？直连模式里的供应商不受影响。", [maskAccountName(entry.name)]), { title: t("删除供应商"), confirmText: t("删除"), danger: true });
     if (ok) await run(`remove:${entry.id}`, "delete_gateway_provider", { id: entry.id }, t("删除供应商"));
   };
   return (
@@ -713,10 +926,11 @@ function PoolRow({
           {hasQuota ? entry.quota
             ? <QuotaWindows compact maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} />
             : <small>{t("额度待刷新")}</small> : null}
+          {entry.account === "chatgpt" ? <ResetCardsChip entry={entry} /> : null}
         </div>
         <span className="gw-pool-status">
-          {newModels ? (
-            <button className="gw-new-models" onClick={() => setModelsOpen(true)} title={t("后台检查发现上游有新模型，点开查看")} type="button">
+          {newModels && !linked ? (
+            <button className="gw-new-models" onClick={() => setModelsOpen("sync")} title={t("后台检查发现上游有新模型，点开查看")} type="button">
               {tf("+{0} 新模型", [newModels])}
             </button>
           ) : null}
@@ -734,13 +948,13 @@ function PoolRow({
         </span>
         <span className="gw-pool-actions">
           {/* 普通订阅没有可编辑的连接；ChatGPT 订阅可编辑独立的额度策略。 */}
-          {entry.account && entry.account !== "chatgpt" ? (
+          {(entry.account && entry.account !== "chatgpt") || linked ? (
             <span aria-hidden="true" className="gw-pool-edit-slot" />
           ) : (
             <button
               aria-label={tf("编辑 {0}", [maskAccountName(entry.name)])}
               className="gw-icon-button gw-pool-edit"
-              onClick={onEdit}
+              onClick={() => onEdit()}
               title={entry.account === "chatgpt" ? t("编辑订阅额度策略") : t("编辑名称、地址、协议与模型")}
               type="button"
             >
@@ -760,6 +974,14 @@ function PoolRow({
       </div>
       {expanded ? (
         <div className="gw-agent-detail gw-pool-detail">
+          {linked ? (
+            <div className="gw-detail-row">
+              <span className="gw-detail-label">{t("来源")}</span>
+              <div className="gw-detail-value gw-detail-hint">
+                {t("Codex 的直连供应商，默认共享给所有 Agent：地址、Key、模型、上下文窗口和思考等级在 Codex「连接与供应商」里改，这里跟着变；在 Codex 里删掉它，这里也一起去掉")}
+              </div>
+            </div>
+          ) : null}
           {/* 模型单独一块：标题行带数量和操作，下面是模型名标签（Agent 里的完整名「供应商/模型」在悬停提示里）。 */}
           <div className="gw-detail-row gw-detail-models">
             <span className="gw-detail-label">{t("模型")}<span className="gw-detail-count">{chatModels.length}</span></span>
@@ -772,20 +994,20 @@ function PoolRow({
                 </button>
               ) : null}
             </div>
-            <span className="gw-detail-actions">
-              <EditIcon disabled={busy !== null} label={t("编辑模型列表")} onClick={() => setModelsOpen(true)} />
-              {/* 从上游同步（#2785）：先拉上游列出差异，勾选要删、要加的再写入；拉取失败不改列表。 */}
+            {linked ? null : <span className="gw-detail-actions">
+              <EditIcon disabled={busy !== null} label={t("编辑模型列表")} onClick={() => setModelsOpen("edit")} />
+              {/* 从上游同步（#2785）：打开模型弹窗就拉上游、列出差异，勾选要删、要加的再保存；拉取失败不改列表。 */}
               <button
                 className="gw-text-button gw-sync-button"
                 disabled={busy !== null}
-                onClick={() => setSyncOpen(true)}
+                onClick={() => setModelsOpen("sync")}
                 title={t("用已保存的 Key 或登录拉取上游模型，先列出差异，勾选后再改列表")}
                 type="button"
               >
                 <RefreshCw className={busy === `sync-models:${entry.id}` ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
                 {t("从上游同步")}
               </button>
-            </span>
+            </span>}
           </div>
           {imageModels.length ? (
             <div className="gw-detail-row">
@@ -801,7 +1023,7 @@ function PoolRow({
           <div className="gw-detail-row">
             <span className="gw-detail-label">{entry.account ? t("套餐") : "Key"}</span>
             <div className="gw-detail-value gw-chip-row">
-              {entry.account ? <span>{entry.plan || t("未知")}</span> : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setTestKey(keyId)} run={run} /> : <KeyCount count={entry.keyCount} />}
+              {entry.account ? <span>{entry.plan || t("未知")}</span> : linked && entry.keys?.length ? entry.keys.map((key) => <code className="gw-chip" key={key.id}>{key.masked}</code>) : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setTestKey(keyId)} run={run} /> : <KeyCount count={entry.keyCount} />}
               {failures.map((key) => (
                 <span className="gw-key-failure" key={key.keyId}>
                   {`${keyLabel(entry.keys, key.keyId)}${t("：")}${[t(failureLabel(key.lastFailure)) || t(key.state === "disabled" ? "已停用" : "冷却中"), formatRemaining(key.remainingMs)].filter(Boolean).join(" · ")}`}
@@ -833,10 +1055,10 @@ function PoolRow({
             </div>
           ) : null}
           {hasQuota ? (
-            <div className="gw-detail-row">
+            <div className={`gw-detail-row${entry.account === "chatgpt" ? " gw-quota-detail-row" : ""}`}>
               <span className="gw-detail-label">{t("额度")}</span>
               <div className="gw-detail-value gw-chip-row">
-                {entry.quota ? <QuotaWindows maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} /> : <span className="gw-muted">{entry.account ? t("尚未取得官方用量") : t("尚未取得套餐用量")}</span>}
+                {entry.account === "chatgpt" && entry.quota?.windows.length ? <AccountQuotaDetails entry={entry} /> : entry.quota ? <QuotaWindows maxAgeSeconds={entry.subscriptionPolicy?.maxAgeSeconds} quota={entry.quota} /> : <span className="gw-muted">{entry.account ? t("尚未取得官方用量") : t("尚未取得套餐用量")}</span>}
               </div>
               <span className="gw-detail-actions">
                 <button
@@ -851,13 +1073,14 @@ function PoolRow({
               </span>
             </div>
           ) : null}
+          {entry.account === "chatgpt" ? <ResetCreditsRow busy={busy} entry={entry} run={run} /> : null}
           {entry.account === "chatgpt" ? (
             <div className="gw-detail-row">
               <span className="gw-detail-label">{t("订阅额度策略")}</span>
               <div className="gw-detail-value">
                 {t("按官方窗口限制")}
               </div>
-              <span className="gw-detail-actions"><EditIcon disabled={busy !== null} label={t("编辑订阅额度策略")} onClick={onEdit} /></span>
+              <span className="gw-detail-actions"><EditIcon disabled={busy !== null} label={t("编辑订阅额度策略")} onClick={() => onEdit()} /></span>
             </div>
           ) : null}
           {/* 价格、窗口、思考等级、代理、限速不常改：收进「更多设置」，展开详情先看到模型、Key、额度。 */}
@@ -893,12 +1116,12 @@ function PoolRow({
               <span className={windows ? undefined : "gw-muted"}>{windows || t("未填写，用模型自带资料")}</span>
             </div>
             <span className="gw-detail-actions">
-              <EditIcon disabled={busy !== null || entry.models.length === 0} label={t("编辑上下文窗口")} onClick={() => setWindowsOpen(true)} />
-              {metaSyncable ? (
+              {linked ? null : <EditIcon disabled={busy !== null || entry.models.length === 0} label={t("编辑上下文窗口")} onClick={() => setWindowsOpen("edit")} />}
+              {metaSyncable && !linked ? (
                 <MetaSyncButton
                   busy={busy}
                   busyKey={`windows-sync:${entry.id}`}
-                  onClick={() => setMetaSync("windows")}
+                  onClick={() => setWindowsOpen("sync")}
                   title={t("读取上游 /models 返回的上下文窗口，先列出差异，勾选后再写入")}
                 />
               ) : null}
@@ -910,12 +1133,12 @@ function PoolRow({
               <span className={reasoning ? undefined : "gw-muted"}>{reasoning || t("按内置资料")}</span>
             </div>
             <span className="gw-detail-actions">
-              <EditIcon disabled={busy !== null || entry.models.length === 0} label={t("编辑思考等级")} onClick={() => setReasoningOpen(true)} />
-              {metaSyncable ? (
+              {linked ? null : <EditIcon disabled={busy !== null || entry.models.length === 0} label={t("编辑思考等级")} onClick={() => setReasoningOpen("edit")} />}
+              {metaSyncable && !linked ? (
                 <MetaSyncButton
                   busy={busy}
                   busyKey={`reasoning-sync:${entry.id}`}
-                  onClick={() => setMetaSync("reasoning")}
+                  onClick={() => setReasoningOpen("sync")}
                   title={t("读取上游 /models 返回的思考等级，先列出差异，勾选后再写入")}
                 />
               ) : null}
@@ -949,7 +1172,7 @@ function PoolRow({
                 {headersSummary ? <code className="gw-chip" title={t("测试连接、获取模型和实际请求都会带上")}>{headersSummary}</code> : <span className="gw-muted">{t("未设置")}</span>}
               </div>
               <span className="gw-detail-actions">
-                <EditIcon disabled={busy !== null} label={t("编辑自定义请求头")} onClick={onEdit} />
+                {linked ? null : <EditIcon disabled={busy !== null} label={t("编辑自定义请求头")} onClick={() => onEdit("headers")} />}
               </span>
             </div>
           ) : null}
@@ -976,35 +1199,44 @@ function PoolRow({
                   </button>
                 ) : null}
               </span>
-              <button className="gw-danger-link" disabled={busy !== null} onClick={() => void remove()} type="button">
-                {t("删除")}
-              </button>
+              {linked ? null : (
+                <button className="gw-danger-link" disabled={busy !== null} onClick={() => void remove()} type="button">
+                  {t("删除")}
+                </button>
+              )}
             </div>
           </div>
         </div>
       ) : null}
-      {testKey !== undefined ? <ProviderTestDialog entry={entry} keyId={testKey} onEditSubscription={onEdit} onClose={() => setTestKey(undefined)} /> : null}
-      {metaSync ? (
-        <ProviderMetaSyncDialog
+      {testKey !== undefined ? <ProviderTestDialog entry={entry} keyId={testKey} onEditSubscription={() => onEdit()} onClose={() => setTestKey(undefined)} /> : null}
+      {modelsOpen ? (
+        <ProviderModelsDialog
           busy={busy !== null}
           entry={entry}
-          kind={metaSync}
-          onApplyReasoning={(picks) => void applyReasoningSync(picks)}
-          onApplyWindows={(picks) => void applyWindowsSync(picks)}
-          onCancel={() => setMetaSync(null)}
+          onCancel={() => setModelsOpen(null)}
+          onSave={(models, defaultModel, sync) => void saveModels(models, defaultModel, sync)}
+          syncOnOpen={modelsOpen === "sync"}
         />
       ) : null}
-      {syncOpen ? (
-        <ProviderSyncDialog busy={busy !== null} entry={entry} onApply={(remove, add) => void applySync(remove, add)} onCancel={() => setSyncOpen(false)} />
-      ) : null}
-      {modelsOpen ? (
-        <ProviderModelsDialog busy={busy !== null} entry={entry} onCancel={() => setModelsOpen(false)} onSave={(models, defaultModel) => void saveModels(models, defaultModel)} />
-      ) : null}
       {reasoningOpen ? (
-        <ProviderReasoningDialog busy={busy !== null} entry={entry} onCancel={() => setReasoningOpen(false)} onSave={(modelMetadata) => void saveReasoning(modelMetadata)} />
+        <ProviderReasoningDialog
+          busy={busy !== null}
+          entry={entry}
+          onCancel={() => setReasoningOpen(null)}
+          onSave={(modelMetadata, synced) => void saveReasoning(modelMetadata, synced)}
+          syncOnOpen={reasoningOpen === "sync"}
+          upstreamSync={metaSyncable}
+        />
       ) : null}
       {windowsOpen ? (
-        <ProviderWindowsDialog busy={busy !== null} entry={entry} onCancel={() => setWindowsOpen(false)} onSave={(modelWindows, fallback, autoCompact) => void saveWindows(modelWindows, fallback, autoCompact)} />
+        <ProviderWindowsDialog
+          busy={busy !== null}
+          entry={entry}
+          onCancel={() => setWindowsOpen(null)}
+          onSave={(modelWindows, fallback, autoCompact, synced) => void saveWindows(modelWindows, fallback, autoCompact, synced)}
+          syncOnOpen={windowsOpen === "sync"}
+          upstreamSync={metaSyncable}
+        />
       ) : null}
       {accessOpen ? (
         <ProviderNewApiAccessDialog
@@ -1031,7 +1263,7 @@ function PoolRow({
   );
 }
 
-/** 详情里「上下文窗口」「思考等级」的「从上游同步」（#2807）。 */
+/** 详情里「上下文窗口」「思考等级」的「从上游同步」（#2807）：打开对应弹窗并展开同步面板。 */
 function MetaSyncButton({ busy, busyKey, title, onClick }: { busy: string | null; busyKey: string; title: string; onClick: () => void }) {
   return (
     <button className="gw-text-button gw-sync-button" disabled={busy !== null} onClick={onClick} title={title} type="button">
@@ -1053,10 +1285,8 @@ function EditIcon({ label, disabled, onClick }: { label: string; disabled: boole
 /** 添加时给哪些 Agent 用：一排可切换的 Agent，默认按各自的「添加供应商时自动加入」。 */
 function AgentPicks({ payload, picked, onChange }: { payload: GatewayPayload | null; picked: GatewayAgentId[]; onChange: (next: GatewayAgentId[]) => void }) {
   // 只列内置的三个和已接入的通用 Agent；装了但没接入的不在这里出现。
-  // 没勾选的 Agent 不列（保持各自的默认）；单 Agent 模式下只有一个可选，整行不显示。
-  const focus = useAgentFocus();
-  const agents = visibleAgents(focus, glanceAgents(payload?.agents));
-  if (!agents.length || singleAgent(focus)) return null;
+  const agents = glanceAgents(payload?.agents);
+  if (!agents.length) return null;
   return (
     <div className="gw-agent-picks">
       <span>{t("添加后给这些 Agent 用")}</span>
@@ -1081,19 +1311,18 @@ function AgentPicks({ payload, picked, onChange }: { payload: GatewayPayload | n
   );
 }
 
-type CatalogItem = { key: string; name: string; added?: boolean; icon?: ReactNode; onClick: () => void };
+type CatalogItem = { key: string; name: string; sub?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
 
 /** 编辑时给哪些 Agent 用（#3030）：每个已接入 Agent 一个开关，改的是各自的「挑选」排除列表。 */
 function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload | null; busy: string | null; run: Run; entry: GatewayPoolEntry }) {
-  const focus = useAgentFocus();
   const connected = connectedAgents(payload);
   // 只列已接入的 Agent：没接入的谈不上用不用这家供应商。
-  const agents = visibleAgents(focus, glanceAgents(payload?.agents)).filter((agent) => connected.includes(agent.agent));
-  if (!agents.length || singleAgent(focus)) return null;
+  const agents = glanceAgents(payload?.agents).filter((agent) => connected.includes(agent.agent));
+  if (!agents.length) return null;
   const toggle = (agent: GatewayAgentId, on: boolean) => {
     const binding = payload?.gateway.bindings[agent];
     if (!binding) return;
-    void run(`pool:${agent}:${entry.id}`, "save_gateway_binding", { agent, binding: { ...binding, poolExclude: poolExcludeToggle(binding.poolExclude, entry.id, on) } }, t("保存网关绑定"));
+    void run(`pool:${agent}:${entry.id}`, "save_gateway_binding", { agent, binding: { ...binding, poolExclude: poolExcludeToggle(binding.poolExclude, entry.id, on) } }, t("保存本地服务绑定"));
   };
   return (
     <div className="gw-agent-picks">
@@ -1119,18 +1348,21 @@ function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload
   );
 }
 
-/** 「添加供应商」目录：订阅、供应商（厂商 API）、中转、本机；「导入…」从直连模式复制。 */
+/** 「添加供应商」目录：三列微卡片网格、分类胶囊筛选、顶部一键自定义配置；按所在 Agent 页独立归属。 */
 function ProviderCatalog({
   payload,
   busy,
   run,
-  notify,
+  notify: _notify,
   onClose,
   onPreset,
   onCustom,
   onLogin,
   agentPicks,
   skipAgents,
+  owner,
+  scope,
+  directOnly = false,
 }: {
   payload: GatewayPayload | null;
   busy: string | null;
@@ -1142,77 +1374,156 @@ function ProviderCatalog({
   onLogin: (kind: AccountKind) => void;
   agentPicks: ReactNode;
   skipAgents: GatewayAgentId[];
+  /** 同 ProviderAdder 的 `owner`。 */
+  owner?: "claude";
+  /** 所在 Agent 页：独立模式下隐藏顶部重复的「导入…」与底部全局 Agent 勾选。 */
+  scope?: "codex" | "claude" | "claude-desktop";
+  /** 直连模式下不显示只能经本地服务代登录的订阅账号。 */
+  directOnly?: boolean;
 }) {
   const [query, setQuery] = useState("");
+  const [category, setCategory] = useState<string>("all");
   const [importing, setImporting] = useState(false);
-  const presets = useMemo(() => gatewayPresets(), []);
+  const sponsors = useSponsorPresets();
+  const presets = useMemo(() => gatewayPresets(sponsors), [sponsors]);
   const needle = query.trim().toLowerCase();
   const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets
     .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl))
-    .map((preset) => ({ key: preset.key, name: preset.name, added: presetAdded(payload, preset), onClick: () => onPreset(preset) }));
+    .map((preset) => ({
+      key: preset.key,
+      name: preset.name,
+      sub: presetHost(preset.baseUrl),
+      added: presetAdded(payload, preset),
+      onClick: () => onPreset(preset),
+    }));
   const loggedIn = (kind: AccountKind) => Boolean(payload?.pool.some((entry) => entry.account === kind));
-  const subscriptions: CatalogItem[] = (
+  const subscriptions: CatalogItem[] = directOnly ? [] : (
     [
-      { kind: "chatgpt", name: "ChatGPT", icon: "openai" },
-      { kind: "chatgpt-api", name: "ChatGPT API", icon: "openai" },
-      { kind: "copilot", name: "GitHub Copilot", icon: "githubcopilot" },
-      { kind: "grok", name: "SuperGrok", icon: "grok" },
-      ...(payload?.subscriptions ?? []).map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name, icon: item.id })),
-    ] as Array<{ kind: AccountKind; name: string; icon: string }>
+      { kind: "chatgpt", name: "ChatGPT", sub: t("官方订阅") },
+      { kind: "chatgpt-api", name: "ChatGPT API", sub: t("官方账号") },
+      { kind: "copilot", name: "GitHub Copilot", sub: t("官方订阅") },
+      { kind: "grok", name: "SuperGrok", sub: t("官方订阅") },
+    ] as Array<{ kind: AccountKind; name: string; sub: string }>
   )
     .filter((item) => hit(item.name, t("订阅")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
+      sub: item.sub,
       added: loggedIn(item.kind),
       onClick: () => onLogin(item.kind),
     }));
-  const local: CatalogItem[] = [
-    ...presetItems("local"),
-    ...(hit(t("自定义")) ? [{ key: "custom", name: t("自定义"), icon: <span className="gw-avatar gw-avatar-plus" data-size="sm"><Plus className="h-3.5 w-3.5" /></span>, onClick: onCustom }] : []),
-  ];
-  const sections: Array<{ key: string; title: string; hint: string; items: CatalogItem[] }> = [
-    { key: "sponsor", title: t("赞助商"), hint: t("支持 Codex++ 的服务商"), items: presetItems("sponsor") },
-    { key: "subscription", title: t("订阅"), hint: t("登录即可，无需密钥；与 Codex 自己的登录互不影响"), items: subscriptions },
-    { key: "vendor", title: t("供应商"), hint: t("模型厂商的 API"), items: presetItems("vendor") },
-    { key: "relay", title: t("中转"), hint: t("一个密钥用多家模型"), items: presetItems("relay") },
-    { key: "local", title: t("本机"), hint: t("本机运行的模型服务，或任意兼容地址"), items: local },
+  // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
+  const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
+    .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
+    .filter((item) => hit(item.name, t("订阅"), t("实验")))
+    .map((item) => ({
+      key: `login:${item.kind}`,
+      name: item.name,
+      sub: t("实验订阅"),
+      added: loggedIn(item.kind),
+      onClick: () => onLogin(item.kind),
+    }));
+  const allSections: Array<{ key: string; tabLabel: string; title: string; hint: string; items: CatalogItem[] }> = [
+    { key: "sponsor", tabLabel: t("赞助商"), title: t("赞助商"), hint: t("支持 Codex++ 的服务商"), items: presetItems("sponsor") },
+    { key: "subscription", tabLabel: t("订阅登录"), title: t("订阅"), hint: t("登录即可，无需密钥；与 Codex 自己的登录互不影响"), items: subscriptions },
+    { key: "vendor", tabLabel: t("模型厂商"), title: t("模型厂商"), hint: t("模型厂商的 API"), items: presetItems("vendor") },
+    { key: "relay", tabLabel: t("中转"), title: t("中转"), hint: t("一个密钥用多家模型"), items: presetItems("relay") },
+    { key: "local", tabLabel: t("本机"), title: t("本机"), hint: t("本机运行的模型服务"), items: presetItems("local") },
+    { key: "experimental", tabLabel: t("实验订阅"), title: t("实验订阅"), hint: t("冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险；不再新增"), items: experimentalSubscriptions },
   ].filter((section) => section.items.length);
 
+  // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
+  const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
+  const visibleSections = activeCategory === "all" ? allSections : allSections.filter((section) => section.key === activeCategory);
+  const scopeLabel = scope === "codex" ? "Codex" : scope === "claude" ? "Claude Code" : scope === "claude-desktop" ? "Claude Desktop" : null;
+
   // Esc 栈：从这里打开的「导入…」在上面一层，Esc 先关导入，不会把整个添加流程关掉。
-  useEscapeLayer(true, onClose);
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
 
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="gw-modal gw-catalog-modal" role="dialog" aria-label={t("添加供应商")}>
-        <header>
-          <strong>{t("添加供应商")}</strong>
-          <label className="gw-sheet-search">
-            <Search className="h-4 w-4" />
-            <input autoFocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
-          </label>
-          <button className="gw-text-button" onClick={() => setImporting(true)} type="button">{t("导入…")}</button>
-          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal gw-catalog-modal">
+        <header className="gw-catalog-head">
+          <div className="gw-catalog-title-row">
+            <strong id={titleId}>{t("添加供应商")}</strong>
+            {scopeLabel ? <span className="gw-catalog-scope">{scopeLabel}</span> : null}
+          </div>
+          <div className="gw-catalog-head-actions">
+            {!scope ? <button className="gw-text-button" onClick={() => setImporting(true)} type="button">{t("导入…")}</button> : null}
+            <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
+          </div>
         </header>
+        <div className="gw-catalog-toolbar">
+          <label className="gw-sheet-search gw-catalog-search">
+            <Search className="h-4 w-4" />
+            <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
+          </label>
+          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+            <Plus className="h-3.5 w-3.5" />
+            <span>{t("自定义配置")}</span>
+          </button>
+        </div>
+        {allSections.length > 1 ? (
+          <div className="gw-catalog-tabs" role="tablist" aria-label={t("供应商分类")}>
+            <button
+              aria-selected={activeCategory === "all"}
+              className="gw-catalog-tab"
+              data-active={activeCategory === "all"}
+              onClick={() => setCategory("all")}
+              role="tab"
+              type="button"
+            >
+              {t("全部")}
+            </button>
+            {allSections.map((section) => (
+              <button
+                aria-selected={activeCategory === section.key}
+                className="gw-catalog-tab"
+                data-active={activeCategory === section.key}
+                key={section.key}
+                onClick={() => { setQuery(""); setCategory(section.key); }}
+                role="tab"
+                type="button"
+              >
+                {section.tabLabel}
+              </button>
+            ))}
+          </div>
+        ) : null}
         <div className="gw-modal-body gw-catalog">
-          {sections.map((section) => (
+          {visibleSections.map((section) => (
             <section className="gw-catalog-section" key={section.key}>
               <h4>{section.title} <span>{section.hint}</span></h4>
               <div className="gw-catalog-grid">
                 {section.items.map((item) => (
                   <button className="gw-catalog-item" disabled={busy !== null} key={item.key} onClick={item.onClick} type="button">
-                    {item.icon ?? <Avatar name={item.name} size="sm" />}
-                    <span>{item.name}</span>
-                    {item.added ? <i className="gw-dot" data-tone="added" title={t("已在供应商池里")} /> : null}
+                    <span className="gw-catalog-icon">{item.icon ?? <Avatar name={item.name} size="sm" />}</span>
+                    <span className="gw-catalog-copy">
+                      <span className="gw-catalog-name">
+                        <strong>{maskAccountName(item.name)}</strong>
+                        {item.added ? <span className="gw-catalog-added">{t("已添加")}</span> : null}
+                      </span>
+                      {item.sub ? <small>{item.sub}</small> : null}
+                    </span>
                   </button>
                 ))}
               </div>
             </section>
           ))}
-          {sections.length === 0 ? <div className="gw-empty">{t("没有匹配的供应商")}</div> : null}
+          {visibleSections.length === 0 ? (
+            <div className="gw-empty">
+              <p>{t("没有匹配的供应商")}</p>
+              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+                <Plus className="h-3.5 w-3.5" />
+                <span>{t("自定义配置")}</span>
+              </button>
+            </div>
+          ) : null}
         </div>
-        <footer className="gw-catalog-foot">{agentPicks}</footer>
+        {agentPicks ? <footer className="gw-catalog-foot">{agentPicks}</footer> : null}
       </div>
       {importing ? (
         <ImportDialog
@@ -1220,6 +1531,7 @@ function ProviderCatalog({
           busy={busy}
           onClose={() => setImporting(false)}
           onLogin={() => { setImporting(false); onLogin("chatgpt"); }}
+          owner={owner}
           payload={payload}
           run={run}
           skipAgents={skipAgents}
@@ -1242,6 +1554,7 @@ function ImportDialog({
   onLogin,
   skipAgents,
   agentPicks,
+  owner,
 }: {
   payload: GatewayPayload | null;
   busy: string | null;
@@ -1250,21 +1563,21 @@ function ImportDialog({
   onLogin: () => void;
   skipAgents: GatewayAgentId[];
   agentPicks?: ReactNode;
+  /** 同 ProviderAdder 的 `owner`。 */
+  owner?: "claude";
 }) {
-  useEscapeLayer(true, onClose);
+  const titleId = useId();
+  const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const candidates = importCandidates(payload);
   const keyOf = (item: ImportCandidate) => `${item.source}:${item.id}`;
-  const [picked, setPicked] = useState<Set<string>>(() => new Set(candidates.filter((item) => !item.imported).map(keyOf)));
-  const toggle = (key: string) => {
-    const next = new Set(picked);
-    if (next.has(key)) next.delete(key);
-    else next.add(key);
-    setPicked(next);
-  };
+  // 默认勾上还没导入的。Magpie 的两种导入方式（当作一个上游 / 复制它的供应商）二选一：默认是当作上游，勾了一种会取消另一种。
+  const pendingKeys = () => new Set(pendingImports(payload).map(keyOf));
+  const [picked, setPicked] = useState<Set<string>>(pendingKeys);
+  const toggle = (item: ImportCandidate) => setPicked(togglePoolPick(picked, item, candidates));
   const chosen = candidates.filter((item) => picked.has(keyOf(item)));
   const submit = async () => {
     const items = chosen.map((item) => ({ source: item.source, id: item.id }));
-    if (await run("import:batch", "import_gateway_providers", { items, skipAgents }, t("导入供应商"))) onClose();
+    if (await run("import:batch", "import_gateway_providers", { items, skipAgents, ...(owner ? { owner } : {}) }, t("导入供应商"))) onClose();
   };
   const codexEntry = (id: string) => payload?.codexProviders.find((entry) => entry.id === id);
   const aggregate = (id: string) => payload?.codexAggregates?.find((item) => item.id === id);
@@ -1280,6 +1593,15 @@ function ImportDialog({
       }
       case "claude":
         return t("Anthropic 协议，原样转发");
+      case "ccswitch":
+        return t("CC Switch 里的 Claude 供应商，复制一份进本地服务");
+      case "claudemom":
+        return t("ClaudeMom 的上游，Anthropic 协议");
+      case "magpie":
+        // `@gateway` 不是复制某一家，而是把 Magpie 本身当作一个上游（指向它的本地网关）。
+        return item.id === MAGPIE_UPSTREAM_ID
+          ? t("把 Magpie 当作一个上游：请求经 Magpie 转发，用它里面的账号和路由，Magpie 要开着；和下面的复制二选一")
+          : t("Magpie 的供应商，复制一份进本地服务，模型导入后自动获取；和上面的当作上游二选一");
       case "grok":
         return t("Grok 页里配置的供应商");
       default:
@@ -1290,27 +1612,31 @@ function ImportDialog({
     { key: "codex", title: t("Codex 的供应商") },
     { key: "aggregate", title: t("模型组（来自 Codex 的聚合供应商）") },
     { key: "claude", title: t("Claude Code 的供应商") },
+    { key: "ccswitch", title: t("CC Switch 里的 Claude 供应商") },
+    { key: "claudemom", title: t("ClaudeMom 的上游") },
+    { key: "magpie", title: t("Magpie 的供应商") },
     { key: "grok", title: t("Grok 的供应商") },
     { key: "opencode", title: t("OpenCode 里保存的 Key") },
   ];
   const official = payload?.codexOfficial ?? [];
   const chatgptLoggedIn = Boolean(payload?.pool.some((entry) => entry.account === "chatgpt"));
-  const pending = candidates.filter((item) => !item.imported);
+  // 「全选未导入的」就是默认会导的那些：Magpie 只含「当作上游」那一条（它和复制二选一）。
+  const pending = pendingImports(payload);
   const allPicked = pending.length > 0 && pending.every((item) => picked.has(keyOf(item)));
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) onClose(); }}>
-      <div className="gw-modal gw-import-modal">
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal gw-import-modal">
         <header>
-          <strong>{t("从直连模式导入")}</strong>
+          <strong id={titleId}>{t("从直连模式导入")}</strong>
           {pending.length ? (
-            <button className="gw-text-button" onClick={() => setPicked(allPicked ? new Set() : new Set(pending.map(keyOf)))} type="button">
+            <button className="gw-text-button" onClick={() => setPicked(allPicked ? new Set() : pendingKeys())} type="button">
               {allPicked ? t("全不选") : t("全选未导入的")}
             </button>
           ) : null}
           <button aria-label={t("关闭")} className="gw-icon-button" onClick={onClose} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body">
-          <p className="gw-muted gw-import-note">{t("复制一份进网关，之后两边各改各的，互不影响。")}</p>
+          <p className="gw-muted gw-import-note">{t("复制一份进本地服务，之后两边各改各的，互不影响。")}</p>
           {sections.map((section) => {
             const items = candidates.filter((item) => item.source === section.key);
             if (!items.length) return null;
@@ -1321,7 +1647,7 @@ function ImportDialog({
                   const key = keyOf(item);
                   const on = picked.has(key);
                   return (
-                    <button aria-pressed={on} className="gw-import-item" data-on={on} disabled={busy !== null} key={key} onClick={() => toggle(key)} type="button">
+                    <button aria-pressed={on} className="gw-import-item" data-on={on} disabled={busy !== null} key={key} onClick={() => toggle(item)} type="button">
                       <span className="gw-import-check">{on ? <Check className="h-3.5 w-3.5" /> : null}</span>
                       <Avatar name={item.name} size="sm" />
                       <span>
@@ -1344,10 +1670,10 @@ function ImportDialog({
                   <Avatar name={item.name} size="sm" />
                   <span>
                     <strong>{maskAccountName(item.name)}</strong>
-                    <small>{t("不能复制：两边共用登录会互相把对方刷失效，需要在网关里单独登录一次")}</small>
+                    <small>{t("不能复制：两边共用登录会互相把对方刷失效，需要在本地服务里单独登录一次")}</small>
                   </span>
                   {chatgptLoggedIn ? (
-                    <em className="gw-import-badge">{t("网关已登录 ChatGPT")}</em>
+                    <em className="gw-import-badge">{t("本地服务已登录 ChatGPT")}</em>
                   ) : (
                     <button className="gw-text-button strong" disabled={busy !== null} onClick={onLogin} type="button">{t("去登录")}</button>
                   )}
@@ -1371,7 +1697,9 @@ function ImportDialog({
 
 /** Copilot 设备码登录：显示验证码，等你在 GitHub 页面里输入并授权。关掉弹窗（含 Esc）就是取消登录。 */
 function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify: Notify; onCancel: () => void }) {
-  useEscapeLayer(true, onCancel);
+  // 点遮罩不关（关掉就是取消登录，误点代价大）；Esc、关闭键照常取消。
+  const titleId = useId();
+  const { dialogProps } = useModalShell<HTMLDivElement>({ onClose: onCancel, labelledBy: titleId, dismissOnBackdrop: false });
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(code.userCode);
@@ -1382,9 +1710,9 @@ function DeviceCodeDialog({ code, notify, onCancel }: { code: DeviceCode; notify
   };
   return createPortal(
     <div className="gw-modal-backdrop gw-portal">
-      <div className="gw-modal gw-device-modal">
+      <div {...dialogProps} className="gw-modal gw-device-modal">
         <header>
-          <strong>{code.title ?? t("登录 GitHub Copilot")}</strong>
+          <strong id={titleId}>{code.title ?? t("登录 GitHub Copilot")}</strong>
           <button aria-label={t("取消登录")} className="gw-icon-button" onClick={onCancel} title={t("取消登录")} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body">
@@ -1415,16 +1743,18 @@ function SubscriptionLoginDialog({
   onCancel: () => void;
   onStart: (method: SubscriptionLoginMethod, input: string) => void;
 }) {
-  useEscapeLayer(true, onCancel);
   const [method, setMethod] = useState<SubscriptionLoginMethod>(item.methods[0] ?? "browser");
   const [input, setInput] = useState("");
   const ready = method !== "paste" || input.trim().length > 0;
+  const titleId = useId();
+  // 粘贴了 token / Cookie 再误点遮罩或 Esc：先确认，不丢。
+  const { backdropProps, dialogProps, requestClose } = useModalShell<HTMLDivElement>({ onClose: onCancel, dirty: input.trim() !== "", labelledBy: titleId });
   return createPortal(
-    <div className="gw-modal-backdrop gw-portal" onMouseDown={(event) => { if (event.target === event.currentTarget) onCancel(); }}>
-      <div className="gw-modal gw-device-modal" role="dialog" aria-label={tf("登录 {0}", [item.name])}>
+    <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
+      <div {...dialogProps} className="gw-modal gw-device-modal">
         <header>
-          <strong>{tf("登录 {0}", [item.name])}</strong>
-          <button aria-label={t("关闭")} className="gw-icon-button" onClick={onCancel} type="button"><X className="h-4 w-4" /></button>
+          <strong id={titleId}>{tf("登录 {0}", [item.name])}</strong>
+          <button aria-label={t("关闭")} className="gw-icon-button" onClick={() => void requestClose()} type="button"><X className="h-4 w-4" /></button>
         </header>
         <div className="gw-modal-body">
           {item.note ? <p className="gw-muted">{t(item.note)}</p> : null}
@@ -1440,12 +1770,12 @@ function SubscriptionLoginDialog({
             </div>
           ) : null}
           {method === "paste" ? (
-            <textarea autoFocus className="gw-textarea" onChange={(event) => setInput(event.currentTarget.value)} placeholder={t("粘贴 token、Cookie 或导出的登录文件内容")} rows={4} value={input} />
+            <textarea autoFocus className="gw-textarea" data-autofocus onChange={(event) => setInput(event.currentTarget.value)} placeholder={t("粘贴 token、Cookie 或导出的登录文件内容")} rows={4} value={input} />
           ) : null}
         </div>
         <footer>
           <span className="gw-error" />
-          <button className="gw-soft-button" onClick={onCancel} type="button">{t("取消")}</button>
+          <button className="gw-soft-button" onClick={() => void requestClose()} type="button">{t("取消")}</button>
           <button className="gw-primary-button" disabled={!ready} onClick={() => onStart(method, input.trim())} type="button">{t("开始登录")}</button>
         </footer>
       </div>

@@ -59,7 +59,54 @@ describe("供应商编辑函数打包（42 分片）", () => {
     assert.equal(api.relayProfileDeleteIssue(settings, "b"), null);
     assert.deepEqual(api.removeRelayProfile(settings, "b").relayProfiles.map((profile: any) => profile.id), ["a"]);
   });
+
+  it("网关接管期间保存直连档案，切回混合模式恢复原来的配置（#3190）", () => {
+    const api = loadEditing();
+    const gateway = api.normalizeRelayProfile(pureProfile("codex-plus-gateway", "https://gateway.test", "fixture"));
+    const mixed = api.normalizeRelayProfile({ ...pureProfile("direct", "https://original.test", "fixture"),
+      relayMode: "official", officialMixApiKey: true, authContents: "", modelRoutes: [] });
+    const settings = { activeRelayId: gateway.id, relayProfiles: [gateway], aggregateRelayProfiles: [], activeAggregateRelayId: "" };
+    const official = api.applyRelayProfilePatchToFiles(mixed, { officialMixApiKey: false });
+    assert.equal(official.configContents, "");
+    const saved = api.addRelayProfile(settings, official);
+    assert.equal(saved.activeRelayId, gateway.id);
+    const loaded = saved.relayProfiles.find((profile: any) => profile.id === mixed.id);
+    const restored = api.applyRelayProfilePatchToFiles({ ...loaded, upstreamBaseUrl: "", baseUrl: "", apiKey: "" }, { officialMixApiKey: true });
+    assert.equal(restored.configContents, mixed.configContents);
+    assert.equal(restored.upstreamBaseUrl, "https://original.test");
+    assert.equal(restored.inactiveMixedApi, undefined);
+  });
 });
+
+/**
+ * 桩 DOM 元素：带一组 data-* 属性，closest 只认属性选择器（"[data-x]" / "[data-x=\"v\"]"）和 "button"，
+ * 足够驱动页面的点击 / 输入分发。
+ */
+class FakeElement {
+  dataset: Record<string, string> = {};
+  disabled = false;
+  attrs: Record<string, string>;
+  value: string;
+  constructor(attrs: Record<string, string> = {}, value = "") {
+    this.attrs = attrs;
+    this.value = value;
+    for (const [name, attrValue] of Object.entries(attrs)) {
+      if (!name.startsWith("data-")) continue;
+      this.dataset[name.slice(5).replace(/-([a-z])/g, (_, letter: string) => letter.toUpperCase())] = attrValue;
+    }
+  }
+  closest(selector: string) {
+    if (selector === "button") return this;
+    for (const match of selector.matchAll(/\[([a-z-]+)(?:="([^"]*)")?\]/g)) {
+      if (match[1] in this.attrs && (match[2] === undefined || this.attrs[match[1]] === match[2])) return this;
+    }
+    return null;
+  }
+}
+
+function fake(attrs: Record<string, string>, value = "") {
+  return new FakeElement(attrs, value);
+}
 
 /** 在桩环境里执行 43 分片，拿到内部函数。 */
 function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: (question: any) => any }) {
@@ -67,7 +114,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
   const toasts: string[] = [];
   const document = { querySelector: () => null, querySelectorAll: () => [], activeElement: null, hidden: false };
   const api = new Function(
-    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "codexPlusMenuIcons",
+    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "codexPlusMenuIcons", "Element", "HTMLElement",
     `${pageSource}\n${gatewaySource}\nreturn { state: codexPlusProviderPageState, applyList: codexPlusProviderApplyList, commit: codexPlusProviderCommit,
       use: codexPlusProviderUse, selectKey: codexPlusProviderSelectKey, applyModelLines: codexPlusProviderApplyModelLines,
       modelLines: codexPlusProviderModelLines, duplicate: codexPlusProviderDuplicate, renderPage: renderCodexPlusProviderPage,
@@ -75,7 +122,10 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       gwEditable: codexPlusGatewayEditable, gwConnect: codexPlusGatewayConnect, gwOpenDisconnect: codexPlusGatewayOpenDisconnect,
       gwApplyDisconnect: codexPlusGatewayApplyDisconnect, gwInput: codexPlusGatewayHandleInput, gwStartNew: codexPlusGatewayStartNew,
       modelEditor: codexPlusProviderModelEditor, windowLabel: codexPlusProviderWindowLabel,
-      detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged };`,
+      detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
+      startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
+      unifiedList: renderCodexPlusProviderUnifiedList, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
+      login: renderCodexPlusLoginIdentity, loginChoose: codexPlusLoginIdentityChoose };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -88,6 +138,8 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
     document,
     // 41 分片的菜单图标，桩里不加载 41。
     { chevron: "<svg data-icon=\"chevron\"></svg>", check: "<svg data-icon=\"check\"></svg>" },
+    FakeElement,
+    FakeElement,
   );
   return { ...api, calls, toasts };
 }
@@ -223,8 +275,10 @@ describe("供应商页（43 分片）", () => {
 
   it("新入口登记进所有写死内置 id 的地方", () => {
     assert.match(renderer, /codexPlusRailProviderId = "codex-plus-rail-provider"/);
-    assert.match(renderer, /\{ id: codexPlusRailProviderId, label: "供应商", iconMarkup: icons\.provider, withStatus: false, onActivate: openCodexPlusProviderPage \}/);
-    assert.match(renderer, /\[codexPlusRailProviderId, "provider"\],/);
+    // 图标栏只留 Codex++：供应商收进它左栏的「页面」一节，旧入口摘掉。
+    assert.match(renderer, /\{ entry: "provider", label: "供应商", icon: icons\.provider, open: \(\) => openCodexPlusProviderPage\(\) \}/);
+    assert.match(renderer, /\[codexPlusRailNavId, \["home", \.\.\.codexPlusFoldedPages\(\)\.map\(\(page\) => page\.entry\)\]\],/, "打开时亮 Codex++ 入口");
+    assert.match(pageSource, /document\.body\.appendChild\(overlay\);\n(?:\s*\/\/[^\n]*\n)*\s*installCodexPlusEmbeddedNav\(overlay(?:, codexPlus\w+SectionNav)?\);/, "在 Codex++ 页面里面打开：最左边保留 Codex++ 分组栏");
     assert.match(renderer, /if \(tab === codexPlusProviderTab\) return "provider";/);
     assert.match(renderer, /\[codexPlusRailNavId, codexPlusRailProviderId, codexPlusRailRemoteId, codexPlusRailWeixinId, codexPlusRailTasksId, codexPlusRailExtensionsId, codexPlusRailSponsorId, codexPlusRailPluginMarketId\]\.forEach/);
     // 两处图标栏点击监听都要排除新入口，否则点它会把刚打开的页面关掉。
@@ -234,6 +288,76 @@ describe("供应商页（43 分片）", () => {
     assert.match(pageSource, /data-codex-plus-active-tab="\$\{codexPlusProviderTab\}"/);
     assert.match(pageSource, /window\.__codexPlusExtensionPageCleanup = \(\) => \{/);
   });
+
+  function aggregateListResult(revision = "r1") {
+    const base = listResult(revision);
+    base.settings.relayProfiles.push({ id: "agg", name: "AGG", relayMode: "aggregate", protocol: "responses", sessionProvider: "custom",
+      apiKeys: [], modelRoutes: [], customHeaders: [], configContents: "", authContents: "" } as any);
+    (base.settings as any).aggregateRelayProfiles = [{ id: "agg", name: "AGG", sessionProvider: "custom", modelAggregationEnabled: false,
+      strategy: "failover", members: [{ relayId: "a", weight: 1 }], routes: [], defaultRelayId: "" }];
+    return base;
+  }
+
+  it("聚合供应商在本页编辑：成员、权重、策略、路由一起提交到 aggregateRelayProfiles", async () => {
+    const page = loadPage({ postJson: (path) => (path === "/providers/commit" ? aggregateListResult("r2") : aggregateListResult()) });
+    page.applyList(aggregateListResult());
+    page.state.selectedId = "agg";
+    page.applyList(aggregateListResult());
+    const html = page.detail();
+    assert.doesNotMatch(html, /管理器里编辑|<select|type="checkbox"/);
+    assert.match(html, /data-codex-provider-agg-member="b"/);
+    assert.match(html, /data-codex-provider-action="save"/);
+    assert.doesNotMatch(html, /data-codex-provider-action="test"/, "聚合没有单独的连接测试");
+
+    await page.click({ target: fake({ "data-codex-provider-agg-member": "b" }) });
+    page.input({ target: fake({ "data-codex-provider-agg-weight": "b" }, "3") });
+    page.menuChanged("agg-strategy", "weightedRoundRobin");
+    await page.click({ target: fake({ "data-codex-provider-action": "agg-route-add" }) });
+    page.input({ target: fake({ "data-codex-provider-agg-route-pattern": "0" }, "deepseek-*") });
+    page.input({ target: fake({ "data-codex-provider-agg-route-priority": "0" }, "5") });
+    page.menuChanged("agg-route-target", "b", fake({ "data-agg-route-index": "0" }));
+    assert.equal(page.state.dirty, true);
+
+    await page.save();
+    const sent = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
+    assert.ok(sent, page.state.status);
+    const aggregate = sent.payload.aggregateRelayProfiles.find((item: any) => item.id === "agg");
+    assert.equal(aggregate.strategy, "weightedRoundRobin");
+    assert.deepEqual(aggregate.members, [{ relayId: "a", weight: 1 }, { relayId: "b", weight: 3 }]);
+    assert.deepEqual(aggregate.routes, [{ pattern: "deepseek-*", relayId: "b", priority: 5 }]);
+    assert.equal(sent.payload.activate, undefined, "只保存，不切换");
+  });
+
+  it("新建模型聚合：没有默认成员时不提交，设好默认成员后带着新聚合提交", async () => {
+    const page = loadPage({ postJson: (path) => (path === "/providers/commit" ? aggregateListResult("r2") : aggregateListResult()) });
+    page.applyList(aggregateListResult());
+    page.startNew("model");
+    const id = page.state.draft.id;
+    assert.equal(page.state.isNew, true);
+    assert.equal(page.state.draft.aggregate.modelAggregationEnabled, true);
+    assert.match(page.detail(), /data-codex-provider-agg-mode="model"/);
+
+    // 去掉唯一的成员：默认成员跟着清空，保存被校验拦下。
+    await page.click({ target: fake({ "data-codex-provider-agg-member": "a" }) });
+    await page.save();
+    assert.equal(page.calls.filter((call: { path: string }) => call.path === "/providers/commit").length, 0);
+    assert.match(page.state.status, /至少需要|默认供应商/);
+
+    await page.click({ target: fake({ "data-codex-provider-agg-member": "a" }) });
+    await page.click({ target: fake({ "data-codex-provider-agg-member": "b" }) });
+    await page.click({ target: fake({ "data-codex-provider-agg-default": "b" }) });
+    await page.save();
+    const sent = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
+    assert.ok(sent, page.state.status);
+    assert.ok(sent.payload.relayProfiles.some((profile: any) => profile.id === id));
+    const aggregate = sent.payload.aggregateRelayProfiles.find((item: any) => item.id === id);
+    assert.equal(aggregate.modelAggregationEnabled, true);
+    assert.equal(aggregate.defaultRelayId, "b");
+    assert.deepEqual(aggregate.members.map((member: any) => member.relayId), ["a", "b"]);
+    // 判定成员时给打码 Key 填的占位值不能跟着提交。
+    assert.doesNotMatch(JSON.stringify(sent.payload), /"apiKey":"stored"/);
+  });
+
 });
 
 function poolEntry(id: string, extra: Record<string, unknown> = {}) {
@@ -346,7 +470,7 @@ describe("供应商页的网关页签（44 分片）", () => {
     }
   });
 
-  it("网关模式下在直连页签点「使用」：先断开并还原，成功后再切换", async () => {
+  it("聚合时点某家直连供应商的「使用」：和管理器一样直接断开本地服务再切过去，不弹预览框", async () => {
     let gatewayMode = true;
     const page = loadPage({
       postJson: (path, payload) => {
@@ -358,11 +482,149 @@ describe("供应商页的网关页签（44 分片）", () => {
       },
     });
     page.applyList({ ...listResult(), gatewayMode: true });
-    await page.use("b");
-    assert.equal(page.calls.some((call: { path: string }) => call.path === "/providers/commit"), false, "还没确认断开时不能直接切换");
-    await page.gwApplyDisconnect();
+    await page.switchDirect("b");
+    assert.equal(page.gw.disconnect, null, "不弹还原预览框");
+    const disconnect = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "disable_gateway_binding")!;
+    assert.deepEqual(disconnect.payload.args, { agent: "codex", previewToken: "tok" });
     const commit = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
     assert.equal(commit.payload.activate, "b");
+    assert.ok(page.calls.indexOf(disconnect) < page.calls.indexOf(commit), "先断开再切");
+  });
+
+  it("直连某个 ChatGPT 账号：没有纯官方供应商就建一个「OpenAI Official」切过去，再把账号设成登录身份", async () => {
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (payload?.command === "set_codex_login_identity") return { status: "ok", selection: { mode: "account", accountRef: payload.args.accountRef }, localLogin: false, accounts: [] };
+        if (payload?.command) return gatewayResult([poolEntry("chatgpt-1", { account: "chatgpt", baseUrl: "" })]);
+        if (path === "/providers/commit") {
+          const official = payload.relayProfiles.find((profile: any) => profile.name === "OpenAI Official");
+          return { ...listResult("r2", official.id), settings: { ...listResult().settings, relayProfiles: payload.relayProfiles, activeRelayId: official.id }, switched: true };
+        }
+        return listResult();
+      },
+    });
+    page.applyList(listResult());
+    await page.switchChatgpt("chatgpt-1", "工作");
+    const commit = page.calls.find((call: { path: string; payload: any }) => call.path === "/providers/commit")!;
+    const official = commit.payload.relayProfiles.find((profile: any) => profile.name === "OpenAI Official");
+    assert.equal(official.relayMode, "official");
+    assert.equal(official.officialMixApiKey, false);
+    assert.equal(commit.payload.activate, official.id);
+    const identity = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity")!;
+    assert.deepEqual(identity.payload.args, { kind: "account", accountRef: "chatgpt-1" });
+    assert.ok(page.calls.indexOf(commit) < page.calls.indexOf(identity), "先切供应商再设登录身份");
+    assert.match(page.state.status, /官方直连.*重启 Codex 后生效/);
+  });
+
+  it("预览说没法自动断开时，退回预览框把原因列出来，不切换", async () => {
+    const preview = { agent: "codex", previewToken: "tok", files: [], warnings: ["接入前的配置找不到了"], canDisconnect: false, fullSwitch: null };
+    const page = loadPage({ postJson: (path, payload) => (payload?.command === "preview_gateway_disconnect" ? { status: "ok", preview } : payload?.command ? gatewayResult() : { ...listResult(), gatewayMode: true }) });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    await page.switchDirect("b");
+    assert.equal(page.gw.disconnect?.preview?.previewToken, "tok", "预览框打开");
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command === "disable_gateway_binding" || call.path === "/providers/commit"), false);
+  });
+
+  it("连接方式和管理器一样：点「直连」只换视图，不断开；已经聚合时点「聚合」也只换视图", async () => {
+    const page = loadPage({ postJson: (path, payload) => (payload?.command ? gatewayResult() : { ...listResult(), gatewayMode: true }) });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    const aggregate = page.modeSwitch(true);
+    assert.match(aggregate, /role="radiogroup" aria-label="Codex 的连接方式"/);
+    assert.match(aggregate, /aria-checked="true" aria-selected="true" data-codex-gateway-action="mode-aggregate"/);
+    assert.match(page.modeSwitch(false, true), /查看直连供应商列表，点任一家「使用」即可直接切换过去/);
+    const action = (name: string) => ({ closest: (selector: string) => (selector === "[data-codex-gateway-action]" ? { dataset: { codexGatewayAction: name }, disabled: false } : null) });
+    await page.gwClick(action("mode-direct"));
+    assert.equal(page.state.viewMode, "direct");
+    await page.gwClick(action("mode-aggregate"));
+    assert.equal(page.state.viewMode, "aggregate");
+    assert.equal(page.calls.some((call: { path: string; payload: any }) => call.payload?.command), false, "只换视图，不调本地服务命令");
+    // Codex 实际的连接方式变了：列表回到跟着实际走。
+    page.state.viewMode = "direct";
+    page.applyList({ ...listResult(), gatewayMode: false });
+    assert.equal(page.state.viewMode, "");
+  });
+
+  it("聚合时左栏顶部可以选完整的默认模型，候选与管理器一致", async () => {
+    const pool = [poolEntry("gw-a"), poolEntry("gw-b", { models: ["b-1"] }), poolEntry("gw-c", { models: ["c-1"] })];
+    const result = gatewayResult(pool);
+    (result.gateway.bindings.codex as { poolExclude: string[] }).poolExclude = ["gw-c"];
+    const page = loadPage({ postJson: (path, payload) => (payload?.command ? result : listResult()) });
+    page.gwApply(result);
+    assert.doesNotMatch(page.modeSwitch(true), /default-model/, "顶部那行横跨原生面板，只放切换");
+    const bar = page.modeInfo(true).replaceAll("&quot;", '"');
+    assert.match(bar, /data-codex-provider-menu-toggle="default-model" data-value="gw-a\/m-1"/);
+    assert.match(bar, /\["gw-a\/m-1","gw-a\/m-1"\],\["m-1","m-1"\],\["m-2","m-2"\],\["b-1","b-1"\]/);
+    assert.doesNotMatch(bar, /c-1/, "排除的供应商不进候选");
+    assert.doesNotMatch(bar, /不可用/);
+    assert.doesNotMatch(page.modeInfo(false), /default-model/, "直连时不显示");
+    page.menuChanged("default-model", "b-1", null);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const sent = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "save_gateway_binding")!;
+    assert.equal(sent.payload.args.binding.model, "b-1");
+  });
+
+  it("默认模型候选跟列表一致：别的 Agent 的供应商隐藏时不列它的模型，已选的照常显示", () => {
+    const pool = [poolEntry("gw-a"), poolEntry("kimi", { owner: "claude", models: ["k-1"] })];
+    const result = gatewayResult(pool);
+    const page = loadPage({ postJson: (path, payload) => (payload?.command ? result : listResult()) });
+    page.gwApply(result);
+    assert.doesNotMatch(page.modeInfo(true), /k-1/, "Claude 的供应商默认不列，模型也不进候选");
+    page.gw.showOthers = true;
+    assert.match(page.modeInfo(true).replaceAll("&quot;", '"'), /\["k-1","k-1"\]/);
+    page.gw.showOthers = false;
+    (result.gateway.bindings.codex as { model: string }).model = "k-1";
+    page.gwApply(result);
+    const bar = page.modeInfo(true).replaceAll("&quot;", '"');
+    assert.match(bar, /\["k-1","k-1"\]/, "已选的模型还能路由，照常显示");
+    assert.doesNotMatch(bar, /不可用/);
+  });
+
+  it("统一列表：直连供应商和共享供应商合成一份，聚合时每家一个开关、直连时「使用」，当前模式用不了的折叠", async () => {
+    const pool = [poolEntry("gw-a", { linkedCodexRelay: "a" }), poolEntry("gw-b"), poolEntry("kimi", { owner: "claude" })];
+    const result = gatewayResult(pool);
+    (result.gateway.bindings.codex as { poolExclude: string[] }).poolExclude = ["gw-b"];
+    const page = loadPage({ postJson: (path, payload) => (payload?.command ? result : listResult()) });
+    page.applyList({ ...listResult(), gatewayMode: true });
+    page.gwApply(result);
+    const aggregate = page.unifiedList("aggregate");
+    assert.equal(aggregate.match(/data-codex-provider-open="relay:a"/g)?.length, 1, "a 和连着它的 gw-a 只占一行");
+    assert.doesNotMatch(aggregate, /pool:gw-a/);
+    assert.match(aggregate, /aria-checked="true" data-enabled="true" data-codex-gateway-member="gw-a"/);
+    assert.match(aggregate, /aria-checked="false" data-enabled="false" data-codex-gateway-member="gw-b"/);
+    assert.doesNotMatch(aggregate, /kimi/i, "Claude 的供应商默认不列");
+    assert.match(aggregate, /1 家仅支持直连模式/, "b 没有共享版本，聚合时折叠在底下");
+    page.gw.showOthers = true;
+    assert.match(page.unifiedList("aggregate"), /来自 Claude[\s\S]*data-codex-gateway-member="kimi"/);
+    const direct = page.unifiedList("direct");
+    assert.match(direct, /data-codex-provider-use="a"/);
+    assert.match(direct, /data-codex-provider-use="b"/);
+    assert.match(direct, /2 家仅支持聚合模式/, "只在共享供应商里的折叠起来");
+    assert.doesNotMatch(direct, /data-codex-gateway-member=/, "直连时没有聚合开关");
+    // 每行同管理器：字母头像 + 行尾「供应商操作」三点菜单（直连供应商能复制，共享供应商能停用）。
+    assert.match(direct, /class="codex-plus-provider-avatar" aria-hidden="true">A</);
+    const menuOf = (html: string, key: string) => JSON.parse(html.match(new RegExp(`data-row="${key}" data-fixed-label="true" data-value="" data-options="(.*?)" data-menu-label`))?.[1] || "null");
+    assert.deepEqual(menuOf(direct, "relay:b").map((option: string[]) => option[0]), ["edit", "test", "duplicate", "delete"]);
+    assert.deepEqual(menuOf(aggregate, "pool:gw-b").map((option: string[]) => option[0]), ["edit", "test", "toggle", "delete"]);
+    const member = { dataset: { codexGatewayMember: "gw-b" }, disabled: false, getAttribute: () => "false" };
+    await page.gwClick({ closest: (selector: string) => (selector === "[data-codex-gateway-member]" ? member : null) });
+    const sent = page.calls.find((call: { path: string; payload: any }) => call.payload?.command === "set_gateway_pool_member")!;
+    assert.deepEqual(sent.payload.args, { agents: ["codex"], id: "gw-b", used: true });
+  });
+
+  it("「Codex 登录身份」和管理器同一个选择：本地账号在官方登录下置灰，选了走 set_codex_login_identity", async () => {
+    const login = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
+    const page = loadPage({ postJson: (path, payload) => (payload?.command === "set_codex_login_identity" ? { ...login, localLogin: true } : listResult()) });
+    page.gw.login = { ...login, localLoginBlockedReason: "当前用的是官方登录" };
+    const blocked = page.login();
+    assert.match(blocked, /Codex 登录身份/);
+    assert.match(blocked, /虚拟账号暂不可用：当前用的是官方登录/);
+    assert.match(blocked.replaceAll("&quot;", '"'), /\["local","虚拟账号",true\]/);
+    page.gw.login = login;
+    await page.loginChoose("local");
+    await page.loginChoose("account:chatgpt-1");
+    const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
+    assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1" }]);
+    assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

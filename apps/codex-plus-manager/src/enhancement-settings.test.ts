@@ -13,8 +13,9 @@ import {
   type EnhancementPlatform,
 } from "./enhancement-catalog.ts";
 import { EN_PLAIN } from "./i18n-en.ts";
+import { readAppSource } from "./app-source.test-helper.ts";
 
-const appSource = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
+const appSource = readAppSource();
 const app = ts.createSourceFile("App.tsx", appSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 
 function descendants(node: ts.Node): ts.Node[] {
@@ -106,7 +107,7 @@ test("retired enhancements have no settings, navigation or command references in
 
 const ENHANCEMENT_COMPONENTS = ["EnhanceScreen", "EnhancementSettingControl"];
 // 管理器里只留增强总开关、独立模式补丁（应急）和会话维护页的两个开关；其余都在 Codex 的 Codex++ 设置页里。
-const MANAGER_KEYS = ["enhancementsEnabled", "sessionIndexRepairEnabled", "providerSyncEnabled", "codexAppStandaloneQuotaUnlock"];
+const MANAGER_KEYS = ["enhancementsEnabled", "sessionIndexRepairEnabled", "providerSyncEnabled", "threadModelFollowSwitchEnabled", "keepProjectsWithoutAccount", "codexAppStandaloneQuotaUnlock"];
 
 const servicePage = await readFile(new URL("../../../assets/inject/renderer-inject/46-service-settings.js", import.meta.url), "utf8");
 const catalogPage = await readFile(new URL("../../../assets/inject/renderer-inject/40-backend-settings.js", import.meta.url), "utf8");
@@ -137,7 +138,7 @@ test("unified enhancements use the master switch and Chinese suggestion labels",
   for (const item of enhancementCatalog.items) {
     const standalone = enhancementGroup(item.group).standalone === true;
     // 启动前的会话维护与拓展权限不是内置拓展，总开关管不着。
-    const unmanaged = ["enhancementsEnabled", "providerSyncEnabled", "sessionIndexRepairEnabled", "usageHistoryEnabled"].includes(item.key);
+    const unmanaged = ["enhancementsEnabled", "providerSyncEnabled", "sessionIndexRepairEnabled", "threadModelFollowSwitchEnabled", "keepProjectsWithoutAccount", "usageHistoryEnabled"].includes(item.key);
     assert.equal(item.masterGated !== false, !standalone && !unmanaged, `${item.key} master gating`);
   }
 
@@ -177,8 +178,10 @@ test("enhancement switches come only from the settings catalog", () => {
   const catalogStrings = new Set(enhancementCatalogStrings());
   for (const name of ENHANCEMENT_COMPONENTS) {
     const node = component(name);
+    // 启动急救页另有两个不属于设置清单的本地拓展整体开关（立即生效，不走设置表单）。
     assert.deepEqual(elements(node).filter((element) => element.tagName.getText(app) === "FeatureToggle"
-      && /^t\("/.test(attribute(element, "title") ?? "")).map((element) => attribute(element, "title")), [], `${name} has a hard-coded switch`);
+      && /^t\("/.test(attribute(element, "title") ?? "")).map((element) => attribute(element, "title")),
+    name === "EnhanceScreen" ? ['t("启用本地拓展")', 't("下次启动跳过拓展")'] : [], `${name} has a hard-coded switch`);
     const literals = descendants(node).filter(ts.isCallExpression)
       .filter((call) => call.expression.getText(app) === "t" && call.arguments[0] && ts.isStringLiteral(call.arguments[0]))
       .map((call) => (call.arguments[0] as ts.StringLiteral).text)
@@ -191,7 +194,9 @@ test("enhancement switches come only from the settings catalog", () => {
   // 会话维护页的自动修复开关与 Codex 设置页同一条文案。
   assert.match(appSource, /const providerSyncItem = enhancementItem\("providerSyncEnabled"\);/);
   assert.match(appSource, /<SettingRow title=\{t\(providerSyncItem\.title\)\} description=\{t\(providerSyncItem\.description\)\}>/);
-  assert.match(appSource, /<strong>\{t\(masterItem\.title\)\}<\/strong>/);
+  // 启动急救页的总开关放在卡片里，标题和说明都取自设置清单。
+  assert.match(appSource, /title=\{t\(masterItem\.title\)\}/);
+  assert.match(appSource, /detail=\{t\(masterItem\.description\)\}/);
 });
 
 test("the manager keeps only the master switch, standalone patches and session maintenance; everything else is Codex-only", () => {
@@ -209,6 +214,8 @@ test("the manager keeps only the master switch, standalone patches and session m
       "enhancementsEnabled",
       "providerSyncEnabled",
       "sessionIndexRepairEnabled",
+      "threadModelFollowSwitchEnabled",
+      "keepProjectsWithoutAccount",
     ];
     const expected = enhancementCatalog.items
       .filter((item) => isEnhancementItemVisible(item, "manager", platform))
@@ -298,7 +305,9 @@ test("manager deep links only pick the route", () => {
     && ts.isIdentifier(node.name) && node.name.text === "consumePendingManagerNavigation");
   assert.ok(navigation);
   const calls = descendants(navigation).filter(ts.isCallExpression).map((node) => node.expression.getText(app));
-  assert.ok(calls.includes("setRoute"));
+  // 和侧栏点进去走同一条 navigate：页面要的数据（会话列表等）一起读。
+  assert.ok(calls.includes("navigate"));
+  assert.ok(!calls.includes("setRoute"));
   assert.ok(!calls.includes("setEnhancementTab"));
 });
 
@@ -363,4 +372,19 @@ test("native Fast unlock is the only Fast enhancement toggle and keeps the provi
   assert.deepEqual(enhancementCatalog.items.filter((item) => /Fast/.test(item.title)).map((item) => item.key), ["codexAppNativeFastUnlock"]);
   assert.ok(!enhancementCatalog.items.some((item) => item.key === "codexAppServiceTierControls"));
   assert.match(appSource, /codexAppNativeFastUnlock: false,/);
+});
+
+test("启动急救页集中所有能让 Codex 恢复启动的开关，皮肤急救不再单独占页签", () => {
+  const enhance = component("EnhanceScreen");
+  const calls = descendants(enhance).filter(ts.isCallExpression).map((node) => node.expression.getText(app));
+  for (const name of ["actions.setUserScriptsEnabled", "actions.setUserScriptsSkipNextStart", "actions.restoreDreamSkin"]) {
+    assert.ok(calls.includes(name), name);
+  }
+  assert.ok(!app.statements.some((node) => ts.isFunctionDeclaration(node) && node.name?.text === "DreamSkinRescueScreen"));
+  const sections = appSource.slice(appSource.indexOf("const navigationSections"), appSource.indexOf("const routeTool"));
+  assert.doesNotMatch(sections, /"dreamSkin"/, "皮肤急救并进启动急救页，不再单独占页签");
+  // 旧 dreamSkin 路由（深链、网页一键换肤）仍落到启动急救页。
+  assert.match(appSource, /route === "enhance" \|\| route === "dreamSkin" \? \(\n\s*<EnhanceScreen/);
+  const confirm = appSource.slice(appSource.indexOf("const confirmPendingDreamSkinCommunity"), appSource.indexOf("const dismissPendingDreamSkinCommunity"));
+  assert.match(confirm, /setRoute\("enhance"\)/);
 });

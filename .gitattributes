@@ -7,6 +7,10 @@
 *.sh text eol=lf
 .github/workflows/*.yml text eol=lf
 
+# 发版脚本按 LF 解析并更新锁文件中的项目版本号。
+Cargo.lock text eol=lf
+apps/codex-plus-manager/package-lock.json text eol=lf
+
 # Rust sources are read back by source-contract tests via include_str! and compared
 # line-by-line. Git for Windows defaults to core.autocrlf=true, so without this a
 # Windows checkout turns every "\n" in those assertions into "\r\n" and the tests fail
@@ -17,6 +21,8 @@
 # line-by-line; same CRLF hazard as *.rs on Windows checkouts (core.autocrlf=true).
 *.ts text eol=lf
 *.tsx text eol=lf
+# 样式文件同理：lazy-pages、extension-manager-pages-ui 等测试按 LF 匹配 CSS 全文（#3286）。
+*.css text eol=lf
 
 # First-party scripts are embedded with include_str! and inspected by source-contract tests.
 assets/inject/*.js text eol=lf

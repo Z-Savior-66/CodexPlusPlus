@@ -1,6 +1,6 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
-//! 只看网关自己的供应商池和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
+//! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
 //! - 裸模型名：池里所有提供它的供应商按池顺序依次尝试；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
@@ -41,7 +41,7 @@ pub struct GatewayCandidate {
     pub relay: RelayProfile,
     pub key: KeyRef,
     pub upstream_model: String,
-    /// 这家这个模型的上下文窗口（供应商池里写了才有）：请求比它还长时排到最后再试。
+    /// 这家这个模型的上下文窗口（共享供应商里写了才有）：请求比它还长时排到最后再试。
     pub window: Option<u64>,
     /// 这家每个 Key 的主动限速上限（没填就是不限）；候选循环发请求前按它占名额。
     pub limits: KeyLimits,
@@ -281,7 +281,8 @@ pub(crate) fn group_listed_for_binding(gateway: &GatewaySettings, binding: &Agen
 }
 
 /// Codex 的模型列表：每家供应商的模型都列在它自己名下，Codex 选择器里按供应商分组时每组都完整。
-/// - 只有一家提供的模型：通常用裸模型名；固定到该供应商的默认模型沿用带前缀的名称；
+/// - 只有一家提供的模型：通常用裸模型名；固定到该供应商的默认模型沿用带前缀的名称
+///   （Codex 模型目录里另有一份隐藏的裸名，见 [`codex_pinned_default_alias`]）；
 /// - 多家都提供的模型：每家各列一份 `<供应商 id>/<模型>`（固定发给那一家）；打开「多家自动切换」
 ///   （`auto_models`）时再单独列一份裸模型名：按池顺序依次尝试各家，出错换下一家；
 /// - 最后是有成员的模型组。
@@ -357,6 +358,43 @@ pub fn codex_binding_models(gateway: &GatewaySettings, binding: &AgentBinding) -
     models
 }
 
+/// 默认模型固定成 `<供应商 id>/<模型>`、这个模型又只有那一家提供时，列表里用带前缀的名称顶替了裸名
+/// （见 [`codex_pool_blocks`]）。裸名照样路由到那一家，可 Codex 的 spawn_agent 只认目录里有的名字，
+/// 指定裸名会报 Unknown model（#3179）：返回这个裸名，Codex 模型目录里另列一份隐藏条目
+/// （不进选择器、不重复显示，也不进 `/v1/models`）。
+/// 绑定里自己声明过这个裸名时它本来就公开列着，不算别名。
+pub fn codex_pinned_default_alias(gateway: &GatewaySettings, binding: &AgentBinding) -> Option<String> {
+    let relays = binding_pool_relays(gateway, binding);
+    let default = binding_default_model(gateway, binding);
+    // 上游自己同时公布 `<本家 id>/模型` 与裸名两份写法时（#3268），整串已被当模型名声明，
+    // [`qualified_in`] 会拒绝：前缀正是声明它的那家、那家也声明了裸名时，仍按固定默认别名处理。
+    let (relay, upstream) = match qualified_in(&relays, &default) {
+        Some(found) => found,
+        None => {
+            let (prefix, rest) = default.split_once('/')?;
+            let relay = relays
+                .iter()
+                .copied()
+                .find(|relay| relay.id.eq_ignore_ascii_case(prefix.trim()))?;
+            let upstream = rest.trim();
+            (relay, upstream.to_string())
+        }
+    };
+    let model = chat_models(relay)
+        .into_iter()
+        .find(|model| model.eq_ignore_ascii_case(&upstream))?;
+    (serving_count(&relays, &model) == 1
+        && !binding
+            .declared_models()
+            .iter()
+            .any(|declared| declared.eq_ignore_ascii_case(&model))
+        && !is_disabled_group_model(gateway, &model)
+        && !unlisted_members(gateway).contains(&model.to_ascii_lowercase())
+        && !unavailable_registered_model(gateway, binding, &model)
+        && model_is_routable(gateway, binding, &model))
+    .then_some(model)
+}
+
 /// Codex 模型列表按分组切成的几块：每家一块、多家自动切换一块、模型组一块（空块不要）。
 fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<Vec<String>> {
     let relays = binding_pool_relays(gateway, binding);
@@ -379,11 +417,29 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
     let unlisted = unlisted_members(gateway);
     for relay in &relays {
         let mut block = Vec::new();
+        // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
+        // 同时公布两种），都列出来客户端选择器里就出现重复的模型名（#3268）。按剥掉本家前缀
+        // 后的模型名去重，保留先出现的那份。
+        let self_prefix = format!("{}/", relay.id);
+        let mut identities: Vec<String> = Vec::new();
+        let mut fresh_entry = |entry: &str, block: &mut Vec<String>, identities: &mut Vec<String>| {
+            let identity = entry
+                .strip_prefix(self_prefix.as_str())
+                .unwrap_or(entry)
+                .to_ascii_lowercase();
+            if identities.iter().any(|known| *known == identity) {
+                return;
+            }
+            if fresh(entry) {
+                identities.push(identity);
+                block.push(entry.to_string());
+            }
+        };
         for model in chat_models(relay) {
             if is_disabled_group_model(gateway, &model) {
                 let pinned = format!("{}/{model}", relay.id);
-                if !unlisted.contains(&pinned.to_ascii_lowercase()) && fresh(&pinned) {
-                    block.push(pinned);
+                if !unlisted.contains(&pinned.to_ascii_lowercase()) {
+                    fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 continue;
             }
@@ -397,8 +453,8 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
                 } else {
                     format!("{}/{model}", relay.id)
                 };
-                if !unlisted.contains(&pinned.to_ascii_lowercase()) && fresh(&pinned) {
-                    block.push(pinned);
+                if !unlisted.contains(&pinned.to_ascii_lowercase()) {
+                    fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 if !shared
                     .iter()
@@ -426,9 +482,7 @@ fn codex_pool_blocks(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<V
                     }
                     _ => model,
                 };
-                if fresh(&entry) {
-                    block.push(entry);
-                }
+                fresh_entry(&entry, &mut block, &mut identities);
             }
         }
         blocks.push(block);
@@ -751,7 +805,40 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
             models.push(model);
         }
     }
+    drop_bare_duplicates_of_pinned(gateway, binding, models)
+}
+
+/// 默认模型或挑选的模型是 `<供应商 id>/<模型>`、这个模型又只有那一家提供时，裸名和带前缀的
+/// 是同一个模型，两份都列出来 Claude Desktop 等客户端的选择器里就重复了（#3296）。
+/// 去掉裸名、留用户选的带前缀那份（裸名照样路由到那一家）；绑定里自己声明过的裸名保留。
+fn drop_bare_duplicates_of_pinned(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    models: Vec<String>,
+) -> Vec<String> {
+    let relays = binding_pool_relays(gateway, binding);
+    let declared = binding.declared_models();
+    let default = binding_default_model(gateway, binding);
+    let redundant: Vec<String> = models
+        .iter()
+        .filter_map(|model| {
+            let (relay, upstream) = qualified_in(&relays, model)?;
+            let bare = chat_models(relay)
+                .into_iter()
+                .find(|known| known.eq_ignore_ascii_case(&upstream))?;
+            (serving_count(&relays, &bare) == 1
+                && !bare.eq_ignore_ascii_case(&default)
+                && !declared.iter().any(|known| known.eq_ignore_ascii_case(&bare)))
+            .then(|| bare.to_ascii_lowercase())
+        })
+        .collect();
+    if redundant.is_empty() {
+        return models;
+    }
     models
+        .into_iter()
+        .filter(|model| !redundant.contains(&model.to_ascii_lowercase()))
+        .collect()
 }
 
 fn unavailable_registered_model(
@@ -1467,7 +1554,7 @@ fn value_has_image(value: &serde_json::Value) -> bool {
 /// 额度优先：有余量的按剩余比例从多到少，其次是没有额度数据的（保持原顺序），用完的排最后。
 fn sort_by_quota(relays: &mut [(RelayProfile, String)]) {
     relays.sort_by(|(left, _), (right, _)| {
-        let rank = |relay: &RelayProfile| match crate::gateway::quota::remaining(&relay.id) {
+        let rank = |relay: &RelayProfile| match crate::gateway::quota::best_remaining(relay) {
             Some(left) if left > 0.0 => (0, -left),
             None => (1, 0.0),
             Some(_) => (2, 0.0),
@@ -1720,9 +1807,9 @@ fn resolve_plan_with(
 ) -> anyhow::Result<RoutePlan> {
     let binding = gateway
         .active_binding(agent)
-        .with_context(|| format!("Codex++ 网关模式没有为 {} 开启", agent.as_str()))?;
+        .with_context(|| format!("Codex++ 本地服务模式没有为 {} 开启", agent.as_str()))?;
     if binding_pool_relays(gateway, binding).is_empty() {
-        bail!("网关的供应商池是空的或都已关闭：请在网关的「供应商」里添加或打开供应商");
+        bail!("共享供应商是空的或都已关闭：请在本地服务的「供应商」里添加或打开供应商");
     }
     let default_model = binding_default_model(gateway, binding);
     let (model, mapped_to_default) =
@@ -1757,7 +1844,7 @@ fn resolve_plan_with(
             if relays.is_empty() {
                 // 不退回组里其它成员：它们多半不收图，转过去只会报错或把图片丢掉。
                 bail!(
-                    "模型组「{}」的图像输入模型 {} 不可用（池里没有打开的供应商提供它）：请求里带图片，没有改发给组里其它成员。请在网关「路由」里改选图像输入模型",
+                    "模型组「{}」的图像输入模型 {} 不可用（池里没有打开的供应商提供它）：请求里带图片，没有改发给组里其它成员。请在本地服务「路由」里改选图像输入模型",
                     group.name,
                     group.image_input_model.trim()
                 );
@@ -1792,11 +1879,11 @@ fn resolve_plan_with(
         let reason = if !provider.enabled {
             "已关闭".to_string()
         } else {
-            format!("不在 {} 的网关供应商池里", agent.as_str())
+            format!("不在 {} 的共享供应商里", agent.as_str())
         };
         let rest = model.split_once('/').map(|(_, rest)| rest.trim()).unwrap_or_default();
         bail!(
-            "模型 {model} 指定的供应商「{}」{reason}，池里也没有其它供应商提供 {rest}；为避免换成别的模型，这次请求没有发出。请在网关里打开该供应商或把它加回供应商池，或改选其它模型",
+            "模型 {model} 指定的供应商「{}」{reason}，池里也没有其它供应商提供 {rest}；为避免换成别的模型，这次请求没有发出。请在本地服务里打开该供应商或把它加回共享供应商，或改选其它模型",
             provider.relay.name
         );
     }
@@ -1818,13 +1905,21 @@ fn resolve_plan_with(
         .collect();
     }
     if relays.is_empty() {
-        bail!("网关的供应商池里没有供应商提供模型 {model}");
+        bail!("共享供应商里没有供应商提供模型 {model}");
     }
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
     let mut blocked = None;
     for (relay, model) in relays {
-        match gate.check(gateway, &relay) {
+        // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
+        let mut verdict = Ok(());
+        for view in relay.credential_views() {
+            verdict = gate.check(gateway, &view);
+            if verdict.is_ok() {
+                break;
+            }
+        }
+        match verdict {
             Ok(()) => permitted.push((relay, model)),
             Err(error) => {
                 let stop = matches!(
@@ -1858,7 +1953,7 @@ fn resolve_plan_with(
                 "model": model,
                 "provider": permitted.first().map(|(relay, _)| relay.name.as_str()).unwrap_or_default(),
                 "providerId": permitted.first().map(|(relay, _)| relay.id.as_str()).unwrap_or_default(),
-                "hint": "请求的模型不在网关供应商池里（或所在供应商已关闭），已按「未知模型」策略改发到默认模型；可在网关的 Agent 接入设置里改成原样转发",
+                "hint": "请求的模型不在共享供应商里（或所在供应商已关闭），已按「未知模型」策略改发到默认模型；可在本地服务的 Agent 接入设置里改成原样转发",
             }),
         );
     }
@@ -1882,8 +1977,12 @@ fn resolve_plan_with(
             .filter(|_| !rate_limit_off)
             .map(GatewayProvider::key_limits)
             .unwrap_or_default();
-        let order = key_pool::order_keys_detailed(
+        // 带上上游模型：只因别的模型被限流而冷却的 Key 照常可用（#3229）。
+        let no_credentials = crate::gateway::store::ProviderCredentials::default();
+        let order = key_pool::order_credentials(
             &relay,
+            &upstream_model,
+            provider.map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
             conversation.as_deref(),
             now,
@@ -1971,6 +2070,8 @@ mod tests {
 
     fn provider(id: &str, models: &str) -> GatewayProvider {
         GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             price: None,
@@ -1985,6 +2086,7 @@ mod tests {
             models_checked_at_ms: 0,
             newapi_access: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             subscription_policy: None,
             relay: RelayProfile {
@@ -1997,6 +2099,7 @@ mod tests {
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         }
     }
 
@@ -2906,7 +3009,7 @@ mod tests {
                 "{policy:?}"
             );
             let error = routed_codex(&gateway, "direct-cpa/gpt-6.1-sol").unwrap_err().to_string();
-            assert!(error.contains("direct-cpa") && error.contains("不在 codex 的网关供应商池里"), "{error}");
+            assert!(error.contains("direct-cpa") && error.contains("不在 codex 的共享供应商里"), "{error}");
 
             // 关掉的供应商同理。
             let mut gateway = codex_gateway(policy);
@@ -3473,6 +3576,93 @@ mod tests {
     }
 
     #[test]
+    fn codex_pinned_single_provider_default_keeps_a_hidden_bare_alias() {
+        // #3179：默认模型固定成「从某家下选」的 `kimi/kimi-k3`，kimi-k3 只有 kimi 一家提供。
+        let gateway = gateway("kimi/kimi-k3");
+        let mut binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        // 选择器那份列表照旧只有带前缀的名称，不重复显示。
+        let pool = codex_pool_models(&gateway, &binding);
+        assert!(pool.iter().any(|model| model == "kimi/kimi-k3"));
+        assert!(!pool.iter().any(|model| model == "kimi-k3"));
+        // /v1/models 也不变。
+        assert!(!codex_binding_models(&gateway, &binding).iter().any(|model| model == "kimi-k3"));
+        // Codex 目录里另有裸名，spawn_agent 指定 kimi-k3 才认得；路由不变，仍发给 kimi。
+        assert_eq!(codex_pinned_default_alias(&gateway, &binding).as_deref(), Some("kimi-k3"));
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let listed: Vec<String> = catalog
+            .model_list
+            .lines()
+            .map(|line| crate::model_suffix::parse_model_suffix(line).0)
+            .collect();
+        assert_eq!(listed[0], "kimi/kimi-k3");
+        assert_eq!(listed.iter().filter(|model| *model == "kimi-k3").count(), 1);
+        assert!(model_is_routable(&gateway, &binding, "kimi-k3"));
+        assert_eq!(routed(&gateway, "kimi-k3"), vec![pair("kimi", "kimi-k3")]);
+        // 目录里裸名那份隐藏，带前缀的那份照常显示。
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata["kimi-k3"]["visibility"], "hide");
+        assert_eq!(metadata["kimi-k3"]["codex_plus_group_id"], "kimi");
+        assert!(metadata["kimi/kimi-k3"].get("visibility").is_none());
+
+        // 多家都有的模型、或默认模型本来就是裸名时没有别名。
+        binding.model = "ds/deepseek-v4-pro".into();
+        assert_eq!(codex_pinned_default_alias(&gateway, &binding), None);
+        binding.model = "kimi-k3".into();
+        assert_eq!(codex_pinned_default_alias(&gateway, &binding), None);
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert!(metadata["kimi-k3"].get("visibility").is_none());
+    }
+
+    #[test]
+    fn codex_pool_dedupes_self_qualified_alias_of_a_single_provider_model() {
+        // #3268：上游同时公布裸名和 `<本家 id>/模型` 两份写法时，目录里只保留一份，
+        // 客户端选择器不再出现重复的模型名；只有带前缀写法的模型照常列出。
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(provider(
+            "krill",
+            "gpt-6.1-terra\nkrill/gpt-6.1-terra\nkrill/gpt-6.2-sol",
+        ));
+        gateway.bindings.insert(
+            "claude".to_string(),
+            AgentBinding {
+                enabled: true,
+                model: "krill/gpt-6.1-terra".to_string(),
+                ..AgentBinding::default()
+            },
+        );
+        let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
+        let pool = codex_pool_models(&gateway, &binding);
+        assert_eq!(
+            pool.iter()
+                .filter(|model| model.eq_ignore_ascii_case("gpt-6.1-terra"))
+                .count(),
+            1
+        );
+        assert!(!pool
+            .iter()
+            .any(|model| model.eq_ignore_ascii_case("krill/gpt-6.1-terra")));
+        assert!(pool.iter().any(|model| model == "krill/gpt-6.2-sol"));
+        // 目录里裸名那份按固定默认别名规则隐藏，可见的仍只有一份（#3179 语义不变）。
+        let catalog = crate::gateway::apply::codex_gateway_model_catalog(&gateway, &binding);
+        let listed: Vec<String> = catalog
+            .model_list
+            .lines()
+            .map(|line| crate::model_suffix::parse_model_suffix(line).0)
+            .collect();
+        assert_eq!(
+            listed
+                .iter()
+                .filter(|model| model.eq_ignore_ascii_case("gpt-6.1-terra"))
+                .count(),
+            1
+        );
+        let metadata: serde_json::Value = serde_json::from_str(&catalog.model_metadata).unwrap();
+        assert_eq!(metadata["gpt-6.1-terra"]["visibility"], "hide");
+        assert_eq!(routed(&gateway, "gpt-6.1-terra"), vec![pair("krill", "gpt-6.1-terra")]);
+    }
+
+    #[test]
     fn codex_endpoint_uses_provider_entries_without_changing_other_agents() {
         let mut gateway = gateway("kimi-k3");
         let binding = gateway.binding(&ToolId::Claude).unwrap().clone();
@@ -3869,6 +4059,36 @@ mod tests {
             routed(&gateway, "native/ds/deepseek-v4-pro"),
             vec![pair("native", "ds/deepseek-v4-pro")]
         );
+    }
+
+    #[test]
+    fn pinned_default_and_selections_hide_their_bare_duplicates() {
+        use crate::gateway::store::DefaultModelSelection;
+
+        // #3296：Claude Desktop 只挑了一家，默认模型和挑选都是 `ds/<模型>`，
+        // 列表里不应再出现同一模型的裸名。
+        let mut gateway = gateway("ds/deepseek-v4-flash");
+        gateway.providers[1].enabled = false;
+        gateway.providers[2].enabled = false;
+        gateway.groups.clear();
+        gateway.bindings.get_mut("claude").unwrap().model_selections.push(DefaultModelSelection {
+            provider_id: "ds".into(),
+            upstream_model: "deepseek-v4-pro".into(),
+            provider_source: String::new(),
+            provider_removed: false,
+        });
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        let models = binding_exposed_models(&gateway, binding);
+        assert_eq!(models, vec!["ds/deepseek-v4-flash".to_string(), "ds/deepseek-v4-pro".to_string()]);
+        // 裸名照样能用，只是不重复列出。
+        assert_eq!(routed(&gateway, "deepseek-v4-pro"), vec![pair("ds", "deepseek-v4-pro")]);
+
+        // 另一家也提供同名模型时，裸名是「多家自动切换」，和带前缀的不是一回事，照常列出。
+        gateway.providers[2].enabled = true;
+        let binding = gateway.binding(&ToolId::Claude).unwrap();
+        let models = binding_exposed_models(&gateway, binding);
+        assert!(models.iter().any(|model| model == "deepseek-v4-pro"), "{models:?}");
+        assert!(models.iter().any(|model| model == "ds/deepseek-v4-pro"), "{models:?}");
     }
 
     #[test]
