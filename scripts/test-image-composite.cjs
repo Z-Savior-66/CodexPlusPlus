@@ -32,7 +32,6 @@ async function reference(page, wall, fitMode, opacity) {
   }, {wall,fitMode,opacity});
   await page.waitForTimeout(50);
 }
-// 固定测试图标边缘的栅格化，避免合成层改变抗锯齿后干扰壁纸像素比较。
 const fixture = (theme, photo, gif, zoom = 1) => `<!doctype html><html><head><style>
   html,body{margin:0;width:100%;height:100%;overflow:hidden;color:${theme==="dark"?"#eee":"#171717"};background:${theme==="dark"?"#181818":"#fafafa"};font:14px Arial}
   *{box-sizing:border-box}#shell{zoom:${zoom};height:100vh}nav{width:15%;height:100%;background:${theme==="dark"?"#343434":"#ededed"};float:left}
@@ -45,7 +44,9 @@ const fixture = (theme, photo, gif, zoom = 1) => `<!doctype html><html><head><st
   #preview{display:none;position:fixed;inset:0;background:#242424ee;z-index:99}#preview img{width:200px;height:200px;margin:20px}
   </style></head><body><div id="shell"><nav>Navigation<br><button>Native menu</button><div class="translucent">Tree capsules</div></nav>
   <main><button id="menu" role="menuitem">Application</button><button id="model">Model selection</button><button>Summary</button>
-  <h3>Ordinary text and <svg width="20" height="20" shape-rendering="crispEdges"><circle cx="10" cy="10" r="8" fill="#62c879"/></svg> icons</h3>
+  <h3>Ordinary text and icons</h3>
+  <!-- 位置和尺寸为 20 的倍数，测试的三档缩放都能对齐像素。 -->
+  <svg id="ordinary-icon" width="20" height="20" style="position:fixed;left:320px;top:80px" aria-hidden="true"><rect width="20" height="20" fill="#62c879"/></svg>
   <div id="unknown">Unknown component with custom paint</div><div class="translucent"><input value="Input field"><textarea>Composer</textarea></div>
   <div id="thread"><div id="pictures"><div id="attachment"><img id="photo" class="media" src="${photo}"><button id="remove">X</button></div><img id="gif" class="media" src="${gif}">
   <canvas id="canvas" class="media" width="64" height="64"></canvas><video id="video" class="media" autoplay muted playsinline></video></div><div id="tail"></div></div>
@@ -96,6 +97,10 @@ async function main() {
       await page.$eval("#upstream-reference",node=>node.remove());
       await configure(page,wall);
       const actual = await snapshot(page);
+      const icon = await at(page,"#ordinary-icon");
+      const iconX = icon.x + icon.width / 2, iconY = icon.y + icon.height / 2;
+      assertNear(pixel(native,iconX,iconY),[98,200,121],"native SVG fill");
+      assertNear(pixel(actual,iconX,iconY),[86,176,137],"wallpaper tint over SVG fill");
       const mediaBoxes = await page.evaluate(() => [...document.querySelectorAll("img,video,canvas,[data-browser-sidebar-webview]")]
         .map(node=>{const r=node.getBoundingClientRect();return {l:r.left-1,t:r.top-1,r:r.right+1,b:r.bottom+1};}));
       let ordinary = 0, mismatch = 0, maxError = 0;
