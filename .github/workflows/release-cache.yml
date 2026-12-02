@@ -54,5 +54,12 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
 
+      # 缓存恢复出的 sherpa-onnx 预编译目录可能缺静态库，检查后让构建脚本重新解压。
+      - name: Check sherpa-onnx prebuilt cache
+        shell: bash
+        run: |
+          node scripts/prepare-sherpa-cache.mjs
+          cargo clean --release --package sherpa-onnx-sys
+
       - name: Build release
         run: cargo build --release
