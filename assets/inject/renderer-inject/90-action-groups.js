@@ -365,7 +365,7 @@
     };
   }
 
-  function attachButton(row, pendingLayouts) {
+  function attachButton(row) {
     const ref = sessionRefFromRow(row);
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
     const items = sessionRowActionItems().filter((item) => ref.session_id
@@ -459,13 +459,12 @@
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
     syncNativeSessionActionStyle(row);
     installNativeSessionActionStyleSync(row);
-    if (pendingLayouts) pendingLayouts.push({ row, group });
-    else syncActionGroupLayout(row, group);
+    syncActionGroupLayout(row, group);
   }
 
-  function tryAttachButton(row, pendingLayouts) {
+  function tryAttachButton(row) {
     try {
-      attachButton(row, pendingLayouts);
+      attachButton(row);
     } catch (error) {
       window.__codexSessionDeleteAttachButtonFailures = window.__codexSessionDeleteAttachButtonFailures || [];
       window.__codexSessionDeleteAttachButtonFailures.push(String(error?.stack || error));

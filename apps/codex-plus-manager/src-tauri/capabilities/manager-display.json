@@ -1,6 +1,0 @@
-{
-  "identifier": "manager-display",
-  "description": "Change the zoom of the manager main window.",
-  "windows": ["main"],
-  "permissions": ["core:webview:allow-set-webview-zoom"]
-}

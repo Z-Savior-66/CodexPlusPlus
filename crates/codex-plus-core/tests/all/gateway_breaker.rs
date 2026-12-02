@@ -93,8 +93,6 @@ async fn mock_upstream(failures: usize) -> (String, Arc<AtomicUsize>) {
 
 fn provider(id: &str, base_url: &str) -> GatewayProvider {
     GatewayProvider {
-        linked_codex_relay: None,
-        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -110,7 +108,6 @@ fn provider(id: &str, base_url: &str) -> GatewayProvider {
         newapi_access: None,
             subscription_policy: None,
         upstream_meta: Default::default(),
-        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -123,7 +120,6 @@ fn provider(id: &str, base_url: &str) -> GatewayProvider {
             ..RelayProfile::default()
         },
         extra: Default::default(),
-        credentials: Default::default(),
     }
 }
 
@@ -249,7 +245,7 @@ async fn open_breaker_still_yields_to_other_providers() {
     let key = plan(&gateway).candidates[0].key.clone();
     assert_eq!(key.relay_id, "br-first");
     for _ in 0..3 {
-        key_pool::record_failure(&key, "", &FailureClass::ServerError, Instant::now());
+        key_pool::record_failure(&key, &FailureClass::ServerError, Instant::now());
     }
     let plan = plan(&gateway);
     assert_eq!(

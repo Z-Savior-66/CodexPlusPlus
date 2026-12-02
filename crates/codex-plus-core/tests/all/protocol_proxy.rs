@@ -14,8 +14,7 @@ use codex_plus_core::protocol_proxy::{
     open_responses_proxy_request_with_settings_for_path_and_session_headers,
     annotate_gateway_upstream_error, request_has_compaction_trigger, responses_compact_url,
     responses_error_from_upstream, upstream_error_log_text,
-    responses_to_chat_completions, responses_to_chat_completions_for_relay,
-    responses_to_chat_completions_with_options,
+    responses_to_chat_completions, responses_to_chat_completions_with_options,
     send_upstream_request_with_header_timeout, upstream_header_timeout, upstream_http_client,
     upstream_stream_header_timeout, wrap_non_stream_response_as_compaction,
 };
@@ -415,39 +414,32 @@ fn chat_conversion_forwards_plaintext_encrypted_agent_content_in_order() {
 }
 
 #[test]
-fn chat_conversion_degrades_encrypted_content_outside_agent_message_to_placeholder() {
-    // #3288：读不了的加密 agent 内容不再让整个请求失败，而是换成占位说明继续对话
-    //（与原生压缩项的处理方式一致）。
-    let converted = responses_to_chat_completions(json!({
+fn chat_conversion_rejects_plaintext_encrypted_content_outside_agent_message() {
+    let error = responses_to_chat_completions(json!({
         "model": "custom-model",
         "input": [{"type": "message", "role": "user", "content": [
             {"type": "input_text", "text": "Payload:"},
             {"type": "encrypted_content", "text": "private-agent-payload"}
         ]}]
     }))
-    .expect("读不了的加密内容应降级为占位说明而不是拒绝整个请求");
-    let messages = converted["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"], "user");
-    let content = messages[0]["content"].as_str().unwrap();
-    assert!(content.contains("[Context note]"));
-    assert!(!content.contains("private-agent-payload"), "不可读载荷不得透传");
+    .expect_err("普通 message 里的 encrypted_content 必须 fail closed");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("unsupported_encrypted_agent_content"));
+    assert!(!diagnostic.contains("private-agent-payload"));
 }
 
 #[test]
-fn chat_conversion_degrades_agent_message_without_confirmed_payload_header() {
-    let converted = responses_to_chat_completions(json!({
+fn chat_conversion_rejects_agent_message_without_confirmed_payload_header() {
+    let error = responses_to_chat_completions(json!({
         "model": "custom-model",
         "input": [{"type": "agent_message", "content": [
             {"type": "encrypted_content", "encrypted_content": "private-agent-payload"}
         ]}]
     }))
-    .expect("缺少 Payload: 头部的 agent_message 应降级为占位说明");
-    let messages = converted["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"], "user");
-    assert!(messages[0]["content"].as_str().unwrap().contains("[Context note]"));
-    assert!(!messages[0]["content"].as_str().unwrap().contains("private-agent-payload"));
+    .expect_err("缺少 Payload: 头部的 agent_message 不得透传 encrypted_content");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("unsupported_encrypted_agent_content"));
+    assert!(!diagnostic.contains("private-agent-payload"));
 }
 
 #[test]
@@ -455,36 +447,31 @@ fn chat_conversion_rejects_url_safe_base64_agent_payload_as_opaque() {
     // 合法的 base64url 密文：含 `_`，解码后可打印 ASCII 占比明显低于阈值。
     // 字母表归一化写错时这里会退化成「解码失败 → 当明文转发」，上游收到无意义载荷。
     let opaque = "BU6X4ClyuwRNlt8ocboDTJXeJ3C5AkuU3SZvuAFKk9wlbrcASZLbJG22_0iR2iNs";
-    let converted = responses_to_chat_completions(json!({
+    let error = responses_to_chat_completions(json!({
         "model": "custom-model",
         "input": [{"type": "agent_message", "content": [
             {"type": "input_text", "text": "Message Type: NEW_TASK Payload:"},
             {"type": "encrypted_content", "encrypted_content": opaque}
         ]}]
     }))
-    .expect("base64url 密文应降级为占位说明而不是按明文转发给 Chat 上游");
-    let messages = converted["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"], "user");
-    let content = messages[0]["content"].as_str().unwrap();
-    assert!(content.contains("[Context note]"));
-    assert!(!content.contains(opaque), "opaque 密文不得透传");
+    .expect_err("base64url 密文不得按明文转发给 Chat 上游");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("unsupported_encrypted_agent_content"));
+    assert!(!diagnostic.contains(opaque));
 }
 
 #[test]
-fn chat_conversion_degrades_object_shaped_encrypted_content() {
-    let converted = responses_to_chat_completions(json!({
+fn chat_conversion_rejects_object_shaped_encrypted_content() {
+    let error = responses_to_chat_completions(json!({
         "model": "x",
         "input": [{"type": "message", "role": "user", "content": {
             "type": "encrypted_content", "encrypted_content": "private-agent-payload"
         }}]
     }))
-    .expect("content 为对象形态时应降级为占位说明");
-    let messages = converted["messages"].as_array().unwrap();
-    assert_eq!(messages.len(), 1);
-    assert_eq!(messages[0]["role"], "user");
-    assert!(messages[0]["content"].as_str().unwrap().contains("[Context note]"));
-    assert!(!messages[0]["content"].as_str().unwrap().contains("private-agent-payload"));
+    .expect_err("content 为对象形态时同样必须拒绝 encrypted_content");
+    let diagnostic = format!("{error:#}");
+    assert!(diagnostic.contains("unsupported_encrypted_agent_content"));
+    assert!(!diagnostic.contains("private-agent-payload"));
 }
 
 #[test]
@@ -507,19 +494,14 @@ fn chat_conversion_rejects_opaque_encrypted_agent_content_without_echoing_payloa
         json!([{"type":"message","role":"user","content":[{"type":"encrypted_content"}]}]),
     ] {
         for standard in [false, true] {
-            let converted = responses_to_chat_completions_with_options(
+            let error = responses_to_chat_completions_with_options(
                 json!({"model":"custom-model","input":input}),
                 standard,
             )
-            .expect("opaque encrypted agent 内容应降级为占位说明继续对话");
-            let messages = converted["messages"].as_array().unwrap();
-            let content = messages
-                .iter()
-                .find(|message| message["role"] == "user")
-                .map(|message| message["content"].to_string())
-                .unwrap_or_default();
-            assert!(content.contains("[Context note]"));
-            assert!(!content.contains(opaque));
+            .expect_err("opaque encrypted agent 内容必须明确拒绝，不能静默丢弃或当作文本转发");
+            let diagnostic = format!("{error:#}");
+            assert!(diagnostic.contains("unsupported_encrypted_agent_content"));
+            assert!(!diagnostic.contains(opaque));
         }
     }
 }
@@ -550,7 +532,7 @@ fn chat_conversion_keeps_plaintext_and_existing_reasoning_compaction_contracts()
 }
 
 #[tokio::test]
-async fn encrypted_agent_content_degrades_to_placeholder_before_chat_upstream() {
+async fn encrypted_agent_content_is_rejected_before_contacting_chat_upstream() {
     for body in [
         json!({"model":"custom-model","stream":false,"input":[
             {"type":"encrypted_content","encrypted_content":"mMn9x0Kc2QvZ7LtR4bYwJpE1sH6dGfUgA0TiOeNkVXqBcD9ylZsKmWrT3uPh"}
@@ -578,12 +560,8 @@ async fn encrypted_agent_content_degrades_to_placeholder_before_chat_upstream() 
         let result = open_responses_proxy_request_with_settings(&body.to_string(), settings).await;
         let _ = stop.send(());
         let request = upstream.await.unwrap();
-        let result = result.expect("不可读加密内容应降级为占位说明而不是拒绝请求");
-        let request = request.expect("降级后的请求应照常发给 Chat 上游");
-        let sent = request.1.to_string();
-        assert!(sent.contains("[Context note]"), "上游应收到占位说明");
-        assert!(!sent.contains("opaque-agent-payload"));
-        assert!(!sent.contains("private-agent-payload"));
+        assert!(result.is_err(), "必须在发送上游请求前拒绝不支持的加密内容");
+        assert!(request.is_none(), "不得向 Chat 上游发送删掉 payload 的请求");
     }
 }
 
@@ -1066,84 +1044,9 @@ async fn chat_compaction_v2_request_routes_to_summary_endpoint_and_flags_respons
     assert_eq!(result.status_code, 200);
 }
 
-fn chat_relay(base_url: &str) -> RelayProfile {
-    RelayProfile {
-        base_url: base_url.into(),
-        protocol: RelayProtocol::ChatCompletions,
-        ..RelayProfile::default()
-    }
-}
-
-fn first_image_url_for_relay(model: &str, image_url: &str, relay: &RelayProfile) -> String {
-    let converted = responses_to_chat_completions_for_relay(
-        json!({
-            "model": model,
-            "input": [
-                {
-                    "type": "message",
-                    "role": "user",
-                    "content": [
-                        { "type": "input_text", "text": "看图" },
-                        { "type": "input_image", "image_url": image_url }
-                    ]
-                }
-            ]
-        }),
-        relay,
-    )
-    .unwrap();
-    converted["messages"][0]["content"][1]["image_url"]["url"]
-        .as_str()
-        .expect("image part survives")
-        .to_string()
-}
-
-/// #2031：智谱官方 Chat 接口只接受纯 base64，不认 `data:image/...;base64,` 前缀。
-/// 按上游地址判断（bigmodel.cn / z.ai 及其子域），与模型名无关。
+/// #2031：GLM 系上游只接受纯 base64，不认 `data:image/...;base64,` 前缀。
 #[test]
-fn zhipu_official_upstream_image_urls_are_stripped_to_bare_base64() {
-    for base_url in [
-        "https://open.bigmodel.cn/api/paas/v4",
-        "https://open.bigmodel.cn/api/coding/paas/v4",
-        "https://api.z.ai/api/paas/v4",
-        "https://bigmodel.cn/api/paas/v4",
-    ] {
-        let relay = chat_relay(base_url);
-        for model in ["glm-5.3-flash", "GLM-5.3-Flash", "glm-4.6v"] {
-            assert_eq!(
-                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
-                "QUJD",
-                "{base_url} {model}"
-            );
-        }
-    }
-}
-
-/// #3355：自建 vLLM 一类服务部署的 `GLM-*` 模型只认带前缀的 data URL，
-/// 剥成裸 base64 会被拒（“The URL must be either a HTTP, data or file URL”）。
-#[test]
-fn self_hosted_glm_image_urls_keep_data_url_prefix() {
-    for base_url in [
-        "http://10.0.0.8:8000/v1",
-        "https://llm.example.com/v1",
-        // 只是名字里带 bigmodel / z.ai，不是官方域名。
-        "https://notbigmodel.cn/v1",
-        "https://z.ai.example.com/v1",
-    ] {
-        let relay = chat_relay(base_url);
-        for model in ["GLM-5.3-Flash", "glm-5.3-flash", "zhipu-glm"] {
-            assert_eq!(
-                first_image_url_for_relay(model, "data:image/png;base64,QUJD", &relay),
-                "data:image/png;base64,QUJD",
-                "{base_url} {model}"
-            );
-        }
-    }
-}
-
-/// 不带供应商上下文的转换（如 Anthropic 桥接的第一跳）一律保留 data URL。
-#[test]
-fn glm_image_urls_without_relay_keep_data_url_prefix() {
+fn glm_image_urls_are_stripped_to_bare_base64() {
     let converted = responses_to_chat_completions(json!({
         "model": "glm-5.3-flash",
         "input": [
@@ -1151,6 +1054,7 @@ fn glm_image_urls_without_relay_keep_data_url_prefix() {
                 "type": "message",
                 "role": "user",
                 "content": [
+                    { "type": "input_text", "text": "看图" },
                     { "type": "input_image", "image_url": "data:image/png;base64,QUJD" }
                 ]
             }
@@ -1158,10 +1062,10 @@ fn glm_image_urls_without_relay_keep_data_url_prefix() {
     }))
     .unwrap();
 
-    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
+    let url = converted["messages"][0]["content"][1]["image_url"]["url"]
         .as_str()
         .expect("image part survives");
-    assert_eq!(url, "data:image/png;base64,QUJD");
+    assert_eq!(url, "QUJD");
 }
 
 /// #2991：带命名空间的 GLM（NVIDIA `z-ai/glm-5.3-flash`、OpenRouter 等聚合平台）
@@ -1211,14 +1115,27 @@ fn non_glm_image_urls_keep_data_url_prefix() {
     assert_eq!(url, "data:image/png;base64,QUJD");
 }
 
-/// 远端 https 图片既没有前缀可剥，也不该被改动（智谱官方上游也一样）。
+/// 远端 https 图片既没有前缀可剥，也不该被改动。
 #[test]
 fn remote_image_urls_are_untouched_for_glm() {
-    let relay = chat_relay("https://open.bigmodel.cn/api/paas/v4");
-    assert_eq!(
-        first_image_url_for_relay("glm-5.3-flash", "https://example.com/a.png", &relay),
-        "https://example.com/a.png"
-    );
+    let converted = responses_to_chat_completions(json!({
+        "model": "glm-5.3-flash",
+        "input": [
+            {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": "https://example.com/a.png" }
+                ]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let url = converted["messages"][0]["content"][0]["image_url"]["url"]
+        .as_str()
+        .expect("image part survives");
+    assert_eq!(url, "https://example.com/a.png");
 }
 
 fn remote_compaction_settings(base_url: &str, protocol: RelayProtocol) -> BackendSettings {
@@ -2165,81 +2082,6 @@ fn responses_request_applies_ccswitch_reasoning_dialects() {
     .unwrap();
     assert_eq!(kimi["thinking"]["type"], "enabled");
     assert!(kimi.get("reasoning_effort").is_none());
-}
-
-#[test]
-fn responses_request_maps_opencode_go_hy4_reasoning_to_upstream_binary_levels() {
-    let go = RelayProfile {
-        base_url: "https://opencode.ai/zen/go/v1".into(),
-        protocol: RelayProtocol::ChatCompletions,
-        ..RelayProfile::default()
-    };
-    for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
-        let converted = responses_to_chat_completions_for_relay(
-            json!({
-                "model": "hy4-flash-free",
-                "reasoning": { "effort": effort },
-                "input": "hi"
-            }),
-            &go,
-        )
-        .unwrap();
-        assert_eq!(converted["reasoning_effort"], "high", "{effort}");
-        assert!(converted.get("reasoning").is_none(), "{effort}");
-    }
-
-    let off = responses_to_chat_completions_for_relay(
-        json!({
-            "model": "hy4-flash-free",
-            "reasoning": { "effort": "none" },
-            "input": "hi"
-        }),
-        &go,
-    )
-    .unwrap();
-    assert!(off.get("reasoning_effort").is_none());
-    assert!(off.get("reasoning").is_none());
-
-    // 标准 OpenAI 协议线也不能丢掉 HY4 唯一支持的推理开关。
-    let standard_go = RelayProfile {
-        standard_openai_protocol: true,
-        ..go.clone()
-    };
-    let standard = responses_to_chat_completions_for_relay(
-        json!({
-            "model": "hy4-flash-free",
-            "reasoning": { "effort": "medium" },
-            "input": "hi"
-        }),
-        &standard_go,
-    )
-    .unwrap();
-    assert_eq!(standard["reasoning_effort"], "high");
-
-    // 同名模型在其它供应商上不能被 OpenCode Go 的模型名规则误伤。
-    for base_url in [
-        "https://opencode.ai/zen/v1",
-        "https://api.example.test/v1",
-    ] {
-        let other = RelayProfile {
-            base_url: base_url.into(),
-            protocol: RelayProtocol::ChatCompletions,
-            ..RelayProfile::default()
-        };
-        let converted = responses_to_chat_completions_for_relay(
-            json!({
-                "model": "hy4-flash-free",
-                "reasoning": { "effort": "medium" },
-                "input": "hi"
-            }),
-            &other,
-        )
-        .unwrap();
-        assert!(
-            converted.get("reasoning_effort").is_none(),
-            "{base_url}: {converted}"
-        );
-    }
 }
 
 #[test]
@@ -8447,7 +8289,6 @@ async fn proxy_auto_retry_does_not_retry_http_status_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -8477,7 +8318,6 @@ async fn proxy_auto_retry_does_not_retry_http_5xx_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let result = open_responses_proxy_request_with_settings(
@@ -8527,7 +8367,6 @@ async fn proxy_auto_retry_does_not_retry_client_errors() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let result = open_responses_proxy_request_with_settings(
@@ -8567,7 +8406,6 @@ async fn proxy_auto_retry_retries_opted_in_status_and_honors_retry_after() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_status_codes = vec![429];
@@ -8600,106 +8438,6 @@ async fn proxy_auto_retry_retries_opted_in_status_and_honors_retry_after() {
 }
 
 #[tokio::test]
-async fn proxy_auto_retry_is_off_by_default_even_with_status_codes_listed() {
-    // #3336：恢复后默认关闭。状态码列表里有 503 也只打上游一次，错误原样交回。
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let responses = vec![proxy_http_response(
-        "503 Service Unavailable",
-        r#"{"error":{"message":"upstream unavailable"}}"#,
-    )];
-    let server = tokio::spawn(serve_scripted_responses(listener, responses));
-
-    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    assert!(!settings.protocol_proxy_auto_retry, "默认关闭");
-    settings.protocol_proxy_auto_retry_status_codes = vec![503];
-
-    let result = open_responses_proxy_request_with_settings(
-        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
-        settings,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.status_code, 503);
-    let trace = result.request_trace.clone().expect("请求日志 trace");
-    assert_eq!(trace.attempts, 1);
-    assert_eq!(trace.auto_retries, 0);
-    assert_eq!(server.await.unwrap().len(), 1, "默认关闭时不重试");
-}
-
-#[tokio::test]
-async fn proxy_auto_retry_never_retries_quota_exhaustion() {
-    // 勾了 429，但上游说的是额度耗尽：重试也不会好，只打一次，错误体与响应头原样交回。
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let body = r#"{"error":{"message":"You exceeded your current quota, please check your plan and billing details.","type":"insufficient_quota","code":"insufficient_quota"}}"#;
-    let responses = vec![proxy_http_response_with_retry_after(
-        "429 Too Many Requests",
-        "1",
-        body,
-    )];
-    let server = tokio::spawn(serve_scripted_responses(listener, responses));
-
-    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
-    settings.protocol_proxy_auto_retry_max_attempts = 3;
-    settings.protocol_proxy_auto_retry_interval_seconds = 0;
-    settings.protocol_proxy_auto_retry_status_codes = vec![429];
-
-    let mut result = open_responses_proxy_request_with_settings(
-        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
-        settings,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.status_code, 429);
-    let trace = result.request_trace.clone().expect("请求日志 trace");
-    assert_eq!(trace.auto_retries, 0);
-    let retry_after = result
-        .response
-        .as_ref()
-        .and_then(|response| response.headers().get("retry-after"))
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    assert_eq!(retry_after.as_deref(), Some("1"), "预读错误体后响应头照旧");
-    let returned = String::from_utf8(result.read_body().await.unwrap()).unwrap();
-    assert_eq!(returned, body, "预读过的错误体原样交回");
-    assert_eq!(server.await.unwrap().len(), 1, "额度耗尽不重试");
-}
-
-#[tokio::test]
-async fn proxy_auto_retry_does_not_retry_before_a_longer_retry_after() {
-    // 上游要求 2 分钟后再试，超过单次等待上限：提前重发只会再挨一次，直接交回。
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let responses = vec![proxy_http_response_with_retry_after(
-        "503 Service Unavailable",
-        "120",
-        r#"{"error":{"message":"maintenance"}}"#,
-    )];
-    let server = tokio::spawn(serve_scripted_responses(listener, responses));
-
-    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
-    settings.protocol_proxy_auto_retry_max_attempts = 3;
-    settings.protocol_proxy_auto_retry_status_codes = vec![503];
-
-    let started = Instant::now();
-    let result = open_responses_proxy_request_with_settings(
-        r#"{"model":"gpt-5.6-luna","input":"hi","stream":false}"#,
-        settings,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(result.status_code, 503);
-    assert!(started.elapsed() < Duration::from_secs(5), "不应等待");
-    assert_eq!(server.await.unwrap().len(), 1);
-}
-
-#[tokio::test]
 async fn proxy_auto_retry_skips_status_codes_not_opted_in() {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -8710,7 +8448,6 @@ async fn proxy_auto_retry_skips_status_codes_not_opted_in() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_status_codes = vec![429];
 
@@ -8736,7 +8473,6 @@ async fn proxy_auto_retry_returns_last_status_body_when_budget_is_exhausted() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_status_codes = vec![429, 503];
@@ -8804,7 +8540,6 @@ async fn proxy_auto_retry_recovers_from_capacity_error_inside_200_stream() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -8862,7 +8597,6 @@ async fn proxy_auto_retry_does_not_retry_after_commit_with_zero_delay() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_commit_delay_ms = 0;
 
@@ -8902,7 +8636,6 @@ async fn proxy_auto_retry_recovers_from_overload_during_tool_arguments() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 显式 0 宽限：证明工具调用参数阶段不依赖首字提交延迟也会被整项缓冲。
@@ -8951,7 +8684,6 @@ async fn proxy_auto_retry_recovers_from_overload_within_first_output_grace() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 宽限设得足够长，证明重试发生在宽限内、且不依赖窗口到期。
@@ -9020,7 +8752,6 @@ async fn proxy_auto_retry_does_not_retry_after_commit_delay_elapsed() {
     });
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_commit_delay_ms = 100;
@@ -9049,7 +8780,6 @@ async fn proxy_auto_retry_short_reply_commits_on_completion_without_full_grace_w
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     // 宽限放大到 20 秒：如果实现傻等窗口，下面的断言会因超时而失败。
     settings.protocol_proxy_auto_retry_commit_delay_ms = 20_000;
@@ -9090,7 +8820,6 @@ async fn legacy_streaming_mode_keeps_old_immediate_commit() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     settings.protocol_proxy_auto_retry_mode = "streaming-legacy".to_string();
@@ -9129,7 +8858,6 @@ async fn failed_after_visible_output_keeps_first_token_timing() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9198,7 +8926,6 @@ async fn retry_budget_exhausted_commits_without_waiting_grace() {
     });
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
     // 宽限远大于测试阈值：预算耗尽后如果不退回旧提交时机，这里会等满窗口。
@@ -9234,7 +8961,6 @@ async fn proxy_auto_retry_does_not_retry_non_capacity_stream_failures() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 3;
 
     let mut result = open_responses_proxy_request_with_settings(
@@ -9289,7 +9015,6 @@ async fn proxy_auto_retry_recovers_from_server_is_overloaded_error_event() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9323,7 +9048,6 @@ async fn proxy_auto_retry_stream_stops_after_configured_attempts() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 1;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9364,7 +9088,6 @@ async fn proxy_auto_retry_recovers_from_overload_during_reasoning() {
     let server = tokio::spawn(serve_scripted_responses(listener, responses));
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9408,7 +9131,6 @@ async fn buffered_mode_retries_overload_and_returns_complete_stream() {
 
     let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
     settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
-    settings.protocol_proxy_auto_retry = true;
     settings.protocol_proxy_auto_retry_max_attempts = 2;
     settings.protocol_proxy_auto_retry_interval_seconds = 0;
 
@@ -9552,60 +9274,4 @@ fn responses_item_id_normalization_keeps_opaque_compaction_and_long_ids() {
     assert_eq!(body["input"][0]["id"].as_str().unwrap().len(), 389, "不透明压缩 id 原样保留");
     assert_eq!(body["input"][1]["id"], json!(long_message), "改写后超过 64 字符时不改写");
     assert_eq!(body["input"][2]["id"], "cmp_resp_compact_1", "旧 cp_ 前缀仍然修复");
-}
-
-#[test]
-fn chat_sse_length_with_only_reasoning_fails_without_retry() {
-    // issue #3301：只输出思考就用满输出上限，不能当正常结束静默吞掉；
-    // 也不发 response.incomplete（Codex 会当流错误重放这一轮）。
-    let sse = chat_sse_to_responses_sse(
-        r#"data: {"id":"chatcmpl_len","created":1,"model":"m","choices":[{"delta":{"reasoning_content":"thinking"}}]}
-
-data: {"id":"chatcmpl_len","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"length"}]}
-
-data: [DONE]
-
-"#,
-    );
-    assert!(sse.contains("event: response.failed"), "{sse}");
-    assert!(!sse.contains("event: response.incomplete"));
-    assert!(!sse.contains("event: response.completed"));
-    assert!(sse.contains("\"code\":\"invalid_prompt\""));
-    assert!(sse.contains("finish_reason=length"));
-}
-
-#[test]
-fn chat_sse_length_with_partial_answer_stays_completed() {
-    // 已有正文的截断照旧 completed（status incomplete），已产出的内容照常显示。
-    let sse = chat_sse_to_responses_sse(
-        r#"data: {"id":"chatcmpl_len2","created":1,"model":"m","choices":[{"delta":{"content":"partial"}}]}
-
-data: {"id":"chatcmpl_len2","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"length"}]}
-
-data: [DONE]
-
-"#,
-    );
-    assert!(sse.contains("event: response.completed"), "{sse}");
-    assert!(sse.contains("\"status\":\"incomplete\""));
-    assert!(sse.contains("max_output_tokens"));
-    assert!(!sse.contains("event: response.failed"));
-}
-
-#[test]
-fn chat_sse_content_filter_fails_with_upstream_refusal() {
-    // issue #3301：上游拒绝时发 response.failed，优先透出上游的 refusal 文本。
-    let sse = chat_sse_to_responses_sse(
-        r#"data: {"id":"chatcmpl_cf","created":1,"model":"m","choices":[{"delta":{"refusal":"I can't help with that."}}]}
-
-data: {"id":"chatcmpl_cf","created":1,"model":"m","choices":[{"delta":{},"finish_reason":"content_filter"}]}
-
-data: [DONE]
-
-"#,
-    );
-    assert!(sse.contains("event: response.failed"), "{sse}");
-    assert!(sse.contains("\"code\":\"invalid_prompt\""));
-    assert!(sse.contains("I can't help with that."));
-    assert!(!sse.contains("event: response.completed"));
 }

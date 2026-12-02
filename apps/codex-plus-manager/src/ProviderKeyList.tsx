@@ -1,8 +1,8 @@
-/** 共享供应商详情里的「Key」一行（#2782）：列出已保存的 Key（只显示头尾），每个可单独替换、删除，也能再加一个。
+/** 供应商池详情里的「Key」一行（#2782）：列出已保存的 Key（只显示头尾），每个可单独替换、删除，也能再加一个。
  *
  * Key 原文从不发到界面：后端只给标识和打码后的样子，替换 / 删除 / 测试按标识操作；新填的 Key 只在提交时发给后端。
  */
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import { Pencil, Plus, Trash2, Zap } from "lucide-react";
 import { appConfirm } from "./app-dialog";
 import { t, tf } from "./i18n";
@@ -24,7 +24,8 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
     setValue("");
     setEditing(null);
   };
-  const submit = async () => {
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
     const key = value.trim();
     if (!editing || !key) return;
     const ok = editing.mode === "add"
@@ -76,7 +77,7 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
         </span>
       ))}
       {editing ? (
-        <div className="gw-key-editor">
+        <form className="gw-key-editor" onSubmit={(event) => void submit(event)}>
           <input
             aria-label={editing.mode === "add" ? t("新的 API Key") : tf("替换 Key {0}", [editing.masked])}
             autoComplete="off"
@@ -84,11 +85,7 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
             className="gw-inline-input gw-key-input"
             onChange={(event) => setValue(event.currentTarget.value)}
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
-                event.preventDefault();
-                event.stopPropagation();
-                void submit();
-              } else if (event.key === "Escape") {
+              if (event.key === "Escape") {
                 event.stopPropagation();
                 close();
               }
@@ -98,9 +95,9 @@ export function ProviderKeyList({ entry, busy, run, onTest }: { entry: GatewayPo
             type="password"
             value={value}
           />
-          <button className="gw-text-button strong" disabled={busy !== null || !value.trim()} onClick={() => void submit()} type="button">{t("保存")}</button>
+          <button className="gw-text-button strong" disabled={busy !== null || !value.trim()} type="submit">{t("保存")}</button>
           <button className="gw-text-button" onClick={close} type="button">{t("取消")}</button>
-        </div>
+        </form>
       ) : (
         <button className="gw-text-button" disabled={busy !== null} onClick={() => open({ mode: "add" })} type="button">
           <Plus className="h-3.5 w-3.5" />

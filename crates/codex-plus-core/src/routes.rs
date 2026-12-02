@@ -73,10 +73,6 @@ pub trait BridgeSettingsService: Send + Sync {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings>;
     async fn set_settings(&self, payload: Value) -> anyhow::Result<BackendSettings>;
 
-    async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
-        Ok(self.get_settings().await?.usage_history_enabled)
-    }
-
     fn codex_home_dir(&self) -> PathBuf {
         crate::relay_config::default_codex_home_dir()
     }
@@ -98,10 +94,6 @@ pub trait BridgeSettingsService: Send + Sync {
     fn whale_ledger_path(&self) -> PathBuf {
         // 账本固定在状态目录：迁移设置文件路径后不能跟着换位置，否则余额历史看似清空。
         crate::paths::default_app_state_dir().join("whale-balance.sqlite3")
-    }
-
-    fn gateway_store(&self) -> crate::gateway::store::GatewayStore {
-        crate::gateway::store::GatewayStore::default()
     }
 
     /// 有没有启用中的拓展包在清单里声明了这条路由。桌宠 / 大肥鱼的数据路由（图片、音效、用量、余额）
@@ -170,12 +162,6 @@ pub trait BridgeRuntimeService: Send + Sync {
     /// 保存一个拓展包的配置（Codex 里「拓展」详情页的设置面板用），回 `{status, config}`，config 是生效配置。
     async fn set_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
         let config = crate::user_scripts::default_user_script_manager().set_extension_config(&key, &values)?;
-        Ok(json!({ "status": "ok", "config": config }))
-    }
-    /// 同上，但只覆盖给出的项、其余已存的值保留。拓展自己调的 `saveConfig(values)` 走这个：
-    /// 拓展常常只传改动的那一项，整份替换会把别的项（含密钥）悄悄打回默认值。
-    async fn merge_extension_config(&self, key: String, values: serde_json::Map<String, Value>) -> anyhow::Result<Value> {
-        let config = crate::user_scripts::default_user_script_manager().update_extension_config(&key, &values)?;
         Ok(json!({ "status": "ok", "config": config }))
     }
     /// 拓展的 README（Codex 里「拓展」详情页的「细节」页签用），见 [`crate::user_scripts::UserScriptManager::extension_readme`]。
@@ -285,15 +271,6 @@ pub trait BridgeDataService: Send + Sync {
     async fn delete(&self, session: SessionRef) -> anyhow::Result<DeleteResult>;
     async fn undo(&self, undo_token: String) -> anyhow::Result<DeleteResult>;
     async fn export_markdown(&self, session: SessionRef) -> anyhow::Result<ExportResult>;
-    /// Codex 设置页「会话维护」：立即检查一次会话索引，补回可从 rollout 确认的缺失消息。
-    /// 和管理器「会话 → 修复会话索引」同一套实现；修复本身带文件锁，和启动时 / 定时的自动检查不会撞上。
-    async fn repair_session_index(&self) -> anyhow::Result<Value> {
-        Ok(json!({"status": "unavailable", "message": "会话索引修复暂不可用"}))
-    }
-    /// 最近一次会话索引修复报告（含历史轮次补载状态），没修过时 `report` 为 null。
-    async fn session_index_repair_report(&self) -> anyhow::Result<Value> {
-        Ok(json!({"status": "unavailable", "message": "会话索引修复报告暂不可用"}))
-    }
     async fn thread_usage_history(&self, session: SessionRef) -> anyhow::Result<Value>;
     /// Codex 输入框下方状态栏的轻量用量快照：只给最近的 token 事件，不返回全量历史。
     /// 内置状态栏和拓展（路由白名单里的只读项）共用。
@@ -311,9 +288,6 @@ pub trait BridgeDataService: Send + Sync {
     /// 独立消费者封存，不是原生账单或归属验证，不参与 usage_history。
     async fn usage_archive(&self, _request: Value) -> anyhow::Result<Value> {
         Ok(json!({"status":"unavailable","code":"archive-unavailable"}))
-    }
-    async fn usage_history_storage_info(&self) -> anyhow::Result<Value> {
-        Ok(json!({"status": "unavailable"}))
     }
     /// 关闭查询时释放本进程的只读缓存，默认实现兼容其他数据服务。
     async fn clear_usage_history(&self) {}
@@ -497,7 +471,6 @@ pub async fn handle_bridge_request(
         }
         // 只读：设置项清单（标题、说明、分组等），注入页据此生成设置行。
         "/settings/catalog" => crate::settings_catalog::enhancement_settings_catalog(),
-        "/settings/usage-history-storage" => ctx.data.usage_history_storage_info().await,
         // 只读：Codex 自定义 prompt（<CODEX_HOME>/prompts/*.md），给「prompt 参数展开」发送前展开占位符。
         "/custom-prompts/list" => Ok(json!({
             "status": "ok",
@@ -549,7 +522,7 @@ pub async fn handle_bridge_request(
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
         }
-        // 网关共享供应商：分发到管理器的网关命令（同步命令里有文件锁、可能联网），放到阻塞线程池。
+        // 网关供应商池：分发到管理器的网关命令（同步命令里有文件锁、可能联网），放到阻塞线程池。
         "/providers/gateway" => {
             let payload = payload.clone();
             tokio::task::spawn_blocking(move || crate::provider_page::route_gateway(&payload))
@@ -566,8 +539,6 @@ pub async fn handle_bridge_request(
                 .map_err(anyhow::Error::from)
                 .and_then(|result| result)
         }
-        // 同一页里的「钉钉与飞书通知」。不在拓展路由白名单里：能改机器人 Webhook、开关推送。
-        "/remote-control/robots" => crate::remote_control::robots_bridge_route(&payload).await,
         // Codex 页面里的「微信连接」页（45-weixin-connect-page.js）。不在拓展路由白名单里：能扫码登录、启停连接、改微信设置。
         // 扫码会话和运行中的连接都在管理器进程内存里，由管理器启动时登记成宿主路由（与它的 Tauri 命令共用实现）；
         // bridge 不在管理器进程里时没有登记，照实提示，而不是报「未知路径」。
@@ -595,10 +566,6 @@ pub async fn handle_bridge_request(
             }
             Err(error) => Err(error),
         },
-        // 供应商配置价只读投影；读取失败仍返回失败，但不向页面暴露状态文件路径。
-        "/provider-prices/public" => ctx.settings.gateway_store().load()
-            .map(|gateway| crate::extension_manager_data::gateway_provider_prices(&gateway))
-            .map_err(|_| anyhow::anyhow!("无法读取供应商配置价")),
         "/user-scripts/list" => {
             ctx.runtime
                 .user_script_inventory_with_runtime_status(payload.clone())
@@ -639,13 +606,7 @@ pub async fn handle_bridge_request(
             if key.is_empty() {
                 Ok(json!({ "status": "failed", "message": "拓展 key 不能为空" }))
             } else {
-                // merge：拓展自己的设置面板保存（只覆盖给出的项）；通用表单逐项保存时传的是整份，照旧整份替换。
-                let saved = if payload.get("merge").and_then(Value::as_bool).unwrap_or(false) {
-                    ctx.runtime.merge_extension_config(key, values).await
-                } else {
-                    ctx.runtime.set_extension_config(key, values).await
-                };
-                match saved {
+                match ctx.runtime.set_extension_config(key, values).await {
                     Ok(value) => Ok(value),
                     Err(error) => Ok(json!({ "status": "failed", "message": format!("{error:#}") })),
                 }
@@ -702,19 +663,11 @@ pub async fn handle_bridge_request(
         "/devtools/open" => ctx.runtime.open_devtools().await,
         "/manager/open" => ctx.runtime.open_manager(payload.clone()).await,
         "/manager/open-transient" => ctx.runtime.open_transient_manager(payload.clone()).await,
-        "/backend/status" => {
-            let status = ctx.runtime.backend_status().await;
-            let settings = ctx.settings.get_settings().await;
-            let home = ctx.settings.codex_home_dir();
-            let is_multi_instance = std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref()
-                == Some(std::ffi::OsStr::new("1"));
-            tokio::task::spawn_blocking(move || {
-                backend_status_value(status, settings, &home, is_multi_instance)
-            })
-            .await
-            .map_err(anyhow::Error::from)
-            .and_then(std::convert::identity)
-        }
+        "/backend/status" => backend_status_value(
+            ctx.runtime.backend_status().await,
+            ctx.settings.get_settings().await,
+            &ctx.settings.codex_home_dir(),
+        ),
         "/codex-model-catalog" | "/codex-config-model" => ctx.runtime.codex_model_catalog().await,
         // 开放给拓展的模型目录：只给模型列表与每模型元数据（含上下文窗口），去掉来源地址、config 路径。
         "/model-catalog/public" => ctx.runtime.codex_model_catalog().await.map(public_model_catalog_value),
@@ -757,9 +710,6 @@ pub async fn handle_bridge_request(
                 .to_string();
             result_value(ctx.data.undo(undo_token).await)
         }
-        // 会话维护（Codex 设置页「会话」分组）：会改会话库，只给内置页面用，不在拓展白名单里。
-        "/session-index/repair" => ctx.data.repair_session_index().await,
-        "/session-index/report" => ctx.data.session_index_repair_report().await,
         "/export-markdown" => result_value(
             ctx.data
                 .export_markdown(session_from_payload(&payload))
@@ -781,8 +731,8 @@ pub async fn handle_bridge_request(
             }
             _ => Ok(json!({"status":"unavailable","enabled":false})),
         },
-        "/usage/history" => match ctx.settings.usage_history_enabled().await {
-            Ok(true) => {
+        "/usage/history" => match ctx.settings.get_settings().await {
+            Ok(settings) if settings.usage_history_enabled => {
                 ctx.data.usage_history(payload.clone()).await
             }
             _ => {
@@ -1033,13 +983,7 @@ impl CoreSettingsService {
 #[async_trait]
 impl BridgeSettingsService for CoreSettingsService {
     async fn get_settings(&self) -> anyhow::Result<BackendSettings> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.load()).await?
-    }
-
-    async fn usage_history_enabled(&self) -> anyhow::Result<bool> {
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || store.usage_history_enabled()).await?
+        self.store.load()
     }
 
     async fn set_settings(&self, payload: Value) -> anyhow::Result<BackendSettings> {
@@ -1390,7 +1334,6 @@ fn settings_payload_value(
         match value {
             Value::Object(object) => {
                 object.remove("apiKeys");
-                object.remove("inactiveMixedApi");
                 for child in object.values_mut() {
                     remove_named_keys(child);
                 }
@@ -1502,9 +1445,7 @@ fn model_catalog_fingerprint(settings: &BackendSettings) -> String {
     };
     settings.relay_profiles_enabled.hash(&mut hasher);
     hash_profile(&profile, &mut hasher);
-    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
-        || std::env::var_os("CODEX_PLUS_MULTI_INSTANCE").as_deref() == Some(std::ffi::OsStr::new("1"))
-    {
+    if profile.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID {
         crate::model_catalog::gateway_catalog_revision(&crate::codex_home::default_codex_home_dir())
             .hash(&mut hasher);
     }
@@ -1543,7 +1484,6 @@ fn model_catalog_source_identity(settings: &BackendSettings) -> String {
             crate::settings::RelayProtocol::Responses => "responses",
             crate::settings::RelayProtocol::ChatCompletions => "chatCompletions",
             crate::settings::RelayProtocol::AnthropicMessages => "anthropicMessages",
-            crate::settings::RelayProtocol::Gemini => "gemini",
         },
         match profile.relay_mode {
             crate::settings::RelayMode::Official => "official",
@@ -1738,25 +1678,20 @@ mod dictation_privacy_tests {
         std::fs::write(home.path().join("config.toml"),
             "model_catalog_json = 'model-catalogs/codex-plus-gateway.json'\n").unwrap();
         let mut settings = BackendSettings::default();
-        settings.active_relay_id = "previous-direct-provider".into();
-        settings.relay_profiles_enabled = false;
+        settings.active_relay_id = crate::gateway::apply::CODEX_GATEWAY_RELAY_ID.into();
         settings.settings_revision = "worker-snapshot".into();
-        let status = |is_multi_instance| {
-            backend_status_value(Ok(json!({"status":"ok"})), Ok(settings.clone()), home.path(), is_multi_instance).unwrap()
-        };
+        let status = || backend_status_value(Ok(json!({"status":"ok"})), Ok(settings.clone()), home.path()).unwrap();
         std::fs::write(&path, r#"{"models":[{"slug":"old"}]}"#).unwrap();
-        let before = status(true);
-        assert_eq!(status(false)["settingsRevision"], "worker-snapshot");
+        let before = status();
         let metadata = std::fs::metadata(&path).unwrap();
         let modified = metadata.modified().unwrap();
-        assert_eq!(status(true), before);
+        assert_eq!(status(), before);
         std::fs::write(&path, r#"{"models":[{"slug":"new"}]}"#).unwrap();
         std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
         let updated = std::fs::metadata(&path).unwrap();
         assert_eq!(updated.modified().unwrap(), modified);
         assert_eq!(updated.len(), metadata.len());
-        assert_ne!(status(true)["settingsRevision"], before["settingsRevision"]);
-        assert_eq!(status(false)["settingsRevision"], "worker-snapshot");
+        assert_ne!(status()["settingsRevision"], before["settingsRevision"]);
     }
 
     #[test]
@@ -1790,7 +1725,6 @@ fn backend_status_value(
     status: anyhow::Result<Value>,
     settings: anyhow::Result<BackendSettings>,
     home: &std::path::Path,
-    is_multi_instance: bool,
 ) -> anyhow::Result<Value> {
     let mut status = status?;
     if let Some(object) = status.as_object_mut() {
@@ -1806,7 +1740,7 @@ fn backend_status_value(
             .as_ref()
             .map(|settings| {
                 // 多开实例的设置独立保存，但 Agent 发布的网关目录仍可更新。
-                if (settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID || is_multi_instance)
+                if settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
                     && let Some(catalog_revision) = crate::model_catalog::gateway_catalog_revision(home)
                 {
                     return format!("{}:{catalog_revision:016x}", settings.settings_revision);
@@ -1815,18 +1749,6 @@ fn backend_status_value(
             })
             .unwrap_or_default();
         object.insert("settingsRevision".to_string(), Value::from(revision));
-        match crate::connect::desktop_sync::revision(home) {
-            Ok(Some(revision)) => {
-                object.insert("weixinDesktopSyncRevision".to_string(), Value::from(revision));
-            }
-            Ok(None) => {}
-            Err(error) => {
-                let _ = crate::diagnostic_log::append_diagnostic_log(
-                    "weixin.desktop_sync_revision_failed",
-                    json!({"error": error.to_string()}),
-                );
-            }
-        }
     }
     Ok(status)
 }

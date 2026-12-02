@@ -3,7 +3,6 @@ mod extension_creator_commands;
 mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
-mod claude_auto_takeover;
 pub mod commands;
 mod computer_use_commands;
 mod config_doctor_commands;
@@ -23,7 +22,6 @@ mod skill_backup_usage;
 mod tray_panel;
 mod shutdown_watchdog;
 pub mod weixin_connect_bridge;
-pub mod dream_skin_bridge;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -45,8 +43,6 @@ const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
 const TRAY_MENU_QUIT: &str = "tray_quit_app";
 const MANAGER_NAVIGATION_EVENT: &str = "manager-navigation-requested";
-/// 网页链接存下待确认的供应商导入 / 一键换肤后通知界面读取。
-const PENDING_IMPORT_CHANGED_EVENT: &str = "manager-pending-import-changed";
 
 pub(crate) fn app_is_exiting() -> bool {
     APP_EXITING.load(Ordering::SeqCst)
@@ -214,7 +210,7 @@ pub fn run_computer_use_cli(args: &[std::ffi::OsString]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Codex 拓展页的「社区 / 我发布的 / dsh 插件」分栏、Codex 里的「微信连接」页与「皮肤」分区：实现在管理器里，
+/// Codex 拓展页的「社区 / 我发布的 / dsh 插件」分栏、Codex 里的「微信连接」页：实现在管理器里，
 /// 经 helper 桥接分发给页面。helper 跑在本进程里，登记一次即可。
 fn register_codex_bridge_routes() {
     use codex_plus_core::routes::{HostRouteHandler, register_host_route};
@@ -227,9 +223,6 @@ fn register_codex_bridge_routes() {
     register_host_route("/extension-market/published", published);
     register_host_route("/extension-market/dsh", dsh);
     register_host_route(codex_plus_core::connect::page::BRIDGE_ROUTE, weixin);
-    // 皮肤只在 Codex 里有界面：主题库、市场、激活、恢复都调管理器原来的命令函数。
-    let dream_skin: HostRouteHandler = std::sync::Arc::new(|payload| Box::pin(dream_skin_bridge::bridge_request(payload)));
-    register_host_route("/dream-skin", dream_skin);
 }
 
 pub fn run() {
@@ -380,8 +373,6 @@ pub fn run() {
             gateway_commands::start_model_watch();
             // 自动接管官方 App（默认关闭）：设置里开着才起守护线程。
             auto_takeover::start_supervisor();
-            // Claude 自动接管（默认关闭，只在完整功能模式下动作）：同上，开着才起守护线程。
-            claude_auto_takeover::start_supervisor();
             if let Err(error) = global_dictation::apply_config() {
                 let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                     "dictation.global_hotkey_start_failed",
@@ -407,19 +398,15 @@ pub fn run() {
             commands::list_codex_multi_instances,
             commands::stop_codex_multi_instance,
             commands::restart_codex_multi_instance,
-            commands::list_codex_multi_instance_options,
-            commands::set_codex_multi_instance_windows_sandbox,
             commands::restart_codex_plus,
             commands::stop_codex_plus,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
             remote_control_commands::remote_control_request,
-            remote_control_commands::chat_robot_request,
             commands::load_request_logs,
             commands::load_request_flow,
             commands::clear_request_logs,
             commands::dictation_local_model_status,
-            commands::enable_local_sensevoice_for_claude,
             commands::download_dictation_local_model,
             commands::load_global_dictation_hotkey,
             commands::set_global_dictation_hotkey,
@@ -434,17 +421,6 @@ pub fn run() {
             commands::claude_localization_set_localization,
             commands::claude_localization_set_computer_use,
             commands::claude_localization_set_bash_timeout,
-            commands::claude_enhance_status,
-            commands::claude_enhance_set_delivery,
-            commands::claude_enhance_set_bash_timeout,
-            commands::claude_page_extensions,
-            commands::claude_page_extension_enable,
-            commands::claude_page_extension_import,
-            commands::claude_page_extension_remove,
-            commands::claude_page_extension_config,
-            commands::claude_page_extension_open_folder,
-            commands::claude_page_extension_market,
-            commands::claude_page_extension_install,
             computer_use_commands::computer_use_status,
             computer_use_commands::computer_use_install,
             computer_use_commands::computer_use_uninstall,
@@ -484,9 +460,7 @@ pub fn run() {
             gateway_commands::disable_gateway_binding,
             gateway_commands::disable_gateway_binding_full_switch,
             gateway_commands::use_gateway_own_model,
-            gateway_commands::use_claude_code_pool_provider,
             gateway_commands::save_gateway_own_models_shown,
-            gateway_commands::set_gateway_pool_member,
             gateway_commands::rotate_gateway_token,
             gateway_commands::reset_gateway_model_selections,
             gateway_commands::save_gateway_model_suffix,
@@ -494,8 +468,6 @@ pub fn run() {
             gateway_commands::save_gateway_responses_websocket,
             gateway_commands::scan_gateway_local_logins,
             gateway_commands::save_gateway_auto_group,
-            gateway_commands::save_gateway_auto_group_settings,
-            gateway_commands::reorder_gateway_auto_group_members,
             gateway_commands::set_gateway_auto_group_enabled,
             gateway_commands::save_gateway_auto_models,
             gateway_commands::save_gateway_favorites,
@@ -508,20 +480,13 @@ pub fn run() {
             gateway_commands::update_gateway_provider,
             gateway_commands::get_native_auth_state,
             gateway_commands::set_native_auth_account,
-            gateway_commands::set_codex_login_identity,
             gateway_commands::add_gateway_provider_key,
-            gateway_commands::remove_gateway_provider_account,
-            gateway_commands::set_gateway_provider_rotation,
-            gateway_commands::set_gateway_credential_settings,
-            gateway_commands::set_gateway_credential_order,
             gateway_commands::replace_gateway_provider_key,
             gateway_commands::delete_gateway_provider_key,
             gateway_commands::test_gateway_provider,
             gateway_commands::cancel_gateway_provider_test,
-            gateway_commands::refresh_gateway_reset_credits,
-            gateway_commands::consume_gateway_reset_card,
-            gateway_commands::abandon_gateway_reset_operation,
             gateway_commands::delete_gateway_provider,
+            gateway_commands::check_gateway_provider_models,
             gateway_commands::preview_gateway_provider_models_sync,
             gateway_commands::apply_gateway_provider_models_sync,
             gateway_commands::preview_gateway_provider_meta_sync,
@@ -529,19 +494,13 @@ pub fn run() {
             gateway_commands::apply_gateway_provider_reasoning_sync,
             gateway_commands::save_gateway_provider_models,
             gateway_commands::refresh_gateway_quota,
-            gateway_commands::load_gateway_quota_history,
             gateway_commands::sync_gateway_provider_prices,
             gateway_commands::set_gateway_provider_enabled,
             gateway_commands::reorder_gateway_providers,
             gateway_commands::save_gateway_group,
-            gateway_commands::save_gateway_group_settings,
-            gateway_commands::reorder_gateway_group_members,
             gateway_commands::set_gateway_group_enabled,
             gateway_commands::delete_gateway_group,
             gateway_commands::reveal_gateway_agent_config,
-            gateway_commands::read_agent_config,
-            gateway_commands::save_agent_config,
-            gateway_commands::read_relay_common_config,
             gateway_commands::load_gateway_usage,
             gateway_commands::clear_gateway_usage,
             gateway_commands::load_gateway_balances,
@@ -586,26 +545,37 @@ pub fn run() {
             commands::find_desktop_codex_cli,
             commands::query_builtin_model_metadata,
             commands::builtin_model_metadata_index,
+            commands::dream_skin_status,
+            commands::import_dream_skin_image,
+            commands::reset_dream_skin_image,
+            commands::reset_dream_skin_theme,
+            commands::apply_dream_skin,
             commands::restore_dream_skin,
+            commands::verify_dream_skin,
+            commands::list_dream_skin_themes,
+            commands::refresh_dream_skin_market,
+            commands::refresh_dream_skin_community,
             commands::load_pending_dream_skin_community,
             commands::confirm_pending_dream_skin_community,
             commands::dismiss_pending_dream_skin_community,
-            dream_skin_bridge::activate_installed_dream_skin_theme,
+            commands::install_dream_skin_market_theme,
+            commands::install_dream_skin_community_theme,
+            commands::import_dream_skin_theme_package,
+            commands::load_dream_skin_theme,
+            commands::create_dream_skin_theme,
+            commands::save_dream_skin_theme,
+            commands::rename_dream_skin_theme,
+            commands::delete_dream_skin_theme,
+            commands::activate_dream_skin_theme,
             commands::load_ccs_providers,
             commands::import_ccs_providers,
-            commands::load_magpie_providers,
-            commands::import_magpie_providers,
             commands::load_pending_provider_import,
             commands::confirm_pending_provider_import,
             commands::dismiss_pending_provider_import,
             commands::list_local_sessions,
             commands::list_project_sessions,
             commands::delete_local_session,
-            commands::delete_local_sessions,
-            commands::undo_delete_local_sessions,
             commands::archive_local_sessions,
-            commands::preview_session_relocation,
-            commands::apply_session_relocation,
             commands::load_provider_sync_targets,
             commands::repair_session_index,
             commands::load_session_index_repair_report,
@@ -650,8 +620,6 @@ pub fn run() {
             commands::execute_skill_in_place_update,
             commands::import_ccs_skills,
             commands::import_local_skills,
-            commands::export_skill_bundle,
-            commands::import_skill_bundle,
             commands::install_skill,
             commands::update_skill,
             commands::set_skill_enabled,
@@ -675,7 +643,6 @@ pub fn run() {
             commands::set_watcher_start_codex,
             commands::set_watcher_start_codex_on_open,
             commands::load_relay_proxy,
-            commands::load_relay_proxies,
             commands::set_relay_proxy,
             commands::load_relay_feature,
             commands::set_relay_feature,
@@ -684,11 +651,6 @@ pub fn run() {
             commands::load_auto_takeover_state,
             commands::take_over_codex_now,
             commands::pause_auto_takeover_for_instance,
-            // Claude 自动接管：同样只能靠这里注册（契约测试会守）。
-            commands::load_claude_auto_takeover_state,
-            commands::set_claude_auto_takeover,
-            commands::take_over_claude_now,
-            commands::pause_claude_auto_takeover_for_instance,
             commands::read_latest_logs,
             commands::clear_logs,
             commands::scan_agent_cache,
@@ -711,7 +673,6 @@ pub fn run() {
             commands::read_live_context_entries,
             commands::sync_live_context_entries,
             commands::upsert_context_entry,
-            commands::apply_context_entry,
             commands::delete_context_entry,
             commands::parse_mcp_entry,
             commands::inspect_mcp_startup,
@@ -768,7 +729,6 @@ pub fn run() {
                 record_shutdown_entry("app.exit_requested", detail);
                 if start_shutdown {
                     auto_takeover::stop_supervisor();
-                    claude_auto_takeover::stop_supervisor();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         // 退出前先等待自有 CLI 任务清理，避免进程退出后遗留执行器。
@@ -787,7 +747,7 @@ pub fn run() {
                         codex_plus_core::claude_local_backend::stop_backend();
                         codex_plus_core::resident_helper::stop_resident_helper();
                         // 远程控制服务停掉侧车 app-server，别留孤儿进程。
-                        codex_plus_core::remote_control::shutdown();
+                        codex_plus_core::remote_control::stop();
                         SHUTDOWN_COMPLETE.store(true, Ordering::SeqCst);
                         app.exit(0);
                     });
@@ -799,8 +759,6 @@ pub fn run() {
                     for url in urls {
                         if handle_dream_skin_url(url.as_str()) || handle_provider_import_url(url.as_str()) {
                             show_main_window(app_handle);
-                            // 界面收到后读一次待确认导入 / 一键换肤并弹确认框（不再轮询）。
-                            let _ = app_handle.emit(PENDING_IMPORT_CHANGED_EVENT, ());
                         }
                     }
                 }
@@ -824,9 +782,8 @@ pub fn run() {
     }
 }
 
-/// 网页导入链接（codexplusplus://v1/import/provider?…）：存为待确认导入，界面读到后弹出确认框。
-/// Windows 从启动参数传进来（新进程存好后唤起已有窗口，界面在窗口获得焦点时读取），
-/// macOS 由系统的「打开 URL」事件送达（应用已在运行时也走这里，随后发 `PENDING_IMPORT_CHANGED_EVENT`）。
+/// 网页导入链接（codexplusplus://v1/import/provider?…）：存为待确认导入，界面轮询到后弹出确认框。
+/// Windows 从启动参数传进来，macOS 由系统的「打开 URL」事件送达（应用已在运行时也走这里）。
 pub fn handle_provider_import_url(url: &str) -> bool {
     if !url.starts_with("codexplusplus://") {
         return false;
@@ -1215,7 +1172,7 @@ pub(crate) fn request_app_exit<R: tauri::Runtime>(app_handle: &tauri::AppHandle<
 /// 窗口在就显示并聚焦，轻量模式下已销毁就按原配置重建再显示（#2677）。必须在主线程调用。
 fn show_main_window<R: tauri::Runtime>(app_handle: &tauri::AppHandle<R>) {
     lightweight::cancel_pending_release();
-    // 打开主窗口时顺手收起快捷面板（开着才会真的收起）。
+    // 主窗口销毁后，Windows 上二次启动按进程找窗口时可能把隐藏的快捷面板翻出来，这里顺手收起。
     tray_panel::hide(app_handle);
     let Some((window, created)) = ensure_main_window(app_handle) else {
         return;
@@ -1263,10 +1220,6 @@ pub fn focus_existing_manager_window() {
         .as_nanos()
         .to_string();
     let _ = std::fs::write(path, request);
-    // Windows 上本进程刚由用户启动，持有前台权限，借它把已显示的主窗口提到前台。
-    // 只碰可见窗口：隐藏窗口若用 Win32 直接翻出来，会绕过 tao 的可见标记，主窗口已销毁时
-    // 还会翻出隐藏的托盘快捷面板且收不起来（issue #3223）。隐藏/已销毁的主窗口由上面的请求文件
-    // 交给主进程 show_main_window 处理。
     #[cfg(windows)]
     {
         let current_process_id = std::process::id();
@@ -1277,7 +1230,7 @@ pub fn focus_existing_manager_window() {
             if ["codex-plus-plus.exe", "codex-plus-plus-manager.exe"]
                 .iter()
                 .any(|name| process.exe_file.eq_ignore_ascii_case(name))
-                && codex_plus_core::windows_activate_visible_process_window(process.process_id)
+                && codex_plus_core::windows_activate_process_window(process.process_id)
             {
                 break;
             }
@@ -1406,11 +1359,4 @@ fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPor
             }
         }
     }
-}
-
-/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `codex_plus_core::test_sandbox`）。
-#[cfg(test)]
-#[ctor::ctor]
-fn enter_test_sandbox() {
-    codex_plus_core::test_sandbox::enter();
 }

@@ -324,8 +324,7 @@ describe("managed aggregate session connection", () => {
       const profile: any = { id: "aggregate", relayMode: "aggregate" };
       const context = vm.createContext({
         window: { __codexPlusAppServerClientClass: Client,
-          __codexPlusAppServerClientPrototypePatchInstalled: previousVersion, __codexSessionDeleteBridge: {},
-          localStorage: { getItem: () => null } },
+          __codexPlusAppServerClientPrototypePatchInstalled: previousVersion, __codexSessionDeleteBridge: {} },
         client, codexAppServerModelRequestPatchVersion: version,
         codexPlusBackendSettings: { managedSessionConnection: {
           profileId: "aggregate", provider: "codex_plus_managed", baseUrl: "http://127.0.0.1:62021/v1",

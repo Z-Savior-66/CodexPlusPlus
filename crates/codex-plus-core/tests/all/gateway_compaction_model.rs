@@ -16,8 +16,6 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> GatewayProvider {
     GatewayProvider {
-        linked_codex_relay: None,
-        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -33,7 +31,6 @@ fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> G
         newapi_access: None,
         subscription_policy: None,
         upstream_meta: Default::default(),
-        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -46,7 +43,6 @@ fn provider(id: &str, base_url: &str, model: &str, protocol: RelayProtocol) -> G
             ..RelayProfile::default()
         },
         extra: Default::default(),
-        credentials: Default::default(),
     }
 }
 

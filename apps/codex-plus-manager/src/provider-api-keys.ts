@@ -1,4 +1,4 @@
-import type { RelayProfile } from "./app-types";
+import type { RelayProfile } from "./App";
 
 export type RelayApiKey = { id: string; name: string; apiKey: string };
 

@@ -116,10 +116,7 @@ pub async fn open(
     plan: &RoutePlan,
     request: GatewayRequest<'_>,
 ) -> anyhow::Result<GatewayOutcome> {
-    if let Some(id) = request.live_request_id {
-        crate::request_log::update_running_context(id, &request.responses_body);
-    }
-    let mut recorder = RouteRecorder::new(plan, request.live_request_id);
+    let mut recorder = RouteRecorder::new(plan);
     let mut result = open_candidates(settings, plan, request, &mut recorder).await;
     if let Ok(outcome) = &mut result
         && let GatewayUpstream::Pipeline(response) = &mut outcome.upstream
@@ -173,27 +170,16 @@ async fn open_candidates(
     if crate::extension_gateway::builtin_replaced("builtin:gateway-failover") {
         pending.truncate(1);
     }
-    recorder.candidates(&pending);
     if plan.candidates.is_empty() {
         let Some(wait) = plan.cooling else {
-            anyhow::bail!("本地服务没有可用的上游：请检查绑定的供应商或模型组是否配置了地址和 Key");
+            anyhow::bail!("网关没有可用的上游：请检查绑定的供应商或模型组是否配置了地址和 Key");
         };
         // 所有 Key 都在冷却（#2802）：最早的那个很快恢复时等它一等再试，不马上回本地 429——
         // Codex 自己的重试几秒内就用完了，冷却稍长一点就会整轮失败，而直连时这几秒后上游多半已恢复。
         match wait_for_cooling_key(plan, &request).await? {
-            Some(ready) => {
-                pending = vec![ready];
-                recorder.candidates(&pending);
-            }
+            Some(ready) => pending = vec![ready],
             None => {
                 recorder.cooling(wait.as_millis() as u64);
-                // 请求没发出去（attempts 仍为 0），但请求日志要能看出本来要发给哪家、哪个模型（#3229）：
-                // 记最早恢复的那个冷却中的候选，也就是本地 429 里「约 N 秒后恢复」说的那个。
-                if let Some(first) = plan.waiting.first() {
-                    trace.relay_id = first.candidate.relay.id.clone();
-                    trace.relay_name = first.candidate.relay.name.clone();
-                    trace.upstream_model = first.candidate.upstream_model.clone();
-                }
                 return Ok(GatewayOutcome {
                     upstream: GatewayUpstream::Cooling(wait),
                     trace,
@@ -222,7 +208,7 @@ async fn open_candidates(
             ) {
                 crate::gateway::store::GatewayStore::default()
                     .load()
-                    .map_err(|error| anyhow::anyhow!("读取本地服务额度策略失败：{error}"))?
+                    .map_err(|error| anyhow::anyhow!("读取网关额度策略失败：{error}"))?
             } else {
                 crate::gateway::store::GatewaySettings::default()
             };
@@ -292,8 +278,6 @@ async fn open_candidates(
             let candidate = &prepared;
             let busy = recorder.begin(candidate);
             let started = Instant::now();
-            // 记下这次上游请求真正发出的时刻：请求日志据此把「转发前耗时」与上游真实首字分开统计（#3267）。
-            trace.attempt_started_at_ms = Some(crate::launcher::current_time_ms());
             // Anthropic → Anthropic 原生直通不经过拓展的 upstream 段：拓展关掉了 builtin:auth-headers 时
             // 改走协议代理链路，鉴权头才由拓展给。
             let native = request
@@ -306,7 +290,7 @@ async fn open_candidates(
                     trace.wire_api = "AnthropicMessages".to_string();
                     attempt_native(candidate, passthrough, &request).await
                 }
-                None => attempt_pipeline(settings, candidate, &request, has_more).await,
+                None => attempt_pipeline(settings, candidate, &request).await,
             };
             let failure = match attempt {
                 Ok(Attempt::Success(mut upstream)) => {
@@ -340,7 +324,7 @@ async fn open_candidates(
                     recorder.step(candidate, "answered", None, upstream.status_code());
                     // 排在它前面的候选因为限速满了被跳过：这次只是临时顶替，不改会话固定
                     // （同一家的 Key 粘性、模型组记住的成员都保持原样）。
-                    key_pool::record_success(&candidate.key, &candidate.upstream_model, conversation);
+                    key_pool::record_success(&candidate.key, conversation);
                     crate::gateway::speed::record(
                         &candidate.relay.id,
                         &candidate.upstream_model,
@@ -383,8 +367,7 @@ async fn open_candidates(
                         Some(class.label()),
                         upstream.status_code(),
                     );
-                    let failover =
-                        record_key_failure(&candidate.key, &candidate.upstream_model, &class);
+                    let failover = record_key_failure(&candidate.key, &class);
                     // 失败也算「试过了」：速度优先的组不再把它当没测过的排第一。
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
@@ -404,11 +387,7 @@ async fn open_candidates(
                 Err(AttemptError::Fatal(error)) => return Err(error),
                 Err(AttemptError::Transport(error)) => {
                     recorder.step(candidate, "transport", Some("server_error"), None);
-                    record_key_failure(
-                        &candidate.key,
-                        &candidate.upstream_model,
-                        &FailureClass::ServerError,
-                    );
+                    record_key_failure(&candidate.key, &FailureClass::ServerError);
                     crate::gateway::speed::record_failure(
                         &candidate.relay.id,
                         &candidate.upstream_model,
@@ -457,20 +436,15 @@ async fn open_candidates(
         queued += now.elapsed();
         pending = deferred;
     }
-    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("本地服务的所有上游都失败了")))
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("网关的所有上游都失败了")))
 }
 
-/// 把一次失败记进 Key 池，返回要不要换下一个候选。`upstream_model` 是这次发给上游的模型：
-/// 429 只冷却这个模型（#3229）。
+/// 把一次失败记进 Key 池，返回要不要换下一个候选。
 ///
 /// 拓展用 `gateway.replaces` 关掉 `builtin:key-cooldown` 时 429 / 额度耗尽不再让 Key 冷却，
 /// 关掉 `builtin:key-breaker` 时 5xx / 连接失败不再计入供应商熔断；换不换下一个候选照旧按分类定，
 /// 要不要避开这个 Key / 供应商由拓展在 route 段自己决定。
-pub(crate) fn record_key_failure(
-    key: &key_pool::KeyRef,
-    upstream_model: &str,
-    class: &FailureClass,
-) -> bool {
+pub(crate) fn record_key_failure(key: &key_pool::KeyRef, class: &FailureClass) -> bool {
     let replaced = match class {
         FailureClass::RateLimited { .. } | FailureClass::QuotaExhausted { .. } => {
             crate::extension_gateway::builtin_replaced("builtin:key-cooldown")
@@ -481,7 +455,7 @@ pub(crate) fn record_key_failure(
     if replaced {
         return class.should_failover();
     }
-    key_pool::record_failure(key, upstream_model, class, Instant::now())
+    key_pool::record_failure(key, class, Instant::now())
 }
 
 /// 所有 Key 都在冷却时，最早恢复的那个最多等这么久（#2802）。
@@ -516,12 +490,8 @@ async fn wait_for_cooling_key<'a>(
             .waiting
             .iter()
             .map(|item| {
-                let remaining = key_pool::cooling_remaining(
-                    &item.candidate.key,
-                    &item.candidate.upstream_model,
-                    now,
-                )
-                .unwrap_or_default();
+                let remaining =
+                    key_pool::cooling_remaining(&item.candidate.key, now).unwrap_or_default();
                 (&item.candidate, remaining)
             })
             .min_by_key(|(_, remaining)| *remaining);
@@ -559,7 +529,7 @@ fn queue_reason(queued: Duration) -> String {
 }
 
 /// 等到客户端断开才返回；没给连接、或客户端还连着（读到了多余数据）时一直挂着。
-pub(crate) async fn client_gone(client: Option<&tokio::net::TcpStream>) {
+async fn client_gone(client: Option<&tokio::net::TcpStream>) {
     let Some(stream) = client else {
         return std::future::pending().await;
     };
@@ -601,7 +571,7 @@ impl LocalRateLimited {
         Self {
             message: format!(
                 "Codex++ 本地限速：{} 的 Key 都已达到你设置的请求上限，排队等待 {} 秒仍没有空出名额。\
-                 这是 Codex++ 本地服务自己的限速，不是上游返回的错误；可以在网关「共享供应商」里调高这家的限速上限，或给它添加更多 Key。",
+                 这是 Codex++ 网关自己的限速，不是上游返回的错误；可以在网关「供应商池」里调高这家的限速上限，或给它添加更多 Key。",
                 providers.join("、"),
                 waited.as_secs()
             ),
@@ -670,13 +640,10 @@ enum AttemptError {
     Transport(anyhow::Error),
 }
 
-/// `has_more`：这个候选失败后还有没有别的候选可换。有的话「请求避震」不在本地对 HTTP 错误退避，
-/// 交回这里立即换下一个。
 async fn attempt_pipeline(
     settings: &BackendSettings,
     candidate: &GatewayCandidate,
     request: &GatewayRequest<'_>,
-    has_more: bool,
 ) -> Result<Attempt, AttemptError> {
     let mut body = request.responses_body.clone();
     if candidate.relay.protocol == RelayProtocol::Responses {
@@ -720,7 +687,7 @@ async fn attempt_pipeline(
             prompt.as_deref(),
             crate::responses_websocket::active(),
         );
-        let version = crate::gateway::chatgpt_backend::codex_version(&home).await;
+        let version = crate::gateway::chatgpt_backend::codex_version(&home);
         relay.user_agent = crate::gateway::chatgpt_backend::codex_user_agent(&version);
         for (key, value) in [
             ("version", version.as_str()),
@@ -780,11 +747,6 @@ async fn attempt_pipeline(
         relay,
         upstream_model: Some(candidate.upstream_model.clone()),
         auto_retry: request.auto_retry,
-        // 「请求避震」只对这个候选（这个 Key、这个模型）退避，并让位于 #3229 的冷却。
-        gateway_retry: Some(crate::protocol_proxy::GatewayRetryScope {
-            key: candidate.key.clone(),
-            has_more_candidates: has_more,
-        }),
     };
     let mut response = match crate::protocol_proxy::open_responses_proxy_request_for_relay(
         &body,
@@ -825,7 +787,7 @@ async fn attempt_pipeline(
     })
 }
 
-/// 只发一次、只发给这个候选（共享供应商的「测试」用，见 [`crate::gateway::probe`]）。
+/// 只发一次、只发给这个候选（供应商池的「测试」用，见 [`crate::gateway::probe`]）。
 ///
 /// 和候选循环里的一次尝试走同一条路（ChatGPT 后端的请求整理、协议转换、代理、认证都一样），
 /// 但调用方要自己先做 `prepare_relay` / OpenCode 的 prepare；这里不占限速名额、不记 Key 冷却 /
@@ -841,10 +803,10 @@ pub(crate) async fn attempt_once(
     if crate::official_login::member_uses_official_login_transport(&candidate.relay) {
         let gateway = crate::gateway::store::GatewayStore::default()
             .load()
-            .context("读取本地服务额度策略失败")?;
+            .context("读取网关额度策略失败")?;
         crate::gateway::quota::dispatch_decision(&gateway, &candidate.relay)?;
     }
-    let upstream = match attempt_pipeline(settings, candidate, request, false).await {
+    let upstream = match attempt_pipeline(settings, candidate, request).await {
         Ok(Attempt::Success(upstream)) => (upstream, None),
         Ok(Attempt::Failed { upstream, class }) => (upstream, Some(class)),
         Err(AttemptError::Fatal(error) | AttemptError::Transport(error)) => return Err(error),
@@ -855,7 +817,7 @@ pub(crate) async fn attempt_once(
     }
 }
 
-/// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、共享供应商显示用）。
+/// ChatGPT 后端的响应头带着这个账号的额度，顺手记下（模型组「额度优先」、供应商池显示用）。
 fn observe_quota(relay: &crate::settings::RelayProfile, upstream: &GatewayUpstream) {
     let headers = match upstream {
         GatewayUpstream::Pipeline(response) => {

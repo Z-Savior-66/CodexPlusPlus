@@ -154,8 +154,7 @@ jobs:
         working-directory: apps/codex-plus-manager
         run: npm run vite:build
 
-      # 和 pr-build.yml 一样：缓存恢复出的 sherpa-onnx 预编译目录可能缺静态库（11-22 起链接时报找不到
-      # sherpa-onnx-c-api），缺了就挪走让构建脚本重新下载，并清掉这个包的 build-script 输出。
+      # 缓存恢复出的 sherpa-onnx 预编译目录可能缺静态库，检查后让构建脚本重新解压。
       - name: Check sherpa-onnx prebuilt cache
         shell: bash
         run: |
@@ -317,7 +316,7 @@ jobs:
             --latest="$latest" --verify-tag --notes-file release-notes.md
 
       - name: Refresh site
-        # Release 已公开；官网重新部署失败不影响 Windows 附件和更新索引。
-        if: github.event_name == 'push' || inputs.publish
+        # 官网重新部署失败不影响已公开的 Release。
+        if: (github.event_name == 'push' || inputs.publish) && github.event.repository.has_pages
         continue-on-error: true
         run: gh workflow run pages.yml --ref main

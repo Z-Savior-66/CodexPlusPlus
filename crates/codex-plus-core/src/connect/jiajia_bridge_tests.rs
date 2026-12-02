@@ -204,7 +204,6 @@ struct Fixture {
     dir: tempfile::TempDir,
     logs: Logs,
     settings: WeixinCodexPath,
-    outbound: crate::connect::outbound::OutboundPolicy,
 }
 
 impl Fixture {
@@ -216,7 +215,6 @@ impl Fixture {
             dir: tempfile::tempdir().unwrap(),
             logs: Arc::new(Mutex::new(Vec::new())),
             settings: WeixinCodexPath::new(""),
-            outbound: crate::connect::outbound::OutboundPolicy::new(false, "", ""),
         }
     }
 
@@ -235,7 +233,7 @@ impl Fixture {
             BridgeSettings { default_mode, push },
             Arc::new(move |event, detail| logs.lock().unwrap().push((event.to_string(), detail))),
         )
-        .with_focus(self.sessions.clone(), &self.dir.path().display().to_string(), self.outbound.clone())
+        .with_focus(self.sessions.clone(), &self.dir.path().display().to_string())
     }
 
     fn bridge(&self) -> JiajiaBridge {

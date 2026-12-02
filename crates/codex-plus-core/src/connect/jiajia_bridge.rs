@@ -570,7 +570,6 @@ struct Inner {
     focus_polled_at: i64,
     focus_sent_at: i64,
     focus_busy: bool,
-    focus_exports: VecDeque<focus::FocusExport>,
 }
 
 pub struct JiajiaBridge {
@@ -579,7 +578,6 @@ pub struct JiajiaBridge {
     sessions: Arc<dyn focus::SessionPort>,
     /// 微信连接配置的工作目录（/新会话 没写项目、也没用过项目时用）。
     work_dir: String,
-    outbound: super::outbound::OutboundPolicy,
     client: WeixinClient,
     path: PathBuf,
     owner: Option<String>,
@@ -605,7 +603,6 @@ impl JiajiaBridge {
             port,
             sessions: Arc::new(focus::LiveSessions),
             work_dir: String::new(),
-            outbound: super::outbound::OutboundPolicy::new(false, "", ""),
             client,
             path,
             owner,
@@ -623,16 +620,14 @@ impl JiajiaBridge {
                 focus_polled_at: 0,
                 focus_sent_at: 0,
                 focus_busy: false,
-                focus_exports: VecDeque::new(),
             }),
         }
     }
 
     /// 专注模式用的会话操作和默认工作目录。
-    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str, outbound: super::outbound::OutboundPolicy) -> Self {
+    pub fn with_focus(mut self, sessions: Arc<dyn focus::SessionPort>, work_dir: &str) -> Self {
         self.sessions = sessions;
         self.work_dir = work_dir.trim().to_string();
-        self.outbound = outbound;
         self
     }
 
@@ -884,24 +879,16 @@ impl JiajiaBridge {
             return format!("卡片 #{} 可以回复：{}", card.no, options_line(&card.options));
         };
         // 和网页端一样，先核对这张卡片的请求还是当前待处理的请求：已处理 / 过期的不再发。
-        let result = if card.focus {
-            if let Err(error) = self.sessions.check_access() {
-                return error.to_string();
-            }
-            self.sessions.respond(&card.thread_id, &card.request_id, &option.body).await
-        } else {
-            match self.port.live_requests(&card.thread_id).await {
-                Ok(live) if !live.contains(&card.request_id.to_string()) => Ok(false),
-                Ok(_) => self.port.respond(&card.thread_id, &card.request_id, &option.body).await.map(|_| true),
-                Err(error) => return format!("没能确认这个请求的状态：{}", events::clip(&format!("{error:#}"), 120)),
-            }
-        };
-        match result {
-            Ok(false) => {
+        match self.port.live_requests(&card.thread_id).await {
+            Ok(live) if !live.contains(&card.request_id.to_string()) => {
                 self.finish_card(&card);
-                "这个请求已经处理过了。".into()
+                return "这个请求已经处理过了。".into();
             }
-            Ok(true) => {
+            Ok(_) => {}
+            Err(error) => return format!("没能确认这个请求的状态：{}", events::clip(&format!("{error:#}"), 120)),
+        }
+        match self.port.respond(&card.thread_id, &card.request_id, &option.body).await {
+            Ok(()) => {
                 self.finish_card(&card);
                 let title = if card.title.is_empty() { "未命名会话" } else { card.title.as_str() };
                 if card.focus {

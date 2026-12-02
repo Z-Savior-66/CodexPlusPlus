@@ -5,7 +5,6 @@ import "./flow-provider-colors.css";
  * 光点动画画在 HubTopology 上（HubOverview.tsx），这里只读取请求列表。
  */
 import { useEffect, useState } from "react";
-import { keepIfSame } from "./use-polling";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "./i18n";
 import { agentName, formatElapsed, formatTokens, groupDisplayName, maskAccountName, relativeTime, type GatewayPayload } from "./gateway-model";
@@ -17,10 +16,9 @@ import "./RequestFlow.css";
  * 按间隔轮询 `load_request_flow`，窗口不可见时不读。
  * 返回最近的请求（开始时间倒序），动画直接使用当前进行中的状态。
  */
-export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitles = false): { entries: FlowEntry[]; loaded: boolean; failed: boolean } {
+export function useRequestFlow(intervalMs: number, limit = 30): { entries: FlowEntry[]; loaded: boolean } {
   const [entries, setEntries] = useState<FlowEntry[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -28,16 +26,13 @@ export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitl
     const tick = async () => {
       if (document.visibilityState === "visible") {
         try {
-          const result = await invoke<{ status?: string; entries?: FlowEntry[] }>("load_request_flow", includeThreadTitles ? { limit, includeThreadTitles } : { limit });
+          const result = await invoke<{ entries?: FlowEntry[] }>("load_request_flow", { limit });
           if (cancelled) return;
-          if (result.status === "failed") { setFailed(true); return; }
           const next = result.entries ?? [];
-          // 列表没变（没有新请求、状态也没动）就沿用旧数组，总览不用每 1.5 秒整页重渲染。
-          setEntries((previous) => keepIfSame(previous, next));
+          setEntries(next);
           setLoaded(true);
-          setFailed(false);
         } catch {
-          if (!cancelled) setFailed(true);
+          // 读不到时保持上一轮的列表。
         }
       }
       if (!cancelled) timer = window.setTimeout(() => void tick(), intervalMs);
@@ -47,9 +42,9 @@ export function useRequestFlow(intervalMs: number, limit = 30, includeThreadTitl
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [intervalMs, limit, includeThreadTitles]);
+  }, [intervalMs, limit]);
 
-  return { entries, loaded, failed };
+  return { entries, loaded };
 }
 
 /**

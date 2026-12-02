@@ -16,8 +16,8 @@ use toml_edit::{ArrayOfTables, DocumentMut, InlineTable, Item, Table};
 use crate::gateway::agents::catalog_core::output_limit;
 use crate::gateway::agents::files::{parse_jsonc, yaml_block};
 use crate::gateway::agents::{
-    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, PreferenceKind,
-    Preferences, Wiring, YamlDoc, object_entry,
+    AgentEnv, AgentSpec, AgentWire, FileSet, Os, PROVIDER_ID, PROVIDER_NAME, Wiring, YamlDoc,
+    object_entry,
 };
 
 pub static SPECS: &[AgentSpec] = &[
@@ -86,7 +86,6 @@ fn write_gemini(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const GEMINI_CLI: AgentSpec = AgentSpec {
     id: "gemini-cli",
-    preferences: Preferences::GEMINI,
     name: "Gemini CLI",
     binary: "gemini",
     wire: AgentWire::Gemini,
@@ -137,7 +136,7 @@ fn write_goose(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
         ("name", json!(PROVIDER_ID)),
         ("engine", json!("openai")),
         ("display_name", json!(PROVIDER_NAME)),
-        ("description", json!("Codex++ 本地服务")),
+        ("description", json!("Codex++ 本地网关")),
         ("api_key_env", json!("")),
         ("base_url", json!(wiring.v1())),
         (
@@ -172,7 +171,6 @@ fn write_goose(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const GOOSE: AgentSpec = AgentSpec {
     id: "goose",
-    preferences: Preferences::ReadOnly,
     name: "Goose",
     binary: "goose",
     wire: AgentWire::Chat,
@@ -188,7 +186,7 @@ pub const GOOSE: AgentSpec = AgentSpec {
 const DSH_KEY_ENV: &str = "CODEXPLUS_GATEWAY_KEY";
 const DSH_BEGIN: &str = "# >>> codex-plus-gateway";
 const DSH_BEGIN_LINE: &str =
-    "# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改";
+    "# >>> codex-plus-gateway：由 Codex++ 网关写入，断开网关时自动移除，请不要手改";
 const DSH_END: &str = "# <<< codex-plus-gateway";
 const DSH_HEAD: &str = "# dsh 的全局补丁层，叠加在每个 profile 的补丁层之上\n";
 
@@ -235,7 +233,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, _) = split_marked(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -274,34 +272,6 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     Ok(())
 }
 
-/// Codex 的档位名 → pi-ai 的 `reasoningEfforts`（档位名 → 分派时发送的写法）。
-///
-/// pi-ai 只认 off / minimal / low / medium / high / xhigh / max 这七个档位名，
-/// 而网关的 Chat 入站把表里没有的档位名一律当成 medium（`chat_inbound::reasoning_effort`），
-/// 所以发出去的写法只能落在它认的那几个上，不能自己造词。
-///
-/// - `none` 是「不发思考参数」，对应 `off` 的空值（pi-ai 文档里 off 就是这样示意）；
-/// - `ultra` 没有别的档位名可用，借 `max` 的位置、发 `max`，由网关按上游实有档位收敛；
-/// - 同时有 `max` 和 `ultra` 时只认 `max`，不把两档并成一档；
-/// - 没有非 off 档位就不写：pi-ai 拒绝只有 off 的表，宁可让该模型没有档位可选。
-fn dsh_reasoning_efforts(levels: &[String]) -> Option<Value> {
-    let has = |level: &str| levels.iter().any(|item| item == level);
-    let mut efforts = Map::new();
-    if has("none") {
-        efforts.insert("off".to_string(), Value::Null);
-    }
-    for level in ["minimal", "low", "medium", "high", "xhigh", "max"] {
-        if has(level) {
-            efforts.insert(level.to_string(), json!(level));
-        }
-    }
-    if !has("max") && has("ultra") {
-        efforts.insert("max".to_string(), json!("max"));
-    }
-    let thinking = efforts.keys().any(|level| level != "off");
-    thinking.then_some(Value::Object(efforts))
-}
-
 fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
     let models: Vec<Value> = wiring
         .models
@@ -314,11 +284,6 @@ fn dsh_block(wiring: &Wiring, user_config: Option<&str>) -> String {
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
                 entry["maxTokens"] = json!(output_limit(window));
-            }
-            // 有档位元数据才写：选择器只给声明过档位的模型显示「推理强度」。
-            // 合并后的档位表跨供应商取并集，只保证「至少有一档」，不保证每家都支持同一个档位。
-            if let Some(efforts) = dsh_reasoning_efforts(&model.reasoning_levels) {
-                entry["reasoningEfforts"] = efforts;
             }
             entry
         })
@@ -385,7 +350,7 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         }
         if inside {
             block.get_or_insert_with(String::new).push_str(line);
-            if line.trim() == DSH_END {
+            if line.trim_end() == DSH_END {
                 inside = false;
             }
             continue;
@@ -399,70 +364,6 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
         );
     }
     Ok((outside, block))
-}
-
-
-/// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
-const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
-
-fn is_dsh_owned_entry(trimmed: &str) -> bool {
-    DSH_OWNED_ENTRIES.iter().any(|id| {
-        trimmed == *id || trimmed.starts_with(&format!("{id} "))
-    })
-}
-
-/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
-/// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
-/// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
-/// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
-/// 块，残块多半是 dsh 或用户改写文件造成的，所以宁可少删不可多删。只用于重写路径；
-/// 还原（restore）仍走严格版本，不能把无法确认归属的内容当块外悄悄删掉。
-fn split_marked_repairable(
-    text: &str,
-    path: &Path,
-) -> anyhow::Result<(String, Option<String>)> {
-    match split_marked(text, path) {
-        Ok(result) => Ok(result),
-        Err(_) => {
-            if !text.contains(DSH_BEGIN) {
-                bail!("{} 的托管块缺结束标记且找不到起始标记", path.display());
-            }
-            let mut outside = String::new();
-            // 正在摘我们的条目（从某个起始标记起）
-            let mut stripping = false;
-            for line in text.split_inclusive('\n') {
-                let trimmed = line.trim_end();
-                if line.starts_with(DSH_BEGIN) {
-                    stripping = true;
-                    continue;
-                }
-                // 游离的结束标记行（含带行首空格的）也是我们写的；
-                // 完整块结束后停止摘除，以免丢掉块与下一块之间的用户内容。
-                if line.trim() == DSH_END {
-                    stripping = false;
-                    continue;
-                }
-                if stripping {
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    if leading_spaces(line) > 0 {
-                        continue; // 我们条目的缩进续行
-                    }
-                    if is_dsh_owned_entry(trimmed) {
-                        continue;
-                    }
-                    // 用户的顶层条目/内容到了：从这里起原样保留
-                    stripping = false;
-                }
-                outside.push_str(line);
-            }
-            if !outside.is_empty() && !outside.ends_with('\n') {
-                outside.push('\n');
-            }
-            Ok((outside, None))
-        }
-    }
 }
 
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
@@ -588,7 +489,6 @@ fn write_reasonix(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const REASONIX: AgentSpec = AgentSpec {
     id: "reasonix",
-    preferences: Preferences::ReadOnly,
     name: "Reasonix Studio",
     binary: "reasonix",
     wire: AgentWire::Chat,
@@ -600,7 +500,6 @@ pub const REASONIX: AgentSpec = AgentSpec {
 
 pub const DSH: AgentSpec = AgentSpec {
     id: "dsh",
-    preferences: Preferences::ReadOnly,
     name: "DeepSeek Harness",
     binary: "dsh",
     wire: AgentWire::Chat,
@@ -660,7 +559,6 @@ fn write_hermes(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const HERMES: AgentSpec = AgentSpec {
     id: "hermes",
-    preferences: Preferences::ReadOnly,
     name: "Hermes Agent",
     binary: "hermes",
     wire: AgentWire::Chat,
@@ -700,7 +598,6 @@ fn write_morph(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const MISTER_MORPH: AgentSpec = AgentSpec {
     id: "mister-morph",
-    preferences: Preferences::ReadOnly,
     name: "Mister Morph",
     // morph 这个命令名别的工具也在用
     binary: "",
@@ -751,10 +648,6 @@ fn write_jcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const JCODE: AgentSpec = AgentSpec {
     id: "jcode",
-    preferences: Preferences::Editable {
-        section: Some("display"),
-        fields: &[("theme", PreferenceKind::Text)],
-    },
     name: "jcode",
     binary: "jcode",
     wire: AgentWire::Chat,
@@ -819,7 +712,6 @@ fn write_empryo(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::R
 
 pub const EMPRYO: AgentSpec = AgentSpec {
     id: "empryo",
-    preferences: Preferences::ReadOnly,
     name: "Empryo",
     binary: "empryo",
     wire: AgentWire::Chat,
@@ -873,7 +765,6 @@ fn write_minimax(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const MINIMAX_CODE: AgentSpec = AgentSpec {
     id: "minimax-code",
-    preferences: Preferences::ReadOnly,
     name: "MiniMax Code",
     binary: "mcode",
     wire: AgentWire::Anthropic,
@@ -958,10 +849,6 @@ fn write_droid(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const DROID: AgentSpec = AgentSpec {
     id: "droid",
-    preferences: Preferences::Editable {
-        section: None,
-        fields: &[("includeCoAuthoredByDroid", PreferenceKind::Bool)],
-    },
     name: "Droid",
     binary: "droid",
     wire: AgentWire::Chat,
@@ -1046,7 +933,6 @@ fn write_cline(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const CLINE: AgentSpec = AgentSpec {
     id: "cline",
-    preferences: Preferences::ReadOnly,
     name: "Cline",
     binary: "cline",
     wire: AgentWire::Chat,
@@ -1104,7 +990,6 @@ fn write_qoder_at(path: &Path, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const QODER: AgentSpec = AgentSpec {
     id: "qoder",
-    preferences: Preferences::ReadOnly,
     name: "Qoder CLI",
     binary: "qodercli",
     wire: AgentWire::Chat,
@@ -1117,7 +1002,6 @@ pub const QODER: AgentSpec = AgentSpec {
 
 pub const QODER_CN: AgentSpec = AgentSpec {
     id: "qoder-cn",
-    preferences: Preferences::ReadOnly,
     name: "Qoder CN CLI",
     binary: "qoderclicn",
     wire: AgentWire::Chat,
@@ -1201,7 +1085,6 @@ fn write_grok_app(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const GROK_APP: AgentSpec = AgentSpec {
     id: "grok-app",
-    preferences: Preferences::ReadOnly,
     name: "Grok App",
     binary: "",
     wire: AgentWire::Chat,
@@ -1309,7 +1192,6 @@ fn write_zcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const ZCODE: AgentSpec = AgentSpec {
     id: "zcode",
-    preferences: Preferences::ReadOnly,
     name: "ZCode",
     binary: "",
     wire: AgentWire::Anthropic,
@@ -1495,7 +1377,6 @@ fn workbuddy_ai_path(env: &AgentEnv) -> PathBuf {
 
 pub const WORKBUDDY: AgentSpec = AgentSpec {
     id: "workbuddy",
-    preferences: Preferences::ReadOnly,
     name: "WorkBuddy",
     binary: "",
     wire: AgentWire::Chat,
@@ -1507,7 +1388,6 @@ pub const WORKBUDDY: AgentSpec = AgentSpec {
 
 pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
     id: "workbuddy-ai",
-    preferences: Preferences::ReadOnly,
     name: "WorkBuddy AI",
     binary: "",
     wire: AgentWire::Chat,
@@ -1536,7 +1416,6 @@ fn write_codebuddy(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow
 
 pub const CODEBUDDY: AgentSpec = AgentSpec {
     id: "codebuddy",
-    preferences: Preferences::ReadOnly,
     name: "CodeBuddy",
     binary: "codebuddy",
     wire: AgentWire::Chat,
@@ -1589,7 +1468,6 @@ fn write_atomcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const ATOMCODE: AgentSpec = AgentSpec {
     id: "atomcode",
-    preferences: Preferences::ReadOnly,
     name: "AtomCode",
     binary: "atomcode",
     wire: AgentWire::Chat,
@@ -1680,7 +1558,6 @@ fn write_snow(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const SNOW: AgentSpec = AgentSpec {
     id: "snow",
-    preferences: Preferences::ReadOnly,
     name: "Snow CLI",
     binary: "snow",
     wire: AgentWire::Chat,
@@ -1734,7 +1611,6 @@ fn write_ante(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const ANTE: AgentSpec = AgentSpec {
     id: "ante",
-    preferences: Preferences::ReadOnly,
     name: "Ante",
     binary: "ante",
     wire: AgentWire::Chat,
@@ -2257,144 +2133,6 @@ mod tests {
         odd.put(".dsh/cordis.patch.yml", "foo: bar\n");
         let mut set = FileSet::new();
         assert!((DSH.write)(&odd.env, &wiring("dsh"), &mut set).is_err());
-    }
-
-    #[test]
-    fn dsh_rewrites_a_block_missing_its_end_marker() {
-        let home = Home::new();
-        // 模拟写入中途被打断：起始标记在、结束标记没了。刷新不应再报错卡死，
-        // 用户写在块之前的内容保留，残块整段重写成带结束标记的新块。
-        let path = home.put(
-            ".dsh/cordis.patch.yml",
-            "# 用户说明\n- id: ui-chat\n  config:\n    usage: compact\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n",
-        );
-        let files = home.connect(&DSH);
-        let layer = &files[".dsh/cordis.patch.yml"];
-        assert!(layer.starts_with("# 用户说明\n- id: ui-chat\n"));
-        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
-        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
-        // 残块里的旧声明按 wiring 重写，而不是原样留下。
-        assert!(layer.contains("      codexplus:\n"), "{layer}");
-        assert!(layer.contains("    provider: \"codexplus\"\n"), "{layer}");
-        // 重写后文件恢复正常：再刷新不再改动
-        std::fs::write(&path, layer).unwrap();
-        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
-    }
-
-    #[test]
-    fn dsh_keeps_user_entries_after_a_broken_block() {
-        let home = Home::new();
-        // 残块之后用户又加了自己的条目：修复只摘我们的两条顶层条目，遇到
-        // 第一个其它 id 的顶层条目就停，后面的用户内容原样保留。
-        home.put(
-            ".dsh/cordis.patch.yml",
-            "# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: old\n- id: ui-chat\n  config:\n    usage: compact\n",
-        );
-        let files = home.connect(&DSH);
-        let layer = &files[".dsh/cordis.patch.yml"];
-        // 残块后用户的条目保留在新块之前
-        assert!(layer.contains("- id: ui-chat\n  config:\n    usage: compact\n"), "{layer}");
-        assert!(
-            layer.find("- id: ui-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
-            "{layer}"
-        );
-        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
-        // 残块里的旧条目已按 wiring 重写，不残留旧 model
-        assert!(!layer.contains("model: old"), "{layer}");
-        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
-    }
-
-    #[test]
-    fn dsh_keeps_user_entries_between_a_complete_block_and_a_residual() {
-        let home = Home::new();
-        // 前面一个完整块、中间是用户条目、后面再跟一个残块：两个起始标记都按
-        // 同样规则摘除，中间和残块之后的用户内容都保留。
-        home.put(
-            ".dsh/cordis.patch.yml",
-            "# 说明\n- id: before-chat\n  config:\n    usage: before\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: agent-default-model\n  config:\n    model: first\n# <<< codex-plus-gateway\n- id: mid-chat\n  config:\n    usage: mid\n# >>> codex-plus-gateway：由 Codex++ 本地服务写入，断开本地服务时自动移除，请不要手改\n- id: llm-pi-ai\n  name: \"@deepseek-ai/dsh-llm-pi-ai\"\n- id: after-chat\n  config:\n    usage: after\n",
-        );
-        let files = home.connect(&DSH);
-        let layer = &files[".dsh/cordis.patch.yml"];
-        assert!(layer.contains("- id: before-chat\n  config:\n    usage: before\n"), "{layer}");
-        assert!(layer.contains("- id: mid-chat\n  config:\n    usage: mid\n"), "{layer}");
-        assert!(layer.contains("- id: after-chat\n  config:\n    usage: after\n"), "{layer}");
-        assert!(
-            layer.find("- id: mid-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
-            "{layer}"
-        );
-        assert!(
-            layer.find("- id: after-chat").unwrap() < layer.rfind(DSH_BEGIN).unwrap(),
-            "{layer}"
-        );
-        assert!(layer.ends_with(&format!("{DSH_END}\n")), "{layer}");
-        assert!(!layer.contains("model: first"), "{layer}");
-        assert_eq!(layer.matches(DSH_BEGIN).count(), 1);
-    }
-
-    #[test]
-    fn dsh_tolerates_indented_end_marker() {
-        // 结束标记带行首空格（手工整理过缩进）：不算缺标记，能正常重写为规范
-        // 结束标记；再刷新一次内容不再改动。
-        let home = Home::new();
-        let path = home.put(".dsh/cordis.patch.yml", "# 说明\n[]\n");
-        let first = home.connect(&DSH);
-        let layer = first[".dsh/cordis.patch.yml"]
-            .replace(&format!("{DSH_END}\n"), &format!("  {DSH_END}\n"));
-        std::fs::write(&path, &layer).unwrap();
-        let second = home.connect(&DSH);
-        let rewritten = &second[".dsh/cordis.patch.yml"];
-        assert!(rewritten.ends_with(&format!("{DSH_END}\n")), "{rewritten}");
-        assert!(!rewritten.contains(&format!("  {DSH_END}")), "{rewritten}");
-        std::fs::write(&path, rewritten).unwrap();
-        assert!(!home.connect(&DSH).contains_key(".dsh/cordis.patch.yml"));
-    }
-
-    #[test]
-    fn dsh_reasoning_efforts_translate_codex_levels() {
-        let levels = |names: &[&str]| names.iter().map(|name| name.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            dsh_reasoning_efforts(&levels(&["none", "low", "high", "max"])),
-            Some(json!({ "off": null, "low": "low", "high": "high", "max": "max" }))
-        );
-        // ultra 没有自己的档位名，借 max 的位置、发 max（发 ultra 会被网关当成 medium）
-        assert_eq!(
-            dsh_reasoning_efforts(&levels(&["none", "ultra"])),
-            Some(json!({ "off": null, "max": "max" }))
-        );
-        // 同时有 max / ultra 时只保留 max，不把两档合成一档
-        assert_eq!(
-            dsh_reasoning_efforts(&levels(&["max", "ultra"])),
-            Some(json!({ "max": "max" }))
-        );
-        // 写出去的写法必须都是网关认得的，不能凭空造词
-        for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"] {
-            let Some(efforts) = dsh_reasoning_efforts(&levels(&[level])) else {
-                continue;
-            };
-            for wire in efforts.as_object().unwrap().values().filter_map(Value::as_str) {
-                assert!(
-                    ["minimal", "low", "medium", "high", "xhigh", "max"].contains(&wire),
-                    "{level} → {wire}"
-                );
-            }
-        }
-        // 只有 none、或没有档位：不写，pi-ai 不接受只有 off 的表
-        assert_eq!(dsh_reasoning_efforts(&levels(&["none"])), None);
-        assert_eq!(dsh_reasoning_efforts(&[]), None);
-    }
-
-    #[test]
-    fn dsh_block_declares_reasoning_efforts_per_model() {
-        let mut model = wiring("dsh");
-        model.models[0].reasoning_levels =
-            vec!["none".to_string(), "low".to_string(), "high".to_string()];
-        let block = dsh_block(&model, None);
-        assert!(block.contains("reasoningEfforts:"), "{block}");
-        assert!(block.contains("off: null"), "{block}");
-        assert!(block.contains("low: \"low\""), "{block}");
-        // 没有档位元数据的模型不写这个字段，选择器就不出现这一行
-        let plain = dsh_block(&wiring("dsh"), None);
-        assert_eq!(plain.matches("reasoningEfforts").count(), 0, "{plain}");
     }
 
     #[test]

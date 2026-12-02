@@ -10,7 +10,6 @@ import {
   type RelayModelRouteProfile,
   type RelayModelRouteSettings,
 } from "./model-routes.ts";
-import { readAppSource } from "./app-source.test-helper.ts";
 
 function profile(id: string, patch: Partial<RelayModelRouteProfile> = {}): RelayModelRouteProfile {
   return {
@@ -40,7 +39,7 @@ function settings(
 }
 
 test("model route inputs keep focus while editing and label the example placeholder", async () => {
-  const source = readAppSource();
+  const source = await readFile(new URL("./App.tsx", import.meta.url), "utf8");
 
   assert.match(source, /key=\{`model-route-\$\{index\}`\}/);
   assert.doesNotMatch(source, /key=\{`\$\{route\.model\}-\$\{index\}`\}/);
