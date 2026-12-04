@@ -36,7 +36,7 @@ function elements(element: any): any[] {
   return [element, ...elements(element.props?.children)];
 }
 
-test("自带同名模型不遮住按供应商池路由的当前选择", () => {
+test("自带同名模型不遮住按共享供应商路由的当前选择", () => {
   const compiled = ts.transpileModule(component.getText(file), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, jsx: ts.JsxEmit.ReactJSX },
   }).outputText;
@@ -53,7 +53,7 @@ test("自带同名模型不遮住按供应商池路由的当前选择", () => {
     pickerSections, ownPickerSection, withOwnSection, isFavoriteModel, modelDisplay, qualifiedProvider, servingProviders, modelSlugFromRowName,
     avatarOf: (name: string) => name, loadFavorites: () => [], persistFavorites: () => {},
     t: (value: string) => value, tf: (value: string) => value,
-    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints",
+    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints", LayoutGrid: "LayoutGrid",
     Shuffle: "Shuffle", ChevronRight: "ChevronRight", Check: "Check", GROUP_MODEL_PREFIX: "group/",
   });
   const tree = exports.ModelList({
@@ -94,7 +94,7 @@ test("默认模型带窗口后缀时仍勾选对应供应商，而非同名供�
     pickerSections, ownPickerSection, withOwnSection, isFavoriteModel, modelDisplay, qualifiedProvider, servingProviders, modelSlugFromRowName,
     avatarOf: (name: string) => name, loadFavorites: () => [], persistFavorites: () => {},
     t: (value: string) => value, tf: (value: string) => value,
-    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints",
+    Avatar: "Avatar", Search: "Search", Star: "Star", Waypoints: "Waypoints", LayoutGrid: "LayoutGrid",
     Shuffle: "Shuffle", ChevronRight: "ChevronRight", Check: "Check", GROUP_MODEL_PREFIX: "group/",
   });
   const render = (model: string, upstreamModel?: string, providerRemoved = false, data = payload, ownModels?: OwnModels) => {
@@ -109,7 +109,8 @@ test("默认模型带窗口后缀时仍勾选对应供应商，而非同名供�
     const section = elements(render("a/example-model", "example-model")).find((element) => element.props?.["data-section"] === key);
     const heading = elements(section).find((element) => element.props?.className === "gw-mp-heading-toggle");
     assert.ok(heading, key);
-    heading.props.onClick();
+    // 选中的那一组默认已展开（#3263），只点开还折叠着的。
+    if (!heading.props["aria-expanded"]) heading.props.onClick();
   }
   const selected = (model: string, upstreamModel?: string, providerRemoved = false, data = payload, ownModels?: OwnModels) =>
     elements(render(model, upstreamModel, providerRemoved, data, ownModels))
@@ -206,12 +207,12 @@ test("停用的默认供应商显示实际回退模型，恢复后显示原选�
       : exports.PanelAgentRow({ agent: { ...agent, defaultModel, defaultSelectionStatus, defaultModelDiffers }, payload: current, onRun: () => {} });
     const fallback = render(data, "fallback-model");
     const picker = elements(fallback).find((element) => element.props?.className?.includes("gw-picker-button"));
-    assert.match(picker?.props.title, /原默认模型「Example-Model」不可用，网关默认回退为 Fallback-Model/);
+    assert.match(picker?.props.title, /原默认模型「Example-Model」不可用，本地服务默认回退为 Fallback-Model/);
     assert.equal(elements(fallback).find((element) => element.type === "ModelList")?.props.selectedModel, "fallback-model");
     assert.equal(elements(fallback).find((element) => element.type === "ModelList")?.props.selectedModelSelection, null);
     const noFallback = render(data, "");
     const emptyPicker = elements(noFallback).find((element) => element.props?.className?.includes("gw-picker-button"));
-    assert.match(emptyPicker?.props.title, /原默认模型「Example-Model」不可用，网关默认回退为 未设置/);
+    assert.match(emptyPicker?.props.title, /原默认模型「Example-Model」不可用，本地服务默认回退为 未设置/);
     assert.equal(elements(emptyPicker).find((element) => element.type === "ModelViewGlyph")?.props.view.title, "");
     assert.equal(elements(noFallback).find((element) => element.type === "ModelList")?.props.selectedModel, "");
     const invalid = render(data, "a/example-model", "invalid");
@@ -303,7 +304,7 @@ test("接入后的空绑定和停用组使用网关默认模型，拓展成员�
     assert.equal(group.view.title, "m1", name);
     assert.equal(group.view.sub, "", name);
     assert.equal(group.selected, "", name);
-    assert.match(group.picker.props.title, /网关默认回退为 m1/, name);
+    assert.match(group.picker.props.title, /本地服务默认回退为 m1/, name);
     const direct = inspect(render("", "m2", true, false));
     assert.ok(elements(direct.picker).some((element) => element.props?.children === "Direct model"), name);
   }
@@ -344,6 +345,7 @@ test("选择模型或修改详情保存失败时保持已保存的显示", async
     CxStatusIcon: "CxStatusIcon", AgentIcon: "AgentIcon", CxBadge: "CxBadge",
     ModelPicker: "ModelPicker", Switch: "Switch", ChevronRight: "ChevronRight",
     ResetModelSelections: "ResetModelSelections",
+    AgentConfigButton: "AgentConfigButton",
     AgentDetail: "AgentDetail", AgentDisconnectDialog: "AgentDisconnectDialog",
   });
   const render = () => {
@@ -408,6 +410,7 @@ test("已接入和已断开的 Agent 都能确认重置历史模型选择", asyn
     CxStatusIcon: "CxStatusIcon", AgentIcon: "AgentIcon", CxBadge: "CxBadge",
     ModelPicker: "ModelPicker", Switch: "Switch", ChevronRight: "ChevronRight",
     AgentDetail: "AgentDetail", AgentDisconnectDialog: "AgentDisconnectDialog", RotateCcw: "RotateCcw",
+    AgentConfigButton: "AgentConfigButton",
   });
   const render = (enabled: boolean, hasBinding = true, busy: string | null = null) => exports.AgentRow({
     agent: { agent: "codex", name: "Codex", enabled },

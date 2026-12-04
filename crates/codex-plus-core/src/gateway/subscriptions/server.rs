@@ -80,15 +80,28 @@ async fn ready(
     Value,
     reqwest::Client,
 )> {
-    let store = GatewayStore::default();
+    ready_in(&GatewayStore::default(), id).await
+}
+
+/// 同 [`ready`]，凭据从 `store` 读、刷新后写回 `store`。「从上游同步」拉模型也走这里（#3221），
+/// 和对话请求共用同一把刷新锁。
+pub(crate) async fn ready_in(
+    store: &GatewayStore,
+    id: &str,
+) -> anyhow::Result<(
+    &'static dyn subscriptions::Subscription,
+    Value,
+    reqwest::Client,
+)> {
     let load = || -> anyhow::Result<_> {
         let gateway = store.load()?;
-        let provider = gateway
-            .provider(id)
-            .ok_or_else(|| subscriptions::fail(404, format!("网关里没有供应商 {id}")))?;
-        let (item, credentials) = kind_of(&provider.relay)
+        // `id` 可以是 `<供应商 id>~<账号 id>`：一家里登录的其余账号。
+        let relay = gateway
+            .credential(id)
+            .ok_or_else(|| subscriptions::fail(404, format!("本地服务里没有供应商 {id}")))?;
+        let (item, credentials) = kind_of(&relay)
             .ok_or_else(|| subscriptions::fail(400, format!("{id} 不是订阅供应商")))?;
-        let http = crate::http_client::proxied_client_for_relay("", &provider.relay)?;
+        let http = crate::http_client::proxied_client_for_relay("", &relay)?;
         Ok((item, credentials, http))
     };
     let (item, credentials, http) = load()?;
@@ -103,12 +116,8 @@ async fn ready(
         return Ok((item, credentials, http));
     };
     let result = store.update(|gateway| {
-        if let Some(provider) = gateway
-            .providers
-            .iter_mut()
-            .find(|provider| provider.relay.id == id)
-        {
-            provider.relay.auth_contents = with_credentials(&provider.relay.auth_contents, &fresh);
+        if let Some(latest) = gateway.credential(id) {
+            gateway.set_credential_auth(id, with_credentials(&latest.auth_contents, &fresh));
         }
         Ok(())
     });
@@ -142,7 +151,7 @@ pub(crate) async fn handle(
         .or_else(|| header_value_from_headers(headers, "x-api-key"))
         .unwrap_or_default();
     if !crate::gateway::store::token_matches(local_secret(), token.trim()) {
-        return write_error(stream, 401, "订阅入口只接受 Codex++ 网关自己的请求").await;
+        return write_error(stream, 401, "订阅入口只接受 Codex++ 本地服务自己的请求").await;
     }
     let (item, credentials, http) = match ready(&id).await {
         Ok(ready) => ready,

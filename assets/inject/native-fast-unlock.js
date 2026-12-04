@@ -811,7 +811,8 @@
       return { ok: false, modules: [], diagnostics: { reason: "unsupported-document-url", rewriters: {} } };
     }
     const active = activeRewriters();
-    if (!active.length) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
+    const features = { fast: runtime.status().enabled, picker: root.__codexPlusGatewayPickerPatchRequested === true };
+    if (!active.length && !features.picker) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
     // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个，
     // 只取前 4 个会漏掉 runtime 而退回 Vite 发现（missing-app-initial，issue #3103）。上限只防异常页面。
     const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
@@ -825,7 +826,7 @@
       }
     }).slice(0, 12);
     const rspack = root.__codexPlusNativeFastRspack;
-    if (runtime.status().enabled && rspack) {
+    if ((features.fast || features.picker) && rspack) {
       const candidates = [];
       for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
         let source;
@@ -836,11 +837,11 @@
       if (candidates.length === 1) {
         const { url, source } = candidates[0];
         try {
-          const factories = await (options.readRspackFactories ?? rspack.readFactories)(url);
+          const factories = await (options.readRspackFactories ?? rspack.readFactories)(url, 50, features);
           const chunkUrl = rspack.registrationChunk(source, url);
           if (!chunkUrl) return { ok: false, modules: [], diagnostics: { reason: "unsupported-rspack-register", rewriters: { fast: "unsupported-rspack-register" } } };
           const chunk = await (options.fetchText ?? defaultFetchText)(chunkUrl);
-          const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource);
+          const prepared = rspack.prepare(chunk, chunkUrl, factories, rewriteModuleBase, entryModuleSource, features);
           for (const rewriter of active.filter(item => item.id !== "fast")) prepared.diagnostics.rewriters[rewriter.id] = "unsupported-rspack";
           return prepared;
         } catch {
@@ -958,9 +959,53 @@
     }
   }
 
+  // Rspack 通道：Codex++ 用 CDP Fetch 在同源 URL 回填注册分块，页面里没有 import map 那样的
+  // preload 失败事件，只能看完成标记。和 installModules 一样，DOMContentLoaded 后 30 秒仍未执行补丁
+  // 就发布 failed，设置页显示原因，app-server 捕获门也不再一直等着。
+  // 不重载：没拦截到时页面跑的是原始分块，重载只会重复同样结果；已回填但没执行时，
+  // 下一文档仍会被同样回填，重载也救不回来。
+  function armResponseModule(details = {}) {
+    const url = typeof details?.url === "string" ? details.url : undefined;
+    const diagnostics = { url, reason: "response-interception-armed" };
+    if (details?.rewriters && typeof details.rewriters === "object") diagnostics.rewriters = { ...details.rewriters };
+    const document = root.document;
+    if (!activeRewriters().length && !root.__codexPlusGatewayPickerPatchRequested) return { ok: false, diagnostics: { url, reason: "disabled" } };
+    if (!moduleUrl(url) || !document) return { ok: false, diagnostics: { url, reason: "unsupported-document-url" } };
+    root.__codexPlusNativeFastModuleDiagnostics = diagnostics;
+    let watchdog = null;
+    const cleanup = () => {
+      if (watchdog != null) { root.clearTimeout(watchdog); watchdog = null; }
+      document.removeEventListener("DOMContentLoaded", armWatchdog);
+      if (root.__codexPlusNativeFastModuleComplete === complete) delete root.__codexPlusNativeFastModuleComplete;
+    };
+    const complete = () => {
+      if (root.__codexPlusNativeFastCompiled === "v1") cleanup();
+    };
+    const timeout = () => {
+      watchdog = null;
+      cleanup();
+      // 已生效，或 Codex++ 已发布更具体的失败（如 unexpected_response），都不覆盖。
+      if (root.__codexPlusNativeFastCompiled === "v1" || root.__codexPlusNativeFastPatchState !== "armed") return;
+      // 补丁分块求值时会写下自己的地址：有它说明回填到了，只是补丁没执行完。
+      diagnostics.reason = root.__codexPlusNativeFastResponseLoaded === url ? "module-execution-timeout" : "response-not-intercepted";
+      root.__codexPlusNativeFastFailureReason = diagnostics.reason;
+      root.__codexPlusNativeFastPatchState = "failed";
+    };
+    const armWatchdog = () => {
+      if (root.__codexPlusNativeFastCompiled === "v1") { cleanup(); return; }
+      if (watchdog != null) return;
+      watchdog = root.setTimeout(timeout, 30000);
+    };
+    root.__codexPlusNativeFastModuleComplete = complete;
+    document.addEventListener("DOMContentLoaded", armWatchdog, { once: true });
+    if (document.readyState !== "loading") armWatchdog();
+    return { ok: true, diagnostics };
+  }
+
   const api = {
     plan, transform, prepareModule, installModule, runtime,
     registerRewriter, transformModule, prepareModules, discoverModules, prepareDocumentModules, installModules,
+    armResponseModule,
   };
   if (typeof module === "object" && module.exports) module.exports = api;
   if (typeof window === "object") window.__codexPlusNativeFastUnlock = api;

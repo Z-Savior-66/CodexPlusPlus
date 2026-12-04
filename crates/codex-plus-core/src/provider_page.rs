@@ -49,7 +49,7 @@ pub type ProviderSwitchHook = Arc<
 pub struct ProviderPageHost {
     pub save: ProviderSaveHook,
     pub switch: ProviderSwitchHook,
-    /// 网关供应商池：`(命令名, 参数) -> 命令返回的 JSON`。管理器按名字分发到它自己的
+    /// 网关共享供应商：`(命令名, 参数) -> 命令返回的 JSON`。管理器按名字分发到它自己的
     /// `gateway_commands::*`（生效、价格填充、断开预览 token 都在那边），这里只做白名单与脱敏。
     pub gateway: ProviderGatewayHook,
 }
@@ -60,8 +60,12 @@ pub type ProviderGatewayHook = Arc<dyn Fn(&str, Value) -> Value + Send + Sync>;
 /// 页面可以调的网关命令。按 Agent 生效的几项只允许作用在 Codex 上（见 [`gateway_command_allowed`]）。
 pub const GATEWAY_PAGE_COMMANDS: &[&str] = &[
     "load_gateway",
+    "probe_provider_row_billing",
+    "load_gateway_balances",
+    "refresh_gateway_reset_credits",
     "create_gateway_provider",
     "update_gateway_provider",
+    "save_gateway_provider_windows",
     "delete_gateway_provider",
     "set_gateway_provider_enabled",
     "reorder_gateway_providers",
@@ -75,6 +79,19 @@ pub const GATEWAY_PAGE_COMMANDS: &[&str] = &[
     "preview_gateway_disconnect",
     "disable_gateway_binding",
     "disable_gateway_binding_full_switch",
+    // 聚合时每家一个开关：只改 Codex 绑定的排除名单（见 gateway_command_allowed）。
+    "set_gateway_pool_member",
+    // 「Codex 登录身份」：ChatGPT 账号 / 本地账号（API Key 解锁）/ 不登录，和管理器同一个命令。
+    "get_native_auth_state",
+    "set_codex_login_identity",
+    // 一家里的多个账号 / 多个 Key：分配方式、逐个停用、移除，以及浏览器登录一个账号加进这一家。
+    "set_gateway_provider_rotation",
+    "set_gateway_credential_settings",
+    "remove_gateway_provider_account",
+    "login_gateway_chatgpt",
+    "login_gateway_chatgpt_api",
+    "login_gateway_grok",
+    "cancel_gateway_login",
 ];
 
 const GATEWAY_AGENT_COMMANDS: &[&str] = &[
@@ -87,12 +104,27 @@ const GATEWAY_AGENT_COMMANDS: &[&str] = &[
 /// 白名单内、且按 Agent 生效的命令只作用在 Codex 上（页面挂在 Codex 里，不该替别的 Agent 接入或断开）。
 pub fn gateway_command_allowed(command: &str, args: &Value) -> Result<(), String> {
     if !GATEWAY_PAGE_COMMANDS.contains(&command) {
-        return Err(format!("Codex 页面不支持网关命令 {command}"));
+        return Err(format!("Codex 页面不支持本地服务命令 {command}"));
     }
     if GATEWAY_AGENT_COMMANDS.contains(&command)
         && args.get("agent").and_then(Value::as_str) != Some(ToolId::Codex.as_str())
     {
-        return Err("Codex 页面只能接入或断开 Codex 自己的网关连接".to_string());
+        return Err("Codex 页面只能接入或断开 Codex 自己的本地服务连接".to_string());
+    }
+    // 在 Codex 页里登录只能把账号加进已有的一家（新建登录型供应商在管理器里做）。
+    if command.starts_with("login_gateway_")
+        && args
+            .get("providerId")
+            .and_then(Value::as_str)
+            .is_none_or(|id| id.trim().is_empty())
+    {
+        return Err("Codex 页面里登录只能把账号加进已有的供应商".to_string());
+    }
+    if command == "set_gateway_pool_member"
+        && args.get("agents").and_then(Value::as_array).map(Vec::as_slice)
+            != Some(&[Value::String(ToolId::Codex.as_str().to_string())][..])
+    {
+        return Err("Codex 页面只能改 Codex 自己用哪些供应商".to_string());
     }
     Ok(())
 }
@@ -164,6 +196,7 @@ pub fn api_key_preview(key: &str) -> String {
 fn masked_profile_value(profile: &RelayProfile) -> anyhow::Result<Value> {
     let mut value = serde_json::to_value(profile)?;
     if let Some(object) = value.as_object_mut() {
+        object.remove("inactiveMixedApi");
         let keys = profile
             .api_keys
             .iter()
@@ -228,6 +261,28 @@ pub fn restore_masked_api_keys(profile: &mut Value, source: Option<&RelayProfile
         return;
     };
     object.remove("gatewayManaged");
+    if object.get("relayMode").and_then(Value::as_str) == Some("official")
+        && let Some(source) = source
+        && let Some(snapshot) = &source.inactive_mixed_api
+    {
+        if object.get("officialMixApiKey").and_then(Value::as_bool) != Some(true) {
+            object.insert("inactiveMixedApi".into(), json!(snapshot));
+        } else if source.relay_mode == RelayMode::Official && !source.official_mix_api_key {
+            let config = object.get("configContents").and_then(Value::as_str).unwrap_or_default();
+            if config.trim().is_empty() || config == source.config_contents {
+                object.insert("configContents".into(), json!(snapshot.config_contents));
+            }
+            let upstream = object.get("upstreamBaseUrl").and_then(Value::as_str).unwrap_or_default();
+            if upstream.is_empty() || upstream == source.upstream_base_url {
+                object.insert("upstreamBaseUrl".into(), json!(snapshot.upstream_base_url));
+                object.insert("baseUrl".into(), json!(snapshot.upstream_base_url));
+            }
+            if object.get("modelRoutes").is_none_or(|routes| *routes == json!(source.model_routes)) {
+                object.insert("modelRoutes".into(), json!(snapshot.model_routes));
+            }
+            object.remove("inactiveMixedApi");
+        }
+    }
     let Some(keys) = object.get_mut("apiKeys").and_then(Value::as_array_mut) else {
         return;
     };
@@ -369,6 +424,8 @@ fn normalized_for_compare(profile: &RelayProfile) -> Option<Value> {
     Some(value)
 }
 
+/// 当前供应商是聚合时，成员 / 路由 / 默认成员存在 `aggregate_relay_profiles` 里，不在供应商条目上，
+/// 要一并比较：改了当前聚合的成员（模型聚合的目录、同步的登录）同样要重新应用，与管理器保存当前供应商时一致。
 fn active_profile_changed(stored: &BackendSettings, next: &BackendSettings) -> bool {
     let find = |settings: &BackendSettings| {
         settings
@@ -377,8 +434,18 @@ fn active_profile_changed(stored: &BackendSettings, next: &BackendSettings) -> b
             .find(|profile| profile.id == stored.active_relay_id)
             .cloned()
     };
+    let aggregate = |settings: &BackendSettings| {
+        settings
+            .aggregate_relay_profiles
+            .iter()
+            .find(|aggregate| aggregate.id == stored.active_relay_id)
+            .cloned()
+    };
     match (find(stored), find(next)) {
-        (Some(before), Some(after)) => normalized_for_compare(&before) != normalized_for_compare(&after),
+        (Some(before), Some(after)) => {
+            normalized_for_compare(&before) != normalized_for_compare(&after)
+                || aggregate(stored) != aggregate(next)
+        }
         _ => true,
     }
 }

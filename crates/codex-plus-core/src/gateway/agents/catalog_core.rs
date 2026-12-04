@@ -81,6 +81,7 @@ fn opencode_path(env: &AgentEnv) -> PathBuf {
 
 pub const OPENCODE: AgentSpec = AgentSpec {
     id: "opencode",
+    preferences: super::Preferences::OPENCODE,
     name: "OpenCode",
     binary: "opencode",
     wire: AgentWire::Chat,
@@ -108,12 +109,16 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
             ],
         }

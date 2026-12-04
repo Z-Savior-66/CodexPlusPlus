@@ -1,4 +1,4 @@
-//! 供应商池的「测试」：给一家供应商发一条很短的请求，看它能不能答、多快答。
+//! 共享供应商的「测试」：给一家供应商发一条很短的请求，看它能不能答、多快答。
 //!
 //! 走网关真实请求的同一条路：账号类供应商先换 token（[`accounts::prepare_relay`]）、
 //! OpenCode 按模型换协议和地址，再交给候选循环用的 [`pipeline::attempt_once`]——
@@ -314,7 +314,7 @@ async fn read_reply(
     if !text.saw_event {
         let raw = std::mem::take(&mut text.raw);
         match crate::launcher::non_stream_body_to_responses(response.wire_api, &raw, None) {
-            Ok(value) => {
+            Ok((value, _usage)) => {
                 if let Some(message) = error_message(&value) {
                     text.error = Some(message);
                 } else {
@@ -372,6 +372,7 @@ fn protocol_label(relay: &RelayProfile) -> &'static str {
         RelayProtocol::Responses => "responses",
         RelayProtocol::ChatCompletions => "chat",
         RelayProtocol::AnthropicMessages => "anthropic",
+        RelayProtocol::Gemini => "gemini",
     }
 }
 
@@ -379,6 +380,7 @@ fn wire_label(wire: UpstreamWireApi) -> &'static str {
     match wire {
         UpstreamWireApi::ChatCompletions => "chat",
         UpstreamWireApi::AnthropicMessages => "anthropic",
+        UpstreamWireApi::Gemini => "gemini",
         _ => "responses",
     }
 }

@@ -60,7 +60,7 @@ test("速度：按供应商和小写模型名查", () => {
   assert.equal(speedOf(payload(), "openrouter", "x"), null);
 });
 
-test("模型组编辑器：五种模式、三种会话固定、通配符成员；供应商池显示额度并能刷新", () => {
+test("模型组编辑器：五种模式、三种会话固定、通配符成员；共享供应商显示额度并能刷新", () => {
   assert.equal(groupModeLabel("usage"), "额度优先");
   assert.equal(groupModeLabel("fast"), "速度优先");
   assert.equal(groupStickyLabel(undefined), "缓存期内固定", "旧数据没有 sticky 时按默认");
@@ -72,6 +72,7 @@ test("模型组编辑器：五种模式、三种会话固定、通配符成员�
   assert.match(page, /patternMatches\(payload, member\.model\)/);
   const providers = read("GatewayProviders.tsx");
   assert.match(providers, /"refresh_gateway_quota", \{ id: entry\.id \}/);
-  assert.match(providers, /<QuotaWindows compact/);
+  assert.match(providers, /<ProviderRowReadings entry=\{entry\}/);
+  assert.match(read("ProviderRowReadings.tsx"), /<QuotaWindows compact/);
   assert.match(read("../src-tauri/src/lib.rs"), /gateway_commands::refresh_gateway_quota,/);
 });

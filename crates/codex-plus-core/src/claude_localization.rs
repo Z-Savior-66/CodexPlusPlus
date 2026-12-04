@@ -491,7 +491,7 @@ pub(crate) fn is_claude_msix_path(path: &Path) -> bool {
 }
 
 fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().to_path_buf())
         .unwrap_or_default()
 }
@@ -663,6 +663,49 @@ fn restore_saved_locales(configs: &[PathBuf]) -> Result<Option<Option<String>>> 
     Ok(first)
 }
 
+// Finder 启动时没有 shell 的 nvm PATH；直接扫描安装目录，不运行用户的 shell 初始化脚本。
+fn node_runtime_candidates(
+    home: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(path) = env("CODEX_PLUS_NODE").map(PathBuf::from).filter(|path| path.is_absolute()) {
+        candidates.push(path);
+    }
+    #[cfg(unix)]
+    {
+        let mut roots = Vec::new();
+        if let Some(root) = env("NVM_DIR").map(PathBuf::from).filter(|path| path.is_absolute()) {
+            roots.push(root);
+        }
+        roots.push(home.join(".nvm"));
+        let mut versions = Vec::new();
+        for root in roots {
+            let Ok(entries) = fs::read_dir(root.join("versions/node")) else { continue; };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(version) = name.to_str().and_then(node_install_version) else { continue; };
+                versions.push((version, entry.path().join("bin/node")));
+            }
+        }
+        // 按数字版本排序，v24.10.0 应排在 v24.9.0 前；旧版本仍由能力探测兜底。
+        versions.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        candidates.extend(versions.into_iter().map(|(_, path)| path));
+        candidates.push(home.join(".volta/bin/node"));
+    }
+    #[cfg(not(unix))]
+    let _ = home;
+    candidates
+}
+
+#[cfg(unix)]
+fn node_install_version(name: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = name.strip_prefix('v')?.split('.');
+    let version = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    if parts.next().is_some() { return None; }
+    Some(version)
+}
+
 fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
     #[cfg(target_os = "windows")]
     let names: Vec<String> = if name == "python3" {
@@ -671,9 +714,18 @@ fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
         vec![format!("{name}.exe"), name.to_string()]
     };
     #[cfg(target_os = "windows")]
-    let candidates: Vec<PathBuf> = std::env::var_os("PATH")
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .into_iter()
         .flat_map(|paths| std::env::split_paths(&paths).collect::<Vec<_>>())
+        .collect();
+    // 进程 PATH 可能早于 Node 安装：补上常见安装目录，和完整功能模式找 Node 的位置一致（#3291）。
+    #[cfg(target_os = "windows")]
+    if name == "node" {
+        dirs.extend(claude_local::node::windows_install_dirs(|name| std::env::var_os(name)));
+    }
+    #[cfg(target_os = "windows")]
+    let mut candidates: Vec<PathBuf> = dirs
+        .into_iter()
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)).collect::<Vec<_>>())
         .collect();
     #[cfg(not(target_os = "windows"))]
@@ -686,6 +738,19 @@ fn find_runtime(name: &str, deadline: Instant) -> Result<Option<PathBuf>> {
     if let Some(paths) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&paths).map(|dir| dir.join(name)));
     }
+    if name == "node" {
+        let mut node_candidates = node_runtime_candidates(&home_dir(), |name| std::env::var_os(name));
+        node_candidates.extend(candidates);
+        candidates = node_candidates;
+    }
+    find_runtime_in_candidates(name, candidates, deadline)
+}
+
+fn find_runtime_in_candidates(
+    name: &str,
+    candidates: Vec<PathBuf>,
+    deadline: Instant,
+) -> Result<Option<PathBuf>> {
     let mut checked = std::collections::BTreeSet::new();
     for path in candidates {
         if !checked.insert(path.clone()) || !path.is_file() { continue; }
@@ -914,6 +979,78 @@ pub fn set_computer_use(enabled: bool) -> Result<ClaudeLocalizationStatus> {
     status()
 }
 
+/// Claude 增强的生效方式。
+pub const DELIVERY_FULL: &str = "full";
+pub const DELIVERY_COPY: &str = "copy";
+
+/// 当前的生效方式。没选过时按现状推断：做过补丁副本、又没开完整功能模式的，是在用副本；其余按完整功能模式。
+pub fn enhance_delivery(settings: &crate::settings::BackendSettings) -> &'static str {
+    enhance_delivery_at(&runtime_dir(), settings)
+}
+
+fn enhance_delivery_at(root: &Path, settings: &crate::settings::BackendSettings) -> &'static str {
+    match settings.claude_enhance_delivery.as_deref() {
+        Some(DELIVERY_COPY) => DELIVERY_COPY,
+        Some(DELIVERY_FULL) => DELIVERY_FULL,
+        _ if root.join("prepared.json").is_file() && !settings.claude_desktop_local.enabled => DELIVERY_COPY,
+        _ => DELIVERY_FULL,
+    }
+}
+
+pub fn set_enhance_delivery(mode: &str) -> Result<&'static str> {
+    let mode = match mode {
+        DELIVERY_FULL => DELIVERY_FULL,
+        DELIVERY_COPY => DELIVERY_COPY,
+        _ => bail!("未知的生效方式"),
+    };
+    let store = crate::settings::SettingsStore::default();
+    let mut settings = store.load()?;
+    settings.claude_enhance_delivery = Some(mode.to_string());
+    store.save(&settings)?;
+    Ok(mode)
+}
+
+/// 要注入页面的内容交给副本的主进程 hook：一份注入计划（旧格式页面扩展、拓展包的页面运行时和每个包、
+/// 页面调后台用的通道名），hook.js 照着执行。计划由 claude-local 渲染，完整功能模式下本地服务用的是同一份规则。
+///
+/// 没有东西要注入时也照写：通道名在里面，副本启动之后才启用的拓展刷新页面就能用上。
+const PAGE_INJECT_FILE: &str = "page-inject.json";
+/// 旧版副本用的清单，现在由注入计划取代；留着会让人以为它还生效。
+const LEGACY_PAGE_EXTENSIONS_FILE: &str = "page-extensions.json";
+
+fn write_page_injection(root: &Path, plan: &claude_local::extensions::PagePlan) -> Result<()> {
+    let _ = fs::remove_file(root.join(LEGACY_PAGE_EXTENSIONS_FILE));
+    let path = root.join(PAGE_INJECT_FILE);
+    let body = serde_json::to_vec(plan)?;
+    if fs::read(&path).is_ok_and(|existing| existing == body) {
+        return Ok(());
+    }
+    crate::settings::atomic_write(&path, &body)?;
+    // 计划里有给后台的配置（可能含密钥）：只有本人可读。
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
+/// 「万物皆拓展」里对 Claude 的开关、拓展配置、拓展包的装卸变了之后调：两种生效方式的注入计划都重新生成。
+/// 完整功能模式、补丁副本都是刷新 Claude 页面就按新的来，不用重启（旧格式页面扩展在副本里仍是重启生效）。
+pub fn refresh_page_injection() {
+    crate::claude_local_backend::refresh_page_plan();
+    let root = runtime_dir();
+    // 副本还没制作过就没有这个目录，不为了写计划去建它。
+    if root.is_dir() {
+        if let Err(error) = write_page_injection(&root, &crate::claude_local_backend::page_injection_plan()) {
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "claude_localization.page_injection_failed",
+                json!({ "error": format!("{error:#}") }),
+            );
+        }
+    }
+}
+
 fn bash_timeout_settings() -> crate::settings::ClaudeBashTimeoutSettings {
     crate::settings::SettingsStore::default()
         .load()
@@ -1034,7 +1171,7 @@ fn hidden_script_command(program: &Path) -> Command {
     command
 }
 
-fn merged_plugin_dirs(existing: Option<&std::ffi::OsStr>, plugin: &Path) -> Result<std::ffi::OsString> {
+pub(crate) fn merged_plugin_dirs(existing: Option<&std::ffi::OsStr>, plugin: &Path) -> Result<std::ffi::OsString> {
     ensure!(plugin.is_absolute(), "Claude 拓展插件路径必须是绝对路径");
     let mut paths: Vec<PathBuf> = existing
         .map(std::env::split_paths)
@@ -1316,6 +1453,7 @@ pub fn perform_with_progress(
                         .to_string(),
                 }
             };
+            write_page_injection(&root, &crate::claude_local_backend::page_injection_plan())?;
             let script = if cfg!(target_os = "windows") { "inject-cn.ps1" } else { "inject-cn.js" };
             if let Err(error) = run_script(&launcher, script, &source, &copy, &[if cfg!(windows) { "-Locale" } else { "--locale" }, locale.as_str()], &|_, _| {}) {
                 // 启动失败后只在应用未运行时还原本次外壳语言，避免与 Claude 写盘竞争。
@@ -1352,6 +1490,79 @@ pub fn perform_with_progress(
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    fn node_fixture(path: &Path, supported: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // 模拟 Node 对实际能力探测的返回值，拒绝意外改成只读版本号。
+        fs::write(path, format!(
+            "#!/bin/sh\n[ \"$1\" = '-e' ] || exit 2\ncase \"$2\" in *WebSocket*fetch*) exit {} ;; *) exit 2 ;; esac\n",
+            if supported { 0 } else { 1 },
+        )).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_path_buf()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_finds_newest_compatible_nvm_without_shell_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let root = home.join(".nvm/versions/node");
+        let old = node_fixture(&root.join("v20.19.0/bin/node"), false);
+        let nine = node_fixture(&root.join("v24.9.0/bin/node"), true);
+        let ten = node_fixture(&root.join("v24.10.0/bin/node"), true);
+        let unsupported = node_fixture(&root.join("v25.0.0/bin/node"), false);
+        node_fixture(&root.join("not-a-version/bin/node"), true);
+        let candidates = node_runtime_candidates(home, |_| None);
+        assert_eq!(&candidates[..4], &[unsupported, ten.clone(), nine, old]);
+        assert_eq!(
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(ten),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_honors_override_and_custom_nvm_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let nvm = dir.path().join("custom nvm");
+        let installed = node_fixture(&nvm.join("versions/node/v24.10.0/bin/node"), true);
+        let explicit = node_fixture(&dir.path().join("explicit node"), true);
+        let candidates = node_runtime_candidates(&home, |name| match name {
+            "CODEX_PLUS_NODE" => Some(explicit.clone().into_os_string()),
+            "NVM_DIR" => Some(nvm.clone().into_os_string()),
+            _ => None,
+        });
+        assert_eq!(&candidates[..2], &[explicit.clone(), installed]);
+        assert_eq!(
+            find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+            Some(explicit),
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn node_runtime_skips_stale_unsupported_and_nonexecutable_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = node_fixture(&dir.path().join("old-node"), false);
+        let current = node_fixture(&dir.path().join(".nvm/versions/node/v24.10.0/bin/node"), true);
+        let not_executable = dir.path().join("not-executable");
+        fs::write(&not_executable, b"not a program").unwrap();
+        for explicit in [dir.path().join("missing"), old, not_executable] {
+            let candidates = node_runtime_candidates(dir.path(), |name| {
+                (name == "CODEX_PLUS_NODE").then(|| explicit.clone().into_os_string())
+            });
+            assert_eq!(
+                find_runtime_in_candidates("node", candidates, Instant::now() + STATUS_TIMEOUT).unwrap(),
+                Some(current.clone()),
+            );
+        }
+        assert!(find_runtime_in_candidates("node", vec![], Instant::now() + STATUS_TIMEOUT).unwrap().is_none());
+        assert!(!node_runtime_candidates(dir.path(), |_| Some("relative".into())).contains(&PathBuf::from("relative")));
+    }
+
     #[test]
     fn claude_plugin_dirs_preserve_existing_paths_and_do_not_duplicate_managed_plugin() {
         let dir = tempfile::tempdir().unwrap();
@@ -1366,6 +1577,44 @@ mod tests {
             vec![plugin],
         );
         assert!(merged_plugin_dirs(None, Path::new("relative-plugin")).is_err());
+    }
+
+    /// 没选过生效方式时按现状推断；选过就按选的。
+    #[test]
+    fn enhance_delivery_follows_choice_then_existing_setup() {
+        let root = tempfile::tempdir().unwrap();
+        let mut settings = crate::settings::BackendSettings::default();
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+        fs::write(root.path().join("prepared.json"), "{}").unwrap();
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_COPY, "做过副本、没开完整功能模式");
+        settings.claude_desktop_local.enabled = true;
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+        settings.claude_enhance_delivery = Some(DELIVERY_COPY.into());
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_COPY);
+        settings.claude_enhance_delivery = Some("bogus".into());
+        assert_eq!(enhance_delivery_at(root.path(), &settings), DELIVERY_FULL);
+    }
+
+    /// 副本的注入计划：照 claude-local 给的原样写出，只有本人可读；旧版的清单文件顺手清掉。
+    #[test]
+    fn page_injection_plan_is_written_privately_and_replaces_the_old_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        fs::write(root.path().join(LEGACY_PAGE_EXTENSIONS_FILE), "[]").unwrap();
+        let plan = claude_local::extensions::plan::page_plan_in(home.path(), &[], claude_local::extensions::PageTransport::Binding);
+        write_page_injection(root.path(), &plan).unwrap();
+        assert!(!root.path().join(LEGACY_PAGE_EXTENSIONS_FILE).exists());
+        let written: Value = serde_json::from_slice(&fs::read(root.path().join(PAGE_INJECT_FILE)).unwrap()).unwrap();
+        // 没有拓展启用时也有通道名：之后启用的拓展刷新页面就能调后台。
+        assert_eq!(written["transport"], "binding");
+        assert_eq!(written["binding"], json!({ "name": "__codexPlusClaudeCall", "deliver": "__codexPlusClaudeDeliver" }));
+        assert_eq!((written["runtime"].clone(), written["packages"].clone(), written["legacy"].clone()), (Value::Null, json!([]), json!([])));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(root.path().join(PAGE_INJECT_FILE)).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        write_page_injection(root.path(), &plan).unwrap();
     }
 
     /// Windows 上 Claude 的 config.json 带 UTF-8 BOM 时也能读、能汉化（#2728）。

@@ -20,8 +20,8 @@ use crate::gateway::agents::catalog_core::{
 };
 use crate::gateway::agents::files::{parse_jsonc, yaml_block};
 use crate::gateway::agents::{
-    AgentEnv, AgentSpec, AgentWire, FileSet, ModelEntry, Os, PROVIDER_ID, PROVIDER_NAME, Wiring,
-    YamlDoc, object_entry,
+    AgentEnv, AgentSpec, AgentWire, FileSet, ModelEntry, Os, PROVIDER_ID, PROVIDER_NAME,
+    Preferences, Wiring, YamlDoc, object_entry,
 };
 
 pub static SPECS: &[AgentSpec] = &[
@@ -500,6 +500,7 @@ fn write_openchamber(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyh
 
 pub const OPENCHAMBER: AgentSpec = AgentSpec {
     id: "openchamber",
+    preferences: Preferences::ReadOnly,
     name: "OpenChamber",
     binary: "openchamber",
     wire: AgentWire::Chat,
@@ -522,6 +523,7 @@ fn mimo_path(env: &AgentEnv) -> PathBuf {
 
 pub const MIMO_CODE: AgentSpec = AgentSpec {
     id: "mimo-code",
+    preferences: Preferences::OPENCODE,
     name: "MiMo Code",
     binary: "mimo",
     wire: AgentWire::Chat,
@@ -541,6 +543,7 @@ fn deveco_path(env: &AgentEnv) -> PathBuf {
 
 pub const DEVECO_CODE: AgentSpec = AgentSpec {
     id: "deveco-code",
+    preferences: Preferences::OPENCODE,
     name: "DevEco Code",
     binary: "deveco",
     wire: AgentWire::Chat,
@@ -553,12 +556,22 @@ pub const DEVECO_CODE: AgentSpec = AgentSpec {
 // ---------------------------------------------------------------- Pi 系
 
 /// Pi 格式 `models.json` 里的一个模型。
+/// `input` / `reasoning` 按这项在网关目录里的能力写，不再一律压成 `["text"]` / `false`。
 fn pi_model(entry: &ModelEntry) -> Value {
+    let mut input: Vec<&str> = entry
+        .input_modalities
+        .iter()
+        .map(|modality| modality.trim())
+        .filter(|modality| !modality.is_empty())
+        .collect();
+    if input.is_empty() {
+        input.push("text");
+    }
     let mut model = json!({
         "id": entry.id,
         "name": entry.display_name,
-        "reasoning": false,
-        "input": ["text"],
+        "reasoning": entry.supports_reasoning || !entry.reasoning_levels.is_empty(),
+        "input": input,
     });
     if let Some(window) = entry.context_window {
         model["contextWindow"] = json!(window);
@@ -603,6 +616,7 @@ fn pi_dir(env: &AgentEnv) -> PathBuf {
 
 pub const PI: AgentSpec = AgentSpec {
     id: "pi",
+    preferences: Preferences::PI,
     name: "Pi",
     binary: "pi",
     wire: AgentWire::Chat,
@@ -619,6 +633,7 @@ fn omo_dir(env: &AgentEnv) -> PathBuf {
 
 pub const OMO: AgentSpec = AgentSpec {
     id: "omo",
+    preferences: Preferences::PI,
     name: "OmO",
     binary: "omo",
     wire: AgentWire::Chat,
@@ -635,6 +650,7 @@ fn prime_agent_dir(env: &AgentEnv) -> PathBuf {
 
 pub const PRIME_AGENT: AgentSpec = AgentSpec {
     id: "prime-agent",
+    preferences: Preferences::PI,
     name: "Prime Agent",
     binary: "prime-agent",
     wire: AgentWire::Chat,
@@ -672,6 +688,7 @@ fn write_stepcode(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow:
 
 pub const STEPCODE: AgentSpec = AgentSpec {
     id: "stepcode",
+    preferences: Preferences::ReadOnly,
     name: "StepCode",
     binary: "step",
     wire: AgentWire::Chat,
@@ -701,6 +718,7 @@ fn aside_dir(env: &AgentEnv) -> PathBuf {
 
 pub const ASIDE: AgentSpec = AgentSpec {
     id: "aside",
+    preferences: Preferences::ReadOnly,
     name: "Aside",
     binary: "aside",
     wire: AgentWire::Chat,
@@ -800,6 +818,7 @@ fn write_omp(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
 
 pub const OMP: AgentSpec = AgentSpec {
     id: "omp",
+    preferences: Preferences::ReadOnly,
     name: "oh-my-pi (omp)",
     binary: "omp",
     wire: AgentWire::Chat,
@@ -840,6 +859,7 @@ fn write_mothx(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const MOTHX: AgentSpec = AgentSpec {
     id: "mothx",
+    preferences: Preferences::ReadOnly,
     name: "MothX",
     binary: "mothx",
     wire: AgentWire::Chat,
@@ -898,6 +918,7 @@ fn write_penguin(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const PENGUIN: AgentSpec = AgentSpec {
     id: "penguin",
+    preferences: Preferences::ReadOnly,
     name: "PenguinHarness",
     binary: "penguin",
     wire: AgentWire::Responses,
@@ -955,6 +976,7 @@ fn write_copilot(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::
 
 pub const COPILOT_CLI: AgentSpec = AgentSpec {
     id: "copilot-cli",
+    preferences: Preferences::ReadOnly,
     name: "Copilot CLI",
     binary: "copilot",
     wire: AgentWire::Chat,
@@ -1046,6 +1068,7 @@ fn write_crush(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Re
 
 pub const CRUSH: AgentSpec = AgentSpec {
     id: "crush",
+    preferences: Preferences::ReadOnly,
     name: "Crush",
     binary: "crush",
     wire: AgentWire::Chat,
@@ -1090,6 +1113,7 @@ fn write_command_code(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> any
 
 pub const COMMAND_CODE: AgentSpec = AgentSpec {
     id: "command-code",
+    preferences: Preferences::ReadOnly,
     name: "Command Code",
     binary: "command-code",
     wire: AgentWire::Chat,
@@ -1164,6 +1188,7 @@ fn write_kimi(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const KIMI_CODE: AgentSpec = AgentSpec {
     id: "kimi-code",
+    preferences: Preferences::ReadOnly,
     name: "Kimi Code",
     binary: "kimi",
     wire: AgentWire::Chat,
@@ -1224,6 +1249,7 @@ fn write_qwen(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Res
 
 pub const QWEN_CODE: AgentSpec = AgentSpec {
     id: "qwen-code",
+    preferences: Preferences::GEMINI,
     name: "Qwen Code",
     binary: "qwen",
     wire: AgentWire::Chat,
@@ -1251,12 +1277,16 @@ mod tests {
                     display_name: "ds/deepseek-chat".to_string(),
                     context_window: Some(128_000),
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
                 ModelEntry {
                     id: "group/daily".to_string(),
                     display_name: "group/daily".to_string(),
                     context_window: None,
                     reasoning_levels: Vec::new(),
+                    input_modalities: Vec::new(),
+                    supports_reasoning: false,
                 },
             ],
         }
@@ -1334,6 +1364,76 @@ mod tests {
         disconnect(&stash);
         assert_eq!(read(&dir.join("settings.json")), settings);
         assert_eq!(read(&dir.join("models.json")), models);
+    }
+
+    #[test]
+    fn pi_models_keep_catalog_image_and_reasoning() {
+        let vision = ModelEntry {
+            id: "gpt-6.2-sol".to_string(),
+            display_name: "gpt-6.2-sol".to_string(),
+            context_window: Some(500_000),
+            reasoning_levels: vec!["low".into(), "medium".into(), "high".into()],
+            input_modalities: vec!["text".into(), "image".into()],
+            supports_reasoning: true,
+        };
+        let text_only = ModelEntry {
+            id: "deepseek-v4-flash".to_string(),
+            display_name: "deepseek-v4-flash".to_string(),
+            context_window: Some(1_000_000),
+            reasoning_levels: Vec::new(),
+            input_modalities: vec!["text".into()],
+            supports_reasoning: false,
+        };
+        let missing = ModelEntry {
+            id: "custom".to_string(),
+            display_name: "custom".to_string(),
+            context_window: None,
+            reasoning_levels: Vec::new(),
+            input_modalities: Vec::new(),
+            supports_reasoning: false,
+        };
+        assert_eq!(
+            pi_model(&vision),
+            json!({
+                "id": "gpt-6.2-sol",
+                "name": "gpt-6.2-sol",
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 500_000,
+                "maxTokens": output_limit(500_000),
+            })
+        );
+        assert_eq!(
+            pi_model(&text_only),
+            json!({
+                "id": "deepseek-v4-flash",
+                "name": "deepseek-v4-flash",
+                "reasoning": false,
+                "input": ["text"],
+                "contextWindow": 1_000_000,
+                "maxTokens": output_limit(1_000_000),
+            })
+        );
+        assert_eq!(pi_model(&missing)["input"], json!(["text"]));
+        assert_eq!(pi_model(&missing)["reasoning"], json!(false));
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".pi/agent/models.json");
+        let mut set = FileSet::new();
+        let mut wiring = wiring();
+        wiring.models = vec![vision, text_only];
+        write_pi_models(&path, &wiring, &mut set).unwrap();
+        for change in set.changes().unwrap() {
+            write_file(&change.path, change.after.as_deref()).unwrap();
+        }
+        let after: Value = serde_json::from_str(&read(&path)).unwrap();
+        let models = &after["providers"]["codexplus"]["models"];
+        assert_eq!(models[0]["id"], "gpt-6.2-sol");
+        assert_eq!(models[0]["input"], json!(["text", "image"]));
+        assert_eq!(models[0]["reasoning"], true);
+        assert_eq!(models[1]["id"], "deepseek-v4-flash");
+        assert_eq!(models[1]["input"], json!(["text"]));
+        assert_eq!(models[1]["reasoning"], false);
     }
 
     #[test]

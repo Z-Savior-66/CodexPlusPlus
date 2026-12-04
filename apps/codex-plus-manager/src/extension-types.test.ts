@@ -99,8 +99,8 @@ describe("拓展公开类型契约", () => {
     assert.ok(ctx && ts.isObjectLiteralExpression(ctx));
     const runtime = ctx.properties.map(memberName).filter((name) => name !== "__tryConfigUpdate");
     // inject 服务与 fiber 在构建完 ctx 后动态挂载，不是对象字面量里的成员。
-    const dynamic = new Set(["sessionQuery", "sessions", "fiber"]);
-    const declared = interfaceMembers("CodexPlusExtensionContext").filter((name) => !dynamic.has(name));
+    const dynamic = new Set(["sessionQuery", "sessions", "sessionContext", "fiber"]);
+    const declared = [...new Set(interfaceMembers("CodexPlusExtensionContext"))].filter((name) => !dynamic.has(name));
     assert.deepEqual(declared.sort(), runtime.sort());
   });
 
@@ -109,8 +109,37 @@ describe("拓展公开类型契约", () => {
       const api = window.codexPlus;
       declare const ctx: CodexPlusExtensionContext;
       ${runtimeRoutes().map((route) => `void api.call(${JSON.stringify(route)}); void ctx.call(${JSON.stringify(route)});`).join("\n")}
+      const prices: Promise<CodexPlusProviderPrices> = api.call<CodexPlusProviderPrices>("/provider-prices/public");
+      const instancePrices: Promise<CodexPlusProviderPrices> = ctx.call<CodexPlusProviderPrices>("/provider-prices/public");
+      void api.call<{ days: Array<{ breakdowns: CodexPlusUsageHistoryBreakdown[] }> }>("/usage/history").then(({ days }) => {
+        const row = days[0].breakdowns[0];
+        const input: number = (row.usage.cachedKnown ? row.usage : row.priceableUsage)?.inputTokens ?? 0;
+        // @ts-expect-error 部分计价明细不是总量。
+        row.priceableUsage?.totalTokens;
+      });
+      prices.then(({ providers }) => {
+        const defaultPrice: CodexPlusProviderPrice | null = providers[0].price;
+        const modelPrice: CodexPlusProviderPrice | undefined = providers[0].modelPrices["model"];
+        if (modelPrice) {
+          const currency: string = modelPrice.currency;
+          const cachedInput: number = modelPrice.cachedInput;
+        }
+        // @ts-expect-error 配置价投影不公开供应商地址。
+        providers[0].baseUrl;
+        // @ts-expect-error 配置价投影不公开供应商密钥。
+        providers[0].apiKey;
+      });
       const session = api.currentSession();
       const sessionId: string = session.id;
+      const contextWindow = ctx.get("sessionContext");
+      void contextWindow?.refresh().then((selection) => {
+        if (!selection?.threadId) return;
+        const window: number = selection.defaultWindow;
+        void contextWindow.set(selection.threadId, selection.model, 400000);
+        void contextWindow.set(selection.threadId, selection.model, null);
+        // @ts-expect-error 缩写只在拓展 UI 里解析，宿主服务接收 token 整数。
+        void contextWindow.set(selection.threadId, selection.model, "400K");
+      });
       const title: string = session.title;
       const hostId: string = session.hostId;
       const remote: boolean = session.remote;

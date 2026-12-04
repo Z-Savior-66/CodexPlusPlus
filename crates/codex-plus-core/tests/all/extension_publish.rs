@@ -170,6 +170,8 @@ fn publishes_end_to_end_against_a_local_remote() {
     let again = publisher.publish(&manager, "word-count", &options);
     assert_eq!(again["ok"], false);
     assert!(again["error"].as_str().unwrap().contains("已经有 v1.0.0"), "{again:#}");
+    // 前端按结构化错误码提示「版本号 +1」，不匹配错误文案。
+    assert_eq!(again["errorCode"], "version_taken", "{again:#}");
 
     // 升版本后再发：走「取回仓库」，不再新建；进度逐步推送，每步先 running 再 ok。
     bump_version(&manager, "word-count", "patch").unwrap();
@@ -225,6 +227,19 @@ exit 1
     fs::write(&path, script).unwrap();
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    // 用例在同一进程里并行，别的线程这时候 fork 出来的子进程会短暂继承这个脚本的写句柄，
+    // 紧接着 exec 它就偶发 ETXTBSY（os error 26）。等到真能执行再返回；探针写进日志的那一行清掉。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match std::process::Command::new(&path).arg("auth").arg("status").output() {
+            Err(error) if error.raw_os_error() == Some(26) => {
+                assert!(std::time::Instant::now() < deadline, "假 gh 一直 Text file busy");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => break,
+        }
+    }
+    let _ = fs::remove_file(log);
     path
 }
 
@@ -234,10 +249,12 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let log = root.join("gh.log");
+    let manager = manager(root);
+    write_package(root, "listed", good_manifest(), &[("main.js", "x")]);
     fs::write(
         root.join("extension_publish.json"),
         serde_json::to_string(&json!({
-            "unlisted": { "repo": "tester/codexpp-unlisted", "version": "0.2.0", "publishedAt": 1 },
+            "unlisted": { "repo": "tester/codexpp-unlisted", "name": "已发布名称", "version": "0.2.0", "publishedAt": 1 },
             "listed": { "repo": "tester/codexpp-listed", "version": "1.0.0", "publishedAt": 2 },
         }))
         .unwrap(),
@@ -251,7 +268,7 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
         git_env: Vec::new(),
     };
 
-    let listing = publisher.list_published().unwrap();
+    let listing = publisher.list_published(&manager).unwrap();
     assert_eq!(listing["account"], "tester");
     let entries = listing["entries"].as_array().unwrap();
     let repos = entries.iter().map(|entry| entry["repo"].as_str().unwrap()).collect::<Vec<_>>();
@@ -259,9 +276,16 @@ fn lists_unlists_relists_and_deletes_own_published_repos() {
     assert_eq!(repos, ["tester/codexpp-unlisted", "tester/codexpp-listed"]);
     assert_eq!(entries[0]["listed"], false);
     assert_eq!(entries[0]["id"], "unlisted");
+    assert_eq!(entries[0]["name"], "已发布名称");
     assert_eq!(entries[0]["version"], "0.2.0");
     assert_eq!(entries[1]["listed"], true);
+    assert_eq!(entries[1]["name"], "字数统计");
     assert_eq!(entries[1]["stars"], 3);
+    // 本机清单写坏了：退回显示 ID，整个列表照常出来。
+    fs::write(root.join("user_scripts").join("listed").join("codexpp.json"), "{ broken").unwrap();
+    let listing = publisher.list_published(&manager).unwrap();
+    assert_eq!(listing["entries"][1]["id"], "listed");
+    assert!(listing["entries"][1]["name"].is_null());
 
     publisher.unlist("tester/codexpp-listed").unwrap();
     publisher.relist("tester/codexpp-unlisted").unwrap();

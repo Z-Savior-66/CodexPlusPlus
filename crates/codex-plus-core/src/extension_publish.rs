@@ -269,25 +269,61 @@ pub fn generate_readme(manifest: &Value, repo: &str) -> String {
     let text = |key: &str| manifest.get(key).and_then(Value::as_str).unwrap_or("").to_string();
     let permissions = crate::extension_discovery::manifest_permissions(manifest);
     let mut rows = Vec::new();
+    let list = |key: &str| -> Vec<String> {
+        permissions.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(|item| format!("`{item}`")).collect()
+    };
+    let number = |key: &str| permissions.get(key).and_then(Value::as_u64).unwrap_or(0);
+    // 与安装确认框同一个顺序：先是在页面之外运行的，再是改请求、改工具的，最后是页面里的。
     if let Some(backend) = permissions.get("backend").and_then(Value::as_str) {
-        rows.push(format!("| 常驻后台进程 | `{backend}` |"));
+        let http = if permissions["backendHttp"] == true { "（处理本机 HTTP 请求）" } else { "" };
+        rows.push(format!("| 常驻后台进程 | `{backend}`{http} |"));
+    }
+    if number("schedules") > 0 {
+        rows.push(format!("| 定时任务 | {} 条 |", number("schedules")));
+    }
+    for (key, label) in [("launchBefore", "启动前脚本"), ("launchAfter", "退出后脚本"), ("dsh", "dsh 插件")] {
+        if let Some(script) = permissions.get(key).and_then(Value::as_str) {
+            rows.push(format!("| {label} | `{script}` |"));
+        }
+    }
+    for (key, label) in [("launchArgs", "Codex 启动参数"), ("mcpServers", "MCP 服务器")] {
+        if !list(key).is_empty() {
+            rows.push(format!("| {label} | {} |", list(key).join(" ")));
+        }
     }
     for hook in permissions.get("hooks").and_then(Value::as_array).into_iter().flatten() {
         rows.push(format!("| Codex 钩子 | `{}` {} |", hook["event"].as_str().unwrap_or(""), hook["matcher"].as_str().unwrap_or("")));
     }
-    for (key, label) in [("gatewayRequest", "网关请求中间件"), ("gatewayResponse", "网关响应中间件")] {
-        if permissions.get(key).and_then(Value::as_u64).unwrap_or(0) > 0 {
-            rows.push(format!("| {label} | {} 个 |", permissions[key]));
+    for (key, label) in [
+        ("toolPipeline", "工具调用管线"),
+        ("gatewayRequest", "网关请求中间件"),
+        ("gatewayResponse", "网关响应中间件"),
+        ("gatewayError", "网关失败重试"),
+    ] {
+        if number(key) > 0 {
+            rows.push(format!("| {label} | {} 个 |", number(key)));
         }
     }
-    for tool in permissions.get("tools").and_then(Value::as_array).into_iter().flatten() {
-        rows.push(format!("| 模型工具 | `{}` |", tool.as_str().unwrap_or("")));
+    for (key, label) in [
+        ("gatewayReplaces", "关掉的内置网关环节"),
+        ("providers", "模型供应商"),
+        ("tools", "模型工具"),
+        ("skills", "Skills"),
+        ("agents", "子 Agent"),
+        ("prompts", "提示词"),
+        ("replaces", "顶替的内置拓展"),
+        ("managerReplaces", "顶替的管理器页面"),
+        ("managerData", "读取的管理器数据"),
+        ("routes", "本地路由"),
+        ("preload", "页面最早期脚本"),
+        ("renderer", "页面脚本"),
+    ] {
+        if !list(key).is_empty() {
+            rows.push(format!("| {label} | {} |", list(key).join(" ")));
+        }
     }
-    for route in permissions.get("routes").and_then(Value::as_array).into_iter().flatten() {
-        rows.push(format!("| 本地路由 | `{}` |", route.as_str().unwrap_or("")));
-    }
-    for entry in permissions.get("renderer").and_then(Value::as_array).into_iter().flatten() {
-        rows.push(format!("| 页面脚本 | `{}` |", entry.as_str().unwrap_or("")));
+    if permissions["instructions"] == true {
+        rows.push("| 全局指令 | 追加到 Codex 的系统指令 |".to_string());
     }
     let table = if rows.is_empty() {
         "这个拓展没有声明额外能力。".to_string()
@@ -444,6 +480,26 @@ struct StepLog<'a> {
     on_progress: &'a dyn Fn(&StepEvent),
 }
 
+/// 远端仓库已经有这个版本的 tag：前端据 `errorCode: "version_taken"` 提示把版本号 +1，不靠匹配错误文案。
+#[derive(Debug)]
+struct VersionTaken {
+    repo: String,
+    tag: String,
+}
+
+impl std::fmt::Display for VersionTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} 已经有 {}，先把版本号 +1 再发布", self.repo, self.tag)
+    }
+}
+
+impl std::error::Error for VersionTaken {}
+
+/// 发布失败时给前端的结构化错误码；没有专门处理的错误返回 None。
+fn publish_error_code(error: &anyhow::Error) -> Option<&'static str> {
+    error.downcast_ref::<VersionTaken>().map(|_| "version_taken")
+}
+
 impl StepLog<'_> {
     /// 跑一步并记下结果，原样返回：失败时调用方用 `?` 停下。
     fn run(&mut self, name: &str, action: impl FnOnce() -> anyhow::Result<String>) -> anyhow::Result<String> {
@@ -530,7 +586,13 @@ impl Publisher {
                 "url": format!("https://github.com/{repo}"),
                 "steps": steps,
             }),
-            Err(error) => json!({ "ok": false, "error": format!("{error:#}"), "steps": steps }),
+            Err(error) => {
+                let mut value = json!({ "ok": false, "error": format!("{error:#}"), "steps": steps });
+                if let Some(code) = publish_error_code(&error) {
+                    value["errorCode"] = json!(code);
+                }
+                value
+            }
         }
     }
 
@@ -572,7 +634,7 @@ impl Publisher {
                 return Ok(format!("{repo} 还不存在，将新建"));
             }
             if self.gh(&["api", &format!("repos/{repo}/git/ref/tags/{tag}")]).is_ok() {
-                bail!("{repo} 已经有 {tag}，先把版本号 +1 再发布");
+                return Err(VersionTaken { repo: repo.clone(), tag: tag.clone() }.into());
             }
             Ok(format!("{repo} 已存在，发布 {tag}"))
         })?;
@@ -665,7 +727,7 @@ impl Publisher {
         steps.run("添加 topic", || self.gh(&["repo", "edit", &repo, "--add-topic", crate::extension_discovery::TOPIC]))?;
 
         let mut state = load_publish_state(&self.config_dir);
-        state.insert(id.to_string(), json!({ "repo": repo, "version": version, "publishedAt": now_secs() }));
+        state.insert(id.to_string(), json!({ "repo": repo, "name": report.name, "version": version, "publishedAt": now_secs() }));
         crate::settings::atomic_write(&self.config_dir.join(PUBLISH_STATE), serde_json::to_string_pretty(&state)?.as_bytes())?;
         Ok((repo, version))
     }
@@ -682,7 +744,7 @@ fn now_secs() -> u64 {
 impl Publisher {
     /// 当前 gh 账号名下的拓展仓库：带 `codexpp-extension` topic 的（社区栏里能看到），
     /// 加上本机发布记录里有、但已经下架的（仓库还在，可以重新上架或删除）。
-    pub fn list_published(&self) -> anyhow::Result<Value> {
+    pub fn list_published(&self, manager: &UserScriptManager) -> anyhow::Result<Value> {
         let account = self.account()?;
         let raw = self.gh(&[
             "repo", "list", &account, "--limit", "1000", "--json",
@@ -691,36 +753,46 @@ impl Publisher {
         let repos: Vec<Value> = serde_json::from_str(&raw).context("gh repo list 返回的不是 JSON")?;
         let state = load_publish_state(&self.config_dir);
         let topic = crate::extension_discovery::TOPIC;
-        let mut entries = repos
-            .iter()
-            .filter_map(|item| {
-                let repo = item.get("nameWithOwner")?.as_str()?.to_string();
-                let listed = item
-                    .get("repositoryTopics")
-                    .and_then(Value::as_array)
-                    .is_some_and(|topics| topics.iter().any(|t| t.get("name").and_then(Value::as_str) == Some(topic)));
-                let record = state.iter().find(|(_, record)| {
-                    record.get("repo").and_then(Value::as_str).is_some_and(|r| r.eq_ignore_ascii_case(&repo))
-                });
-                if !listed && record.is_none() {
-                    return None;
-                }
-                let text = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or("").to_string();
-                Some(json!({
-                    "repo": repo,
-                    "url": text("url"),
-                    "description": text("description"),
-                    "stars": item.get("stargazerCount").and_then(Value::as_u64).unwrap_or(0),
-                    "pushedAt": text("pushedAt"),
-                    "visibility": text("visibility"),
-                    "archived": item.get("isArchived").and_then(Value::as_bool).unwrap_or(false),
-                    "listed": listed,
-                    "id": record.map(|(id, _)| id.clone()),
-                    "version": record.and_then(|(_, r)| r.get("version").cloned()),
-                    "publishedAt": record.and_then(|(_, r)| r.get("publishedAt").cloned()),
-                }))
-            })
-            .collect::<Vec<_>>();
+        let mut entries = Vec::new();
+        for item in &repos {
+            let Some(repo) = item["nameWithOwner"].as_str() else {
+                continue;
+            };
+            let listed = item["repositoryTopics"]
+                .as_array()
+                .is_some_and(|topics| topics.iter().any(|t| t["name"].as_str() == Some(topic)));
+            let record = state.iter().find(|(_, record)| {
+                record["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(repo))
+            });
+            if !listed && record.is_none() {
+                continue;
+            }
+            // 旧发布记录没有名称；只读本机清单，不为列表逐个请求 GitHub。
+            // 本机清单读不出来（写坏了、是 dsh 配套包等）时退回显示 ID，不让整个列表报错。
+            let mut name = record.and_then(|(_, record)| record["name"].as_str().map(str::to_owned));
+            if let Some((id, _)) = record
+                && name.is_none()
+                && manager.has_extension_package(id)
+                && let Ok((_, manifest)) = package_dir(manager, id)
+            {
+                name = manifest["name"].as_str().map(str::to_owned);
+            }
+            let text = |key: &str| item[key].as_str().unwrap_or("");
+            entries.push(json!({
+                "repo": repo,
+                "name": name,
+                "url": text("url"),
+                "description": text("description"),
+                "stars": item["stargazerCount"].as_u64().unwrap_or(0),
+                "pushedAt": text("pushedAt"),
+                "visibility": text("visibility"),
+                "archived": item["isArchived"].as_bool().unwrap_or(false),
+                "listed": listed,
+                "id": record.map(|(id, _)| id),
+                "version": record.and_then(|(_, r)| r.get("version")),
+                "publishedAt": record.and_then(|(_, r)| r.get("publishedAt")),
+            }));
+        }
         entries.sort_by(|a, b| b["pushedAt"].as_str().cmp(&a["pushedAt"].as_str()));
         Ok(json!({ "account": account, "entries": entries }))
     }

@@ -3,8 +3,9 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
+import { readAppSource } from "./app-source.test-helper.ts";
 
-const source = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
+const source = readAppSource();
 const app = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
 const component = app.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "RelayFold");
 assert.ok(component);
@@ -37,10 +38,12 @@ function fixture(stored = new Map<string, string>(), storageFails = false) {
   return { render, stored };
 }
 
-test("model configuration is open by default while vendor folds use stable identifiers", () => {
-  assert.ok(/className="relay-config-section relay-model-settings"[^>]*defaultOpen/.test(source));
-  for (const section of ["models", "requests", "advanced", "config-preview", "common-config", "auth-preview"]) {
-    assert.ok(source.includes(`sectionId="${section}"`), section);
+test("config preview tabs use stable identifiers while main sections live in modal tabs", () => {
+  for (const tab of ["basic", "models", "requests", "advanced", "config-preview"]) {
+    assert.ok(source.includes(`id: "${tab}"`), tab);
+  }
+  for (const section of ["config-preview", "common-config", "auth-preview"]) {
+    assert.ok(source.includes(`id: "${section}"`), section);
   }
 });
 

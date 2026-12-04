@@ -1,8 +1,6 @@
 //! 实时回执只补分类，不产生用量。证据必须逐字段匹配，且不能被两个回执复用。
 use super::*;
 
-const MAX_RECEIPTS: usize = 128;
-const MAX_MERGED: usize = 8;
 const COMPLETION_LAG_MS: i64 = 1_000;
 
 fn final_response_eligible(record: &RequestEvidence) -> bool {
@@ -16,7 +14,11 @@ fn final_response_eligible(record: &RequestEvidence) -> bool {
 #[cfg(test)]
 mod captured_tests;
 
-fn within_receipt_window(record: &RequestEvidence, receipt_at: i64, lookback_ms: i64) -> bool {
+pub(super) fn within_receipt_window(
+    record: &RequestEvidence,
+    receipt_at: i64,
+    lookback_ms: i64,
+) -> bool {
     // 用量通知可能先于网关完成日志到达；只接受通知前已开始的请求。
     record.started_at_ms <= receipt_at
         && (-COMPLETION_LAG_MS..=lookback_ms)
@@ -57,17 +59,8 @@ impl Receipt {
         };
         (self.timestamp > 0
             && !self.id.is_empty()
-            && self.id.len() <= 512
             && !self.session_id.is_empty()
-            && self.session_id.len() <= 256
-            && self.model.len() <= 256
-            && self.provider.len() <= 256
-            && self.request_ids.len() <= MAX_MERGED
-            && self.request_signatures.len() <= MAX_MERGED
-            && self
-                .request_ids
-                .iter()
-                .all(|id| !id.is_empty() && id.len() <= 256)
+            && self.request_ids.iter().all(|id| !id.is_empty())
             && counts.cached <= counts.input
             && counts.input.checked_add(counts.output)? > 0
             && self.before.cached <= self.before.input
@@ -82,7 +75,10 @@ fn receipt_model_matches(receipt: &Receipt, actual: &str, record: &RequestEviden
         || codex_plus_core::aggregate_catalog::is_aggregate_model(model))
         && model != record.model
         && !(receipt.request_ids.contains(&record.id)
-            && receipt.request_signatures.get(&record.id) == Some(&request_signature(record)))
+            && receipt
+                .request_signatures
+                .get(&record.id)
+                .is_some_and(|saved| request_signature_matches(saved, record)))
     {
         return false;
     }
@@ -98,7 +94,10 @@ fn receipt_model_matches(receipt: &Receipt, actual: &str, record: &RequestEviden
         || (codex_plus_core::aggregate_catalog::is_aggregate_model(actual)
             && model == request_base_model(actual)
             && receipt.request_ids.contains(&record.id)
-            && receipt.request_signatures.get(&record.id) == Some(&request_signature(record)))
+            && receipt
+                .request_signatures
+                .get(&record.id)
+                .is_some_and(|saved| request_signature_matches(saved, record)))
 }
 
 pub(super) fn match_captured_receipts(
@@ -107,10 +106,7 @@ pub(super) fn match_captured_receipts(
     aliases: &BTreeMap<String, String>,
     input: &Value,
 ) -> Value {
-    let Some(rows) = input
-        .as_array()
-        .filter(|rows| !rows.is_empty() && rows.len() <= MAX_RECEIPTS)
-    else {
+    let Some(rows) = input.as_array().filter(|rows| !rows.is_empty()) else {
         return json!([]);
     };
     let receipts: Vec<_> = rows
@@ -121,8 +117,17 @@ pub(super) fn match_captured_receipts(
     if receipts.is_empty() {
         return json!([]);
     }
+    let mut saved_signatures: HashMap<&str, Vec<&str>> = HashMap::new();
+    for receipt in &receipts {
+        for (id, signature) in &receipt.request_signatures {
+            saved_signatures.entry(id).or_default().push(signature);
+        }
+    }
     let cutoff = Local::now().date_naive() - Days::days(RETENTION_DAYS - 1);
     let Ok(cache) = provider_cache::ProviderCache::read_snapshot(storage, cutoff) else {
+        return json!([]);
+    };
+    let Ok(coverage) = cache.proxy_coverage() else {
         return json!([]);
     };
     // 保留矛盾边的两个目标，整组别名一起失效，不能隐藏旧目标里的竞争请求。
@@ -143,9 +148,12 @@ pub(super) fn match_captured_receipts(
     let mut combined = records.to_vec();
     let mut observed: HashMap<_, _> = records
         .iter()
-        .map(|row| (row.id.clone(), row.clone()))
+        .enumerate()
+        .map(|(index, row)| (row.id.clone(), index))
         .collect();
-    let mut incomplete_sessions = HashSet::new();
+    let mut revalidated_legacy = HashMap::new();
+    let mut incomplete = HashSet::new();
+    let mut legacy_only_signed = HashSet::new();
     for (session, receipts) in targets {
         let since = receipts
             .iter()
@@ -169,9 +177,6 @@ pub(super) fn match_captured_receipts(
                 })
                 .cloned(),
         );
-        if sources.len() > 16 {
-            return json!([]);
-        }
         let mut floor = 0;
         let mut captured = Vec::new();
         for source in sources {
@@ -182,28 +187,69 @@ pub(super) fn match_captured_receipts(
                 return json!([]);
             }
             floor = floor.max(batch.floor);
-            if captured.len().saturating_add(batch.rows.len()) > MAX_ROWS_CAPTURED_PROXY {
-                return json!([]);
-            }
             captured.extend(batch.rows);
         }
-        for receipt in receipts {
-            if receipt
+        let mut retention_gaps = Vec::new();
+        let mut legacy_gaps = Vec::new();
+        for receipt in &receipts {
+            let since = receipt
                 .timestamp
-                .saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS)
-                < floor
-            {
-                incomplete_sessions.insert(session.clone());
+                .saturating_sub(DELAYED_REQUEST_MATCH_WINDOW_MS);
+            if since < floor {
+                retention_gaps.push(receipt.timestamp);
+            } else if !coverage.iter().any(|&(first, last)| {
+                first <= since && last >= receipt.timestamp.saturating_add(COMPLETION_LAG_MS)
+            }) {
+                legacy_gaps.push(receipt.timestamp);
+            }
+        }
+        // 缺证回执仍可能占用重叠窗口内的请求，不能释放给邻近回执。
+        retention_gaps.sort_unstable();
+        legacy_gaps.sort_unstable();
+        for receipt in receipts {
+            let reach = DELAYED_REQUEST_MATCH_WINDOW_MS + COMPLETION_LAG_MS;
+            let overlaps = |times: &[i64]| {
+                let first =
+                    times.partition_point(|&at| at < receipt.timestamp.saturating_sub(reach));
+                times
+                    .get(first)
+                    .is_some_and(|&at| at <= receipt.timestamp.saturating_add(reach))
+            };
+            let retention_gap = overlaps(&retention_gaps);
+            if retention_gap || overlaps(&legacy_gaps) {
+                incomplete.insert(receipt.id.clone());
+                if !retention_gap && !receipt.request_ids.is_empty() {
+                    legacy_only_signed.insert(receipt.id.clone());
+                }
             }
         }
         for row in captured.into_iter().filter(|row| row.timestamp_ms >= floor) {
-            if observed.get(&row.id) == Some(&row) {
-                continue;
+            if let Some(&index) = observed.get(&row.id) {
+                let prior = &combined[index];
+                if let Some(merged) = prior.merge_observation(&row) {
+                    if prior.relay_name != row.relay_name {
+                        if let Some(legacy) =
+                            saved_signatures
+                                .get(row.id.as_str())
+                                .and_then(|signatures| {
+                                    signatures
+                                        .iter()
+                                        .find(|s| request_signature_matches(s, &row))
+                                })
+                        {
+                            revalidated_legacy.insert(
+                                row.id.clone(),
+                                (legacy.to_string(), request_signature(&merged)),
+                            );
+                        }
+                    }
+                    if let std::borrow::Cow::Owned(merged) = merged {
+                        combined[index] = merged;
+                    }
+                    continue;
+                }
             }
-            if combined.len() >= MAX_ROWS_CAPTURED_PROXY {
-                return json!([]);
-            }
-            observed.insert(row.id.clone(), row.clone());
+            observed.insert(row.id.clone(), combined.len());
             combined.push(row);
         }
     }
@@ -215,18 +261,41 @@ pub(super) fn match_captured_receipts(
             row.success = false;
         }
     }
+    // 仅将原始缓存记录能核验的旧签名转换为不含显示名的新签名。
+    let mut normalized_input = None;
+    if !revalidated_legacy.is_empty() {
+        let mut normalized = input.clone();
+        for receipt in normalized.as_array_mut().unwrap() {
+            if let Some(signatures) = receipt
+                .get_mut("requestSignatures")
+                .and_then(Value::as_object_mut)
+            {
+                for (id, signature) in signatures {
+                    if let Some((legacy, current)) = revalidated_legacy.get(id) {
+                        if signature.as_str() == Some(legacy.as_str()) {
+                            *signature = json!(current);
+                        }
+                    }
+                }
+            }
+        }
+        normalized_input = Some(normalized);
+    }
     // 仍由同一匹配器检查签名、计数、完整竞争和双向唯一性。
-    let mut result = match_receipts(&combined, &combined_aliases, input);
+    let mut result = match_receipts(
+        &combined,
+        &combined_aliases,
+        normalized_input.as_ref().unwrap_or(input),
+    );
     let output = result.as_array_mut().unwrap();
-    let incomplete: HashSet<_> = receipts
-        .iter()
-        .filter(|row| {
-            resolved
-                .resolve(&row.session_id)
-                .is_some_and(|session| incomplete_sessions.contains(&session))
-        })
-        .map(|row| row.id.clone())
-        .collect();
+    // 旧读取器覆盖不明不等于已留存的原始证明失效，仍须通过上面的完整复核。
+    for row in output.iter().filter(|row| row["rejected"] != true) {
+        if let Some(id) = row["id"].as_str() {
+            if legacy_only_signed.contains(id) {
+                incomplete.remove(id);
+            }
+        }
+    }
     output.retain(|row| row["id"].as_str().is_none_or(|id| !incomplete.contains(id)));
     for receipt in receipts.iter().filter(|row| incomplete.contains(&row.id)) {
         let delta = receipt.delta().unwrap();
@@ -242,10 +311,7 @@ pub(super) fn match_receipts(
     aliases: &BTreeMap<String, String>,
     input: &Value,
 ) -> Value {
-    let Some(rows) = input
-        .as_array()
-        .filter(|rows| !rows.is_empty() && rows.len() <= MAX_RECEIPTS)
-    else {
+    let Some(rows) = input.as_array().filter(|rows| !rows.is_empty()) else {
         return json!([]);
     };
     let aliases = RequestSessionAliases::new(aliases);
@@ -340,7 +406,7 @@ pub(super) fn match_receipts(
                     || receipt
                         .request_signatures
                         .get(id)
-                        .is_some_and(|saved| saved != &request_signature(record))
+                        .is_some_and(|saved| !request_signature_matches(saved, record))
                 {
                     rejected.insert(index);
                 }
@@ -397,94 +463,87 @@ pub(super) fn match_receipts(
         let last_end = records.partition_point(|record| {
             record.timestamp_ms <= receipt.timestamp.saturating_add(COMPLETION_LAG_MS)
         });
+        let target = [delta.input, delta.output, delta.cached].map(u128::from);
+        let counts = |record: &RequestEvidence| {
+            let usage = record.usage.unwrap();
+            [
+                usage.input_tokens.unwrap(),
+                usage.output_tokens.unwrap(),
+                usage.cached_tokens.unwrap(),
+            ]
+            .map(u128::from)
+        };
+        // 有效请求至少贡献一个输入或输出 Token，同一终点至多有一个等量的连续区间。
+        let mut start = first_end;
+        let mut sum = [0u128; 3];
         for end in first_end..last_end {
             let last = records[end];
-            if !within_receipt_window(last, receipt.timestamp, DELAYED_REQUEST_MATCH_WINDOW_MS) {
+            if !eligible.contains(last.id.as_str())
+                || !within_receipt_window(last, receipt.timestamp, DELAYED_REQUEST_MATCH_WINDOW_MS)
+            {
+                start = end + 1;
+                sum = [0; 3];
                 continue;
             }
-            let mut sum = Counts {
-                input: 0,
-                output: 0,
-                cached: 0,
-            };
-            let mut model: Option<&str> = None;
-            let mut provider: Option<&str> = None;
-            let mut matching_model = true;
-            let mut request_ids = Vec::new();
-            for start in (end.saturating_sub(MAX_MERGED - 1)..=end).rev() {
-                let record = records[start];
-                if !eligible.contains(record.id.as_str())
-                    || !within_receipt_window(
-                        record,
-                        receipt.timestamp,
-                        DELAYED_REQUEST_MATCH_WINDOW_MS,
-                    )
-                    || (start < end && record.timestamp_ms > records[start + 1].started_at_ms)
+            if start < end {
+                let previous = records[end - 1];
+                if previous.timestamp_ms > last.started_at_ms
+                    || previous.upstream_model != last.upstream_model
+                    || previous.relay_id != last.relay_id
                 {
-                    break;
+                    start = end;
+                    sum = [0; 3];
                 }
-                let Some(normalized) = record.actual_model() else {
-                    break;
-                };
-                if model.is_some_and(|previous| previous != normalized)
-                    || provider.is_some_and(|previous| previous != record.relay_id)
-                {
-                    break;
+            }
+            for (total, value) in sum.iter_mut().zip(counts(last)) {
+                *total += value;
+            }
+            while sum
+                .iter()
+                .zip(target)
+                .any(|(&total, wanted)| total > wanted)
+            {
+                for (total, value) in sum.iter_mut().zip(counts(records[start])) {
+                    *total -= value;
                 }
-                model = Some(normalized);
-                provider = Some(&record.relay_id);
-                matching_model &= receipt_model_matches(receipt, normalized, record);
-                let usage = record.usage.unwrap();
-                let Some(input) = sum.input.checked_add(usage.input_tokens.unwrap()) else {
-                    break;
-                };
-                let Some(output) = sum.output.checked_add(usage.output_tokens.unwrap()) else {
-                    break;
-                };
-                let Some(cached) = sum.cached.checked_add(usage.cached_tokens.unwrap()) else {
-                    break;
-                };
-                sum = Counts {
-                    input,
-                    output,
-                    cached,
-                };
-                request_ids.push(record.id.clone());
-                if sum.input > delta.input || sum.output > delta.output || sum.cached > delta.cached
-                {
-                    break;
-                }
-                if sum == delta {
-                    for id in &request_ids {
-                        claim(&mut owners, id, index);
-                    }
-                    // 延迟组合仍须占用竞争证据，仅单个已验证最终响应可以补认。
-                    if !within_receipt_window(last, receipt.timestamp, REQUEST_MATCH_WINDOW_MS)
-                        && (request_ids.len() != 1
-                            || last.final_response_evidence.as_deref() != Some("final-response-v1"))
-                    {
-                        rejected.insert(index);
-                        continue;
-                    }
-                    // 已知模型与请求不一致也保留占用，不能把证据转给另一个回执。
-                    if (unknown_model(&receipt.model) || matching_model)
-                        && (unknown_provider(&receipt.provider)
-                            || receipt.provider == record.relay_id)
-                    {
-                        candidates[index].0 += 1;
-                        if candidates[index].0 == 1 {
-                            candidates[index].1 = request_ids.clone();
-                        }
-                        if !receipt.request_ids.is_empty()
-                            && receipt.request_ids.iter().collect::<HashSet<_>>()
-                                != request_ids.iter().collect::<HashSet<_>>()
-                        {
-                            rejected.insert(index);
-                        }
-                    } else {
-                        rejected.insert(index);
-                    }
-                }
+                start += 1;
+            }
+            if sum != target {
+                continue;
+            }
+            let matched = &records[start..=end];
+            for record in matched {
+                claim(&mut owners, &record.id, index);
+            }
+            // 延迟组合或已知模型不符仍占用竞争证据。
+            if (!within_receipt_window(last, receipt.timestamp, REQUEST_MATCH_WINDOW_MS)
+                && (matched.len() != 1
+                    || last.final_response_evidence.as_deref() != Some("final-response-v1")))
+                || (!unknown_provider(&receipt.provider) && receipt.provider != last.relay_id)
+                || (!unknown_model(&receipt.model)
+                    && !matched.iter().all(|record| {
+                        receipt_model_matches(receipt, &record.upstream_model, record)
+                    }))
+            {
+                rejected.insert(index);
+                continue;
+            }
+            candidates[index].0 += 1;
+            if candidates[index].0 == 1 {
+                candidates[index].1 = matched
+                    .iter()
+                    .rev()
+                    .map(|record| record.id.clone())
+                    .collect();
+            }
+            if !receipt.request_ids.is_empty()
+                && receipt.request_ids.iter().collect::<HashSet<_>>()
+                    != matched
+                        .iter()
+                        .map(|record| &record.id)
+                        .collect::<HashSet<_>>()
+            {
+                rejected.insert(index);
             }
         }
     }
@@ -522,8 +581,10 @@ pub(super) fn match_receipts(
                 && receipt.model == request_base_model(actual_model)
                 && candidate_ids.iter().all(|id| {
                     receipt.request_ids.contains(id)
-                        && receipt.request_signatures.get(id)
-                            == Some(&request_signature(ids[id.as_str()]))
+                        && receipt
+                            .request_signatures
+                            .get(id)
+                            .is_some_and(|saved| request_signature_matches(saved, ids[id.as_str()]))
                 }) {
                 receipt.model.as_str()
             } else {
@@ -533,7 +594,7 @@ pub(super) fn match_receipts(
                 "id":receipt.id,"sessionId":receipt.session_id,"timestamp":receipt.timestamp,
                 "input":delta.input,"output":delta.output,"cached":delta.cached,
                 "model":model,
-                "provider":record.relay_id,"providerName":record.relay_name,
+                "provider":record.relay_id,"providerName":record.provider_name(),
                 "requestIds":candidate_ids,
                 "requestSignatures":candidate_ids.iter().map(|id|
                     (id.clone(),request_signature(ids[id.as_str()]))).collect::<BTreeMap<_,_>>()
@@ -901,7 +962,19 @@ mod completion_lag_tests {
 }
 
 fn request_signature(record: &RequestEvidence) -> String {
-    // 只散列已脱敏的匹配字段，用于日志部分轮转后复核仍存在的单条请求。
-    let digest = Sha256::digest(serde_json::to_vec(record).unwrap_or_default());
+    // 回执的签名仍按旧投影生成；新增观察字段在缓存比对时检查。
+    let mut comparable = record.legacy_projection();
+    comparable.relay_name.clear();
+    legacy_request_signature(&comparable)
+}
+
+fn request_signature_matches(saved: &str, record: &RequestEvidence) -> bool {
+    saved == request_signature(record)
+        || saved == legacy_request_signature(&record.legacy_projection())
+}
+
+fn legacy_request_signature(record: &RequestEvidence) -> String {
+    // 旧回执包含显示名，只能用仍可核对的原始记录验证。
+    let digest = Sha256::digest(serde_json::to_vec(record).expect("serialize request evidence"));
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }

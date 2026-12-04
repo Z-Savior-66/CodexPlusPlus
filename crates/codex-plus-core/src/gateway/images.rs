@@ -31,6 +31,8 @@ const IMAGE_MODEL_MARKS: &[&str] = &[
     "stable-diffusion",
     "sdxl",
     "midjourney",
+    // Gemini 的生图模型（gemini-nano-banana-2.1，#3325），名字里没有 image。
+    "nano-banana",
 ];
 
 /// 按名字判断是不是生图模型（不分大小写，忽略供应商前缀）。
@@ -120,7 +122,7 @@ pub fn targets(
     let wanted = gateway.image_model_for(agent).trim();
     if wanted.eq_ignore_ascii_case(IMAGE_OFF) {
         return Err(
-            "Codex++ 网关里这个 Agent 的生图已关闭：在「Agent 接入」里选一个生图模型".to_string(),
+            "Codex++ 本地服务里这个 Agent 的生图已关闭：在「Agent 接入」里选一个生图模型".to_string(),
         );
     }
     let target = |option: &ImageOption| {
@@ -155,7 +157,7 @@ pub fn targets(
         }
         if targets.is_empty() {
             return Err(
-                "Codex++ 网关的供应商池里没有能生图的模型：登录一个 ChatGPT 账号，或给供应商加上生图模型（如 gpt-image-1）"
+                "Codex++ 本地服务的共享供应商里没有能生图的模型：登录一个 ChatGPT 账号，或给供应商加上生图模型（如 gpt-image-1）"
                     .to_string(),
             );
         }
@@ -325,6 +327,8 @@ mod tests {
 
     fn provider(id: &str, models: &str) -> GatewayProvider {
         GatewayProvider {
+            linked_codex_relay: None,
+            owner: String::new(),
             enabled: true,
             source: String::new(),
             price: None,
@@ -338,6 +342,7 @@ mod tests {
             newapi_access: None,
             subscription_policy: None,
             upstream_meta: Default::default(),
+            upstream_reasoning: None,
             auto_compact: Default::default(),
             model_windows: Default::default(),
             context_window: None,
@@ -351,6 +356,7 @@ mod tests {
                 ..RelayProfile::default()
             },
             extra: Default::default(),
+            credentials: Default::default(),
         }
     }
 

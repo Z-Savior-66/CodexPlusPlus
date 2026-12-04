@@ -141,6 +141,8 @@ async fn mock_upstream(responder: Responder) -> (String, Arc<Mutex<Vec<String>>>
 
 fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
     GatewayProvider {
+        linked_codex_relay: None,
+        owner: String::new(),
         enabled: true,
         source: String::new(),
         price: None,
@@ -156,6 +158,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
         newapi_access: None,
             subscription_policy: None,
         upstream_meta: Default::default(),
+        upstream_reasoning: None,
         auto_compact: Default::default(),
         relay: RelayProfile {
             id: id.to_string(),
@@ -177,6 +180,7 @@ fn provider(id: &str, base_url: &str, keys: &[&str]) -> GatewayProvider {
             ..RelayProfile::default()
         },
         extra: Default::default(),
+        credentials: Default::default(),
     }
 }
 
@@ -347,6 +351,50 @@ async fn long_cooling_still_answers_locally_without_hitting_upstream() {
     );
     assert!(started.elapsed() < Duration::from_secs(2), "不等");
     assert_eq!(seen.lock().unwrap().len(), 1);
+}
+
+/// 一个模型 429 只冷却这个模型（#3229）：同一个 Key 下其它模型的请求照常发到上游，
+/// 不被网关本地回 `gateway_keys_cooling`；被本地拦下的请求也记下本来要发给哪家、哪个模型。
+#[tokio::test]
+async fn rate_limit_on_one_model_does_not_block_other_models_on_the_same_key() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit == 1 {
+            rate_limited(&[("retry-after", "120")])
+        } else {
+            ok()
+        }
+    }))
+    .await;
+    let mut provider = provider("rl-per-model", &base, &["a"]);
+    provider.relay.model_list = "rl-model\nrl-other".to_string();
+    let gateway = gateway(vec![provider]);
+    let first = send(&BackendSettings::default(), &plan(&gateway)).await;
+    assert_eq!(status(&first), Some(429));
+    assert!(cooling_ms("rl-per-model").is_some(), "界面上照旧显示 Key 冷却中");
+
+    // 同一个模型：仍在冷却，本地回 429、不打上游，但请求日志里有供应商和上游模型。
+    let cooled = plan(&gateway);
+    assert!(cooled.candidates.is_empty());
+    let local = send(&BackendSettings::default(), &cooled).await;
+    assert!(matches!(local.upstream, GatewayUpstream::Cooling(_)));
+    assert_eq!(local.trace.attempts, 0, "请求没发出去");
+    assert_eq!(local.trace.relay_id, "rl-per-model");
+    assert_eq!(local.trace.relay_name, "rl-per-model");
+    assert_eq!(local.trace.upstream_model, "rl-model");
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    // 同一个 Key 的另一个模型：照常是候选，发到上游并成功。
+    let other = route::resolve_plan(&gateway, &ToolId::Claude, "rl-other", None).unwrap();
+    assert_eq!(other.candidates.len(), 1, "别的模型不受冷却影响");
+    assert_eq!(other.candidates[0].upstream_model, "rl-other");
+    assert_eq!(other.cooling, None);
+    let answered = send(&BackendSettings::default(), &other).await;
+    assert_eq!(status(&answered), Some(200));
+    assert_eq!(seen.lock().unwrap().len(), 2);
+    // 另一个模型成功不解除被限流模型的冷却。
+    assert!(plan(&gateway).candidates.is_empty());
+    key_pool::reset("rl-per-model");
+    assert_eq!(plan(&gateway).candidates.len(), 1, "重置后恢复");
 }
 
 /// 只有一家供应商时熔断不拦请求：连续 5xx 后下一次照样发给它（半开），成功即恢复。
@@ -537,4 +585,110 @@ async fn replaced_auto_retry_returns_the_upstream_error_without_retrying() {
     let outcome = with_replaced_segments(&["builtin:auto-retry"], send(&retrying_settings(), &plan(&gateway))).await;
     assert_eq!(status(&outcome), Some(500));
     assert_eq!(seen.lock().unwrap().len(), 1, "关掉后不重发");
+}
+
+// ---------------------------------------------------------------------------------------------
+// 「请求避震」（#3336）与单模型冷却（#3229）配合：默认关闭；开着时只对这一个候选（这个 Key、
+// 这个模型）退避，这个模型 / Key 进了冷却或上游明说额度耗尽就不再重试，还有别的候选时交回网关换。
+// ---------------------------------------------------------------------------------------------
+
+/// 默认关闭：状态码列表里有 500 也不重试，交回网关（单 Key 时原样回给客户端）。
+#[tokio::test]
+async fn auto_retry_is_off_by_default_in_gateway() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| if hit == 1 { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-default", &base, &["a"])]);
+    let mut settings = BackendSettings::default();
+    settings.protocol_proxy_auto_retry_status_codes = vec![500];
+    let outcome = send(&settings, &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(500));
+    assert_eq!(seen.lock().unwrap().len(), 1, "默认关闭不重发");
+    key_pool::reset("rl-auto-retry-default");
+}
+
+/// 开着：5xx 退避后对同一个 Key、同一个模型重发，请求日志记下重试次数。
+#[tokio::test]
+async fn auto_retry_backs_off_on_the_same_key_and_counts_retries() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| if hit <= 2 { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-same", &base, &["a"])]);
+    let outcome = send(&retrying_settings(), &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(200));
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["sk-rl-auto-retry-same-a".to_string(); 3],
+        "三次都打同一个 Key"
+    );
+    assert_eq!(outcome.trace.auto_retries, 2);
+    assert_eq!(
+        outcome.trace.retry_reasons,
+        vec!["upstream_http_status:500".to_string(); 2]
+    );
+    key_pool::reset("rl-auto-retry-same");
+}
+
+/// 还有别的 Key 可换：5xx 不在本地等，交回网关立即换下一个。
+#[tokio::test]
+async fn auto_retry_hands_5xx_back_to_gateway_when_another_key_is_left() {
+    let (base, seen) = mock_upstream(Arc::new(|key, _| if key.ends_with("-a") { server_error() } else { ok() })).await;
+    let gateway = gateway(vec![provider("rl-auto-retry-more", &base, &["a", "b"])]);
+    let outcome = send(&retrying_settings(), &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(200));
+    // a 只打一次：没有在本地对 a 退避重发，直接换到 b。
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["sk-rl-auto-retry-more-a".to_string(), "sk-rl-auto-retry-more-b".to_string()]
+    );
+    assert_eq!(outcome.trace.auto_retries, 0);
+    key_pool::reset("rl-auto-retry-more");
+}
+
+/// 退避期间这个模型被（别的并发请求）打进冷却：等完不再重发，把手上的错误交回。
+#[tokio::test]
+async fn auto_retry_stops_when_the_model_starts_cooling_during_backoff() {
+    let cell: Arc<Mutex<Option<(key_pool::KeyRef, String)>>> = Arc::new(Mutex::new(None));
+    let target = cell.clone();
+    let (base, seen) = mock_upstream(Arc::new(move |_, _| {
+        // 模拟另一个请求在这次退避的 250ms 里拿到 429，把同一个模型打进冷却。
+        let target = target.lock().unwrap().clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let Some((key, model)) = target {
+                key_pool::record_failure(
+                    &key,
+                    &model,
+                    &key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(60)) },
+                    Instant::now(),
+                );
+            }
+        });
+        server_error()
+    }))
+    .await;
+    let gateway = gateway(vec![provider("rl-auto-retry-cooling", &base, &["a"])]);
+    let plan = plan(&gateway);
+    let candidate = &plan.candidates[0];
+    *cell.lock().unwrap() = Some((candidate.key.clone(), candidate.upstream_model.clone()));
+    let outcome = send(&retrying_settings(), &plan).await;
+    assert_eq!(status(&outcome), Some(500), "错误原样交回");
+    assert_eq!(seen.lock().unwrap().len(), 1, "模型已冷却，不再重发");
+    assert_eq!(outcome.trace.auto_retries, 0, "没发出去的重试不计数");
+    key_pool::reset("rl-auto-retry-cooling");
+}
+
+/// 上游明说额度耗尽（403 + insufficient_quota）：勾了 403 也不重试，交给网关冷却整个 Key。
+#[tokio::test]
+async fn auto_retry_never_retries_quota_exhaustion_in_gateway() {
+    let (base, seen) = mock_upstream(Arc::new(|_, _| Reply {
+        status: 403,
+        headers: Vec::new(),
+        body: json!({ "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" } }).to_string(),
+    }))
+    .await;
+    let gateway = gateway(vec![provider("rl-auto-retry-quota", &base, &["a"])]);
+    let mut settings = retrying_settings();
+    settings.protocol_proxy_auto_retry_status_codes = vec![403, 500];
+    let outcome = send(&settings, &plan(&gateway)).await;
+    assert_eq!(status(&outcome), Some(403));
+    assert_eq!(seen.lock().unwrap().len(), 1, "额度耗尽不重发");
+    assert!(cooling_ms("rl-auto-retry-quota").is_some(), "交给网关冷却整个 Key");
+    key_pool::reset("rl-auto-retry-quota");
 }

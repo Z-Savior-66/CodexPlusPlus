@@ -26,9 +26,21 @@ const inlineFixtures = () => fixtures().map(({ key, source }) => {
   };
 });
 
+const providerAwareFixtures = () => inlineFixtures().map(({ key, source }) => ({
+  key,
+  source: source
+    .replace("readServiceTier(model)", "readServiceTier(thread)")
+    .replace("function(client,logger,model,eligible)", "function(client,logger,model,eligible,provider)")
+    .replace("manager.logger,model,async", "manager.logger,manager.getConversation(thread)?.latestModel||null,async")
+    .replace("})},async writeServiceTier", "},manager.getThreadModelProvider(thread))},async writeServiceTier")
+    .replace("readDefault(conversation?.latestModel||null)", "readDefault(conversation)")
+    .replace(/^(Request|Queue)\(/, "function("),
+}));
+
 function load(source, window, dependency) {
-  const key = source.slice(0, source.indexOf("("));
-  const factory = vm.runInNewContext(`({${source}})`, { window })[key];
+  const factory = source.startsWith("function(")
+    ? vm.runInNewContext(`(${source})`, { window })
+    : vm.runInNewContext(`({${source}})`, { window })[source.slice(0, source.indexOf("("))];
   const module = { exports: {} };
   factory(module, module.exports, dependency);
   return module.exports;
@@ -78,10 +90,34 @@ test("Rspack supports inlined gates and rejects ambiguity across old and new sha
   }
 });
 
+test("Rspack accepts mixed factory syntax and exact provider-aware queue bindings", () => {
+  const current = providerAwareFixtures();
+  const result = rspack.planFactories(current);
+  assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
+  assert.deepEqual(Object.values(result.diagnostics.matches), [1, 1, 1, 1]);
+  for (const [before, after] of [
+    ["manager.getConversation(thread)", "manager.getConversation(other)"],
+    ["manager.getThreadModelProvider(thread)", "manager.getThreadModelProvider(other)"],
+    ["readDefault(conversation)", "readDefault(message)"],
+  ]) {
+    const changed = providerAwareFixtures();
+    changed[2].source = changed[2].source.replace(before, after);
+    assert.equal(rspack.planFactories(changed).diagnostics.reason, "incomplete-gates");
+  }
+});
+
 test("Rspack factory discovery keeps originals on re-prepare without executing modules", async () => {
   const source = 'const original=({UI(e,t){throw Error("readServiceTier must not execute")}}).UI;const replacement=({UI(e,t){throw Error("patched factory must not execute")}}).UI;replacement.__codexPlusNativeFastOriginal=original;export const __webpack_require__={m:{UI:replacement,ignored:()=>null}};';
   const found = await rspack.readFactories('data:text/javascript,' + encodeURIComponent(source), 1);
   assert.deepEqual(found, [{ key: "UI", source: 'UI(e,t){throw Error("readServiceTier must not execute")}' }]);
+});
+
+test("Rspack picker discovery abandons an absent picker immediately", async () => {
+  const source = 'export const __webpack_require__={m:{UI:()=>null}};';
+  const started = performance.now();
+  const found = await rspack.readFactories('data:text/javascript,' + encodeURIComponent(source), 50, { fast: false, picker: true });
+  assert.deepEqual(found, []);
+  assert.ok(performance.now() - started < 100);
 });
 
 test("Rspack cold-start discovery waits for lazy factories without invoking them", async () => {
@@ -102,7 +138,7 @@ test("Rspack rejects invalid, shadowed and already patched factories", () => {
   }
 });
 
-for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures]]) {
+for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFixtures], ["provider-aware", providerAwareFixtures]]) {
   test(`Rspack ${shape} UI and request access preserve auth, host and opt-in boundaries`, async () => {
     const factories = rspack.planFactories(makeFixtures()).factories;
     for (const enabled of [true, false]) for (const localApi of [true, false]) {
@@ -127,7 +163,12 @@ for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFix
     for (const enabled of [true, false]) for (const copilot of [true, false]) for (const host of ["local", "remote"]) {
       const queue = load(source, context(enabled), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null });
       let reads = 0;
-      const manager = { getHostId: () => host, getAccount: async () => { reads++; return { account: { type: "apiKey" } }; } };
+      const manager = {
+        getHostId: () => host,
+        getAccount: async () => { reads++; return { account: { type: "apiKey" } }; },
+        getConversation: () => ({ latestModel: "model" }),
+        getThreadModelProvider: () => "provider",
+      };
       const deps = { runtime: { isUsingCopilotInference: async () => copilot }, settings: { readPermissionRefreshEnabled: () => true } };
       const expected = enabled && host === "local" && !copilot;
       assert.equal(await queue.defaults(manager, deps, () => {}).readServiceTier("model"), expected ? "priority" : null);
@@ -143,7 +184,12 @@ for (const [shape, makeFixtures] of [["legacy", fixtures], ["inlined", inlineFix
     }
     const queue = load(source, context(true, true), { read: async (client, logger, model, eligible) => await eligible() ? "priority" : null });
     for (const auth of ["chatgpt", "amazonBedrock", null]) {
-      const manager = { getHostId: () => "local", getAccount: async () => ({ account: auth == null ? null : { type: auth } }) };
+      const manager = {
+        getHostId: () => "local",
+        getAccount: async () => ({ account: auth == null ? null : { type: auth } }),
+        getConversation: () => null,
+        getThreadModelProvider: () => "provider",
+      };
       const deps = { runtime: { isUsingCopilotInference: async () => false }, settings: { readPermissionRefreshEnabled: () => true } };
       assert.equal(await queue.defaults(manager, deps, () => {}).readServiceTier("model"), "priority");
       assert.equal(await queue.explicit(manager, deps, () => null)({}, { submissionOptions: { serviceTier: "priority" }, context: {} }), "priority");
@@ -160,6 +206,67 @@ const reorderedRuntimeSource = runtimeSource
   .replace("var key,unused,ids=chunk.__rspack_esm_ids,modules=chunk.__webpack_modules__,run=chunk.__rspack_esm_runtime,i=0;", "var key,modules=chunk.__webpack_modules__,run=chunk.__rspack_esm_runtime;")
   .replace("for(run&&run(require);i<ids.length;i++)", "run&&run(require);for(var ids=chunk.__rspack_esm_ids,i=0;i<ids.length;i++)");
 const chunkSource = 'export const __rspack_esm_id=782259;export const __rspack_esm_ids=[782259];export const __webpack_modules__={};';
+
+test("desktop reset uses the bound provider and native model/effort setter with Fast off", async () => {
+  const target = "gpt-5.6-sol";
+  const managed = ["first/astra", "second/astra"];
+  const rows = [...managed, target].map(model => ({ model, displayName: model, defaultReasoningEffort: "high",
+    supportedReasoningEfforts: [{ reasoningEffort: "high" }], isDefault: model === target }));
+  const factories = [{ key: "Picker", source: "Picker(module,exports,require){module.exports=function(input){const {context,host,query,eligible,original,choose,setMode,setModel,guard}=input;let modelHost=context?.modelHostId??host;let{data:catalog,status:status,isEnabled:enabled,isFetching:fetching,refetch:refetch}=query(),ready=true;let recommended=eligible?.find(original),options=(0,choose.Qv)(eligible,{sliderModelsConfig:ready,stripGptPrefix:true});let reset=0===options.length?void 0:()=>{let choice=(0,choose.Pd)(options,null==recommended?void 0:`${recommended.model}:${recommended.defaultReasoningEffort}`);(null==choice||guard(choice.model))&&(setMode(\"default\"),null!=choice&&setModel(choice.model,choice.reasoningEffort))};return {isTeamCatalog:catalog?.isTeamCatalog,onSelectDefault:reset}}}" }];
+  const window = context(false);
+  window.__codexPlusGatewayPickerPatchRequested = true;
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "native-fast-rspack.js"), "utf8"), { window, Error, URL });
+  const bundle = fs.readFileSync(path.join(__dirname, "renderer-inject.js"), "utf8");
+  const resolver = bundle.match(/^  window\.__codexPlusGatewayPickerDefault = [^]*?^  };$/m);
+  assert.ok(resolver);
+  const profile = { id: "codex-plus-gateway", model: managed[0] };
+  const state = { window, codexPlusBackendSettingsLoaded: true, codexPlusBackendSettings: {}, codexModelCatalogActiveProfile: () => profile };
+  vm.runInNewContext(resolver[0], state);
+  const prepared = await window.__codexPlusNativeFastUnlock.prepareDocumentModules({
+    location: new URL("app://-/index.html"), document: { scripts: [{ src: "app://-/assets/348410.abcdef.js" }] },
+    fetchText: async url => url.includes("348410") ? runtimeSource : chunkSource, readRspackFactories: async () => factories,
+  });
+  assert.equal(prepared.diagnostics.rewriters.gatewayPicker, "patched");
+  assert.equal(prepared.diagnostics.rewriters.fast, undefined);
+  const sandbox = { window };
+  vm.runInNewContext(prepared.modules[0].patchedSource.replaceAll("export const ", "const ") + ";globalThis.install=__rspack_esm_runtime", sandbox);
+  const runtime = { m: {} };
+  sandbox.install(runtime);
+  runtime.m.Picker = () => assert.fail("original factory");
+  const module = {};
+  runtime.m.Picker(module, {}, null);
+  const writes = [];
+  const input = { context: {}, host: "local", query: () => ({ data: { isTeamCatalog: false } }), eligible: rows,
+    original: row => row.isDefault, guard: () => true, setMode: mode => writes.push(mode),
+    setModel: (model, effort) => writes.push([model, effort]), choose: {
+      Qv: () => [{ id: target + ":high", model: target, reasoningEffort: "high" }],
+      Pd: (options, id) => options.find(option => option.id === id) ?? options[0],
+    } };
+  const reset = () => { writes.length = 0; module.exports(input).onSelectDefault?.(); return writes.slice(); };
+  assert.deepEqual(reset(), ["default", [managed[0], "high"]]);
+  profile.model = managed[1];
+  assert.deepEqual(reset(), ["default", [managed[1], "high"]]);
+  state.codexPlusBackendSettings.codexMultiInstance = true;
+  state.codexModelCatalog = { model_provider: profile.id, default_model: managed[0] };
+  assert.deepEqual(reset(), ["default", [managed[0], "high"]]);
+  state.codexPlusBackendSettings.codexMultiInstance = false;
+  input.guard = () => false;
+  assert.deepEqual(reset(), []);
+  input.guard = () => true;
+  input.host = "remote";
+  assert.deepEqual(reset(), ["default", [target, "high"]]);
+  input.host = "local";
+  input.context.modelHostId = "remote";
+  assert.deepEqual(reset(), ["default", [target, "high"]]);
+  input.context.modelHostId = "local";
+  input.query = () => ({ data: { isTeamCatalog: true } });
+  assert.deepEqual(reset(), ["default", [target, "high"]]);
+  input.query = () => ({ data: {} });
+  input.choose.Qv = () => [];
+  assert.deepEqual(reset(), ["default", [managed[1], "high"]]);
+  profile.model = "absent/astra";
+  assert.deepEqual(reset(), []);
+});
 
 test("Rspack registration replaces duplicate chunk factories without touching other modules", () => {
   const prepared = rspack.prepare(chunkSource, "app://-/assets/782259.abcdef.js", fixtures(), source => ({ source }), source => source);
@@ -180,6 +287,83 @@ test("Rspack registration replaces duplicate chunk factories without touching ot
   const replacement = require.m.UI;
   register({ __rspack_esm_ids: [2], __webpack_modules__: { UI: original } });
   assert.equal(require.m.UI, replacement);
+});
+
+test("Rspack registration compiles and installs anonymous factories by module key", () => {
+  const prepared = rspack.prepare(chunkSource, "app://-/assets/782259.abcdef.js",
+    providerAwareFixtures(), source => ({ source }), source => source);
+  assert.equal(prepared.ok, true, JSON.stringify(prepared.diagnostics));
+  const sandbox = { window: context() };
+  vm.runInNewContext(prepared.modules[0].patchedSource.replaceAll("export const ", "const ")
+    + ";globalThis.install=__rspack_esm_runtime", sandbox);
+  const require = { m: {} };
+  sandbox.install(require);
+  const original = function original() {};
+  require.m.Request = original;
+  assert.equal(require.m.Request.__codexPlusNativeFastOriginal, original);
+  assert.notEqual(require.m.Request, original);
+});
+
+test("Rspack response watchdog distinguishes executed, unexecuted and missing fulfilled chunks (#3224)", async () => {
+  const runtimeUrl = "app://-/assets/348410.abcdef.js";
+  const chunkUrl = "app://-/assets/782259.abcdef.js";
+  const page = async () => {
+    const window = context();
+    const timers = new Map();
+    let next = 0;
+    let domReady = null;
+    window.document = {
+      readyState: "loading",
+      addEventListener: (type, listener) => { if (type === "DOMContentLoaded") domReady = listener; },
+      removeEventListener: (type, listener) => { if (domReady === listener) domReady = null; },
+    };
+    window.setTimeout = (callback, delay) => { timers.set(++next, { callback, delay }); return next; };
+    window.clearTimeout = id => timers.delete(id);
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "native-fast-rspack.js"), "utf8"), { window, Error, URL });
+    const api = window.__codexPlusNativeFastUnlock;
+    const prepared = await api.prepareDocumentModules({
+      location: new URL("app://-/index.html"), document: { scripts: [{ src: runtimeUrl }] },
+      fetchText: async value => value === runtimeUrl ? runtimeSource : chunkSource, readRspackFactories: async () => fixtures(),
+    });
+    assert.equal(prepared.ok, true, JSON.stringify(prepared.diagnostics));
+    // 新文档：bootstrap 置 armed，Rust 登记的脚本再装守护。
+    window.__codexPlusNativeFastPatchState = "armed";
+    assert.equal(api.armResponseModule({ url: chunkUrl, rewriters: prepared.diagnostics.rewriters }).ok, true);
+    const fulfill = () => {
+      const sandbox = { window };
+      vm.runInNewContext(prepared.modules[0].patchedSource.replaceAll("export const ", "const ")
+        + ";globalThis.install=__rspack_esm_runtime", sandbox);
+      return sandbox.install;
+    };
+    const expire = () => { domReady?.(); for (const [id, timer] of [...timers]) { timers.delete(id); timer.callback(); } };
+    return { window, timers, fulfill, expire, domReady: () => domReady?.() };
+  };
+
+  const patched = await page();
+  const install = patched.fulfill();
+  assert.equal(patched.window.__codexPlusNativeFastResponseLoaded, chunkUrl, "分块求值即记下回填地址");
+  assert.equal(patched.window.__codexPlusNativeFastCompiled, undefined);
+  install({ m: {} });
+  assert.equal(patched.window.__codexPlusNativeFastCompiled, "v1");
+  assert.equal(patched.window.__codexPlusNativeFastPatchState, "patched");
+  patched.domReady();
+  assert.equal(patched.timers.size, 0, "补丁执行后不再计时");
+  patched.expire();
+  assert.equal(patched.window.__codexPlusNativeFastPatchState, "patched");
+
+  const unexecuted = await page();
+  unexecuted.fulfill();
+  unexecuted.domReady();
+  assert.equal([...unexecuted.timers.values()][0].delay, 30000);
+  unexecuted.expire();
+  assert.equal(unexecuted.window.__codexPlusNativeFastPatchState, "failed");
+  assert.equal(unexecuted.window.__codexPlusNativeFastFailureReason, "module-execution-timeout");
+
+  const missing = await page();
+  missing.expire();
+  assert.equal(missing.window.__codexPlusNativeFastPatchState, "failed");
+  assert.equal(missing.window.__codexPlusNativeFastFailureReason, "response-not-intercepted");
+  assert.equal(missing.window.__codexPlusNativeFastModuleDiagnostics.reason, "response-not-intercepted");
 });
 
 test("Rspack runtime preparation fails closed on missing or ambiguous registration", () => {

@@ -4,7 +4,7 @@
 //! 开启后 Agent 的配置指向本地 helper 的 `/gw/<agent>/...`，请求在这里按绑定选上游，
 //! 复用 Codex 代理已有的协议转换、官方登录与请求日志，并支持多 Key 轮换与模型组。
 //!
-//! - [`store`]：`gateway.json`，各 Agent 的绑定；
+//! - [`store`]：`gateway.json`，各 Agent 的绑定；[`codex_link`]：Codex 直连供应商在共享供应商里的引用（不复制，连接资料现取）；
 //! - [`route`]：绑定 → 模型 → 候选上游；
 //! - [`key_pool`]：多 Key 冷却与熔断；[`accounts`]：在网关里登录订阅账号；
 //! - [`subscriptions`]：私有接口订阅（Cursor、Kiro 等）包成本地 Chat Completions 上游（`/sub/<供应商>`）；
@@ -15,8 +15,8 @@
 //! - [`meta_sync`]：从上游 `/models` 的元数据同步上下文窗口和思考等级（先列差异，确认后写入）；
 //! - [`usage`]：按天汇总的用量统计；[`balance`]：供应商余额；[`sessions`]：各 Agent 的本地会话；
 //! - [`compaction_model`]：Codex 的上下文压缩请求改发到单独指定的压缩模型，失败回退原模型；
-//! - [`pipeline`]：候选循环；[`probe`]：供应商池的「测试」（单发一条短请求，不计入路由与统计）；
-//! - [`provider_headers`]：供应商池的自定义请求头（敏感值打码、换站点不沿用凭据）；
+//! - [`pipeline`]：候选循环；[`probe`]：共享供应商的「测试」（单发一条短请求，不计入路由与统计）；
+//! - [`provider_headers`]：共享供应商的自定义请求头（敏感值打码、换站点不沿用凭据）；
 //! - [`anthropic_inbound`] / [`anthropic_outbound`]：Claude Code 的协议转换；
 //! - [`chat_inbound`] / [`chat_outbound`]：OpenAI Chat Completions 客户端的协议转换；
 //! - [`gemini_inbound`] / [`gemini_outbound`]：Gemini API 客户端（如 Gemini CLI）的协议转换；
@@ -34,9 +34,12 @@ pub mod balance;
 pub mod chat_inbound;
 pub mod chat_outbound;
 pub mod chatgpt_backend;
+pub mod claude_direct;
+pub mod codex_link;
 pub mod coding_plan;
 pub mod compaction_model;
 pub mod connection_generation;
+pub mod credentials;
 pub mod diagnostics;
 pub mod disconnect_preview;
 pub mod drift;
@@ -52,6 +55,8 @@ pub mod pipeline;
 pub mod probe;
 pub mod provider_headers;
 pub mod quota;
+pub mod quota_history;
+pub mod reset_credits;
 pub mod restore;
 pub mod route;
 pub mod server;
