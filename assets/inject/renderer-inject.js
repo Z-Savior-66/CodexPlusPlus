@@ -443,7 +443,7 @@
   const codexPlusSettingsKey = "codexPlusSettings";
   const codexThreadScrollKey = "codexThreadScroll";
   const codexServiceTierRequestOverrideVersion = "10";
-  const codexAppServerModelRequestPatchVersion = "50";
+  const codexAppServerModelRequestPatchVersion = "51";
   const codexAppServerClientCaptureMarker = "AppServerRequestClient is missing a message dispatcher";
   const codexAppServerClientCaptureAnchor = "async sendRequest(";
   const codexRemoteSessionRecoveryVersion = "8";
@@ -12989,6 +12989,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) return true;
     if (profile.stripResponsesImageDetail === true) return true;
     if (profile.stripResponsesOutputEncryptedContent === true) return true;
+    if (profile.imageCompress === true) return true;
     if (profile.autoReviewModel?.trim()) return true;
     if (profile.strictResponsesReasoning === true) return true;
     try {
@@ -13124,6 +13125,9 @@ var codexPlusProviderEditing = (() => {
   }
   function stripResponsesOutputEncryptedContentEnabled(profile) {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function imageCompressEnabled(profile) {
+    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function pureApiImageGenerationEnabled(profile) {
     return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
@@ -13273,7 +13277,7 @@ var codexPlusProviderEditing = (() => {
   function buildRelayConfigToml(profile, options) {
     const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
     const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -13403,10 +13407,10 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
       const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
       const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -14003,6 +14007,7 @@ ${key} = ${value}`]);
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      imageCompress: false,
       userAgent: "",
       customHeaders: [],
       sub2apiEnabled: false,
@@ -14047,6 +14052,7 @@ ${key} = ${value}`]);
         vlmApiKey: "",
         vlmModel: "",
         vlmBaseUrl: "",
+        imageCompress: false,
         userAgent: "",
         customHeaders: [],
         sub2apiEnabled: false,
@@ -14496,6 +14502,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
+      imageCompress: profile.imageCompress === true,
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
@@ -15541,7 +15548,13 @@ ${count + 1}`;
     }
     const answered = activity.filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS).sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
     if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
-    if (unhealthy.length) return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    if (unhealthy.length) {
+      const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+      const cooling = unhealthy.length - disabled;
+      if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
+      if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+      return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
+    }
     return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
   }
   function dispatchStatus(payload, relayId, model, nowMs = Date.now()) {
@@ -15726,7 +15739,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, disableToolSearch: false };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, disableToolSearch: false, multiAgent: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -15756,7 +15769,9 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
+      imageCompress: entry.imageCompress === true,
       disableToolSearch: entry.disableToolSearch === true,
+      multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       customHeaders: providerHeaderRows(entry.customHeaders)
     };
   }
@@ -15775,7 +15790,9 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
+      imageCompress: draft.imageCompress === true,
       disableToolSearch: draft.disableToolSearch === true,
+      multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
     };
   }
@@ -17702,7 +17719,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       : profile ? [codexPlusProviderModeLabel(profile), codexPlusProviderConfigBrief(profile)].filter(Boolean).join(" · ") : "";
     const payload = codexPlusGatewayPageState.payload;
     const status = entry && enabled && payload?.health ? gw.memberStatus(payload, entry.id) : null;
-    const statusText = status && (status.state !== "idle" || status.text.includes("冷却中"))
+    const statusText = status && (status.state !== "idle" || status.text.includes("冷却中") || status.text.includes("已停用"))
       ? status.text.replace(/\{(\d+)\}/g, (_, i) => String(status.args[i] ?? "")) : "";
     const badges = [
       detail ? `<span class="codex-plus-provider-badge">${escapeHtml(detail)}</span>` : "",
@@ -17724,11 +17741,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           ? `<button type="button" class="codex-plus-action-button" data-codex-provider-use="${escapeHtml(profile.id)}" ${busy ? "disabled" : ""}>使用</button>`
           : `<button type="button" class="codex-plus-action-button" data-codex-provider-use-account="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" title="把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务" ${busy ? "disabled" : ""}>使用</button>`;
     }
-    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；最后是删除。
+    // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；
+    // 关联或共享条目有 Key 冷却 / 熔断 / 停用（如额度耗尽）时提供「重置 Key 状态」，最后是删除。
+    const hasHealthIssue = Boolean(entry && (
+      (payload?.health?.keys ?? []).some((key) => key.relayId === entry.id && key.state !== "ok")
+      || (payload?.health?.providers ?? []).some((item) => item.relayId === entry.id && item.breakerOpen)
+    ));
     const menu = profile
-      ? [["edit", "编辑"], ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
+      ? [["edit", "编辑"], ...(hasHealthIssue ? [["reset-health", "重置 Key 状态"]] : []), ...(codexPlusProviderIsAggregate(profile) ? [] : [["test", "测试"]]), ["duplicate", "复制"], ["delete", "删除供应商"]]
       : entry
-        ? [["edit", "编辑"], ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
+        ? [["edit", "编辑"], ...(hasHealthIssue ? [["reset-health", "重置 Key 状态"]] : []), ["test", "测试", !enabled], ["toggle", enabled ? "停用" : "启用"], ["delete", "删除供应商"]]
         : [];
     return `<div class="codex-plus-provider-item" role="listitem" data-muted="${muted}" data-codex-provider-open="${escapeHtml(item.key)}">
         <span class="codex-plus-provider-avatar" aria-hidden="true">${escapeHtml(codexPlusProviderEditingApi.providerAvatarText(item.name, "P"))}</span>
@@ -17755,6 +17777,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (action === "edit" || action === "test") {
       await codexPlusProviderOpenDetail(key);
       if (action === "test" && state.view === "detail") await (kind === "relay" ? codexPlusProviderProbe("test") : codexPlusGatewayProbe("test"));
+      return;
+    }
+    if (action === "reset-health") {
+      // 同管理器「重置 Key 状态」：直连关联行与纯共享行都按对应的网关条目 ID 清掉冷却 / 熔断 / 停用。
+      const target = kind === "relay"
+        ? codexPlusProviderUnifiedItems().items.find((item) => item.key === key)?.poolEntry
+        : codexPlusGatewayEntries().find((item) => item.id === id);
+      if (!target) return;
+      await codexPlusGatewayMutate("reset_gateway_key_health", { relayId: target.id }, {
+        busy: `reset:${target.id}`,
+        success: `已重置「${target.name}」的 Key 状态。`,
+      });
       return;
     }
     if (kind === "relay") {
@@ -22981,7 +23015,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       for (let depth = 0; fiber && depth < 16; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
           if (!scope || typeof scope.get !== "function" || !values.includes(scope.scope)) continue;
           for (const getter of getters) {
             try {
@@ -26293,22 +26327,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function codexThreadContextSignature(config) {
-    // 路由别名交给原生 turn/start；只有实际窗口配置变化才需要卸载线程。
-    return JSON.stringify([config.model_context_window, config.model_auto_compact_token_limit]);
-  }
-
-  function codexThreadContextMatches(cached, context) {
-    if (cached === context.signature) return true;
-    try {
-      // 热重注入保留了旧版内存缓存：[modelAlias, config]。
-      const previous = JSON.parse(cached);
-      return Array.isArray(previous) && previous.length === 2
-        && typeof previous[0] === "string" && previous[1]
-        && typeof previous[1] === "object" && !Array.isArray(previous[1])
-        && codexThreadContextSignature(previous[1]) === context.signature;
-    } catch {
-      return false;
-    }
+    // 路由别名交给原生 turn/start。热重注入时不能信任旧版未确认卸载就写下的签名。
+    return JSON.stringify(["native", config.model_context_window, config.model_auto_compact_token_limit]);
   }
 
   // 强制刷新失败（如桥接迟回超时，#3137）时，只有成功快照与当前供应商、目录指纹完全一致才退回它；
@@ -26389,7 +26409,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const target = mismatch ? JSON.stringify([context.signature, context.effectiveWindow]) : null;
     if (observedWindow === context.effectiveWindow && observedWindow !== undefined) attempts.delete(threadId);
     // 原生进程可能缓存了旧模型比例。相同目标只为实际差异额外恢复一次。
-    const needsRefresh = !codexThreadContextMatches(contexts.get(threadId), context)
+    const needsRefresh = contexts.get(threadId) !== context.signature
       || (mismatch && attempts.get(threadId) !== target);
     if (!needsRefresh && !options?.sessionContext) return null;
     if (window.__codexPlusConnectionRecoveryPending?.has(threadId)
@@ -26408,6 +26428,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         if (mismatch) attempts.set(threadId, target);
         return null;
       }
+      if (options?.sessionContext || context.override !== null) {
+        // The on-disk catalog may be newer than the native process. Its unknown-model fallback
+        // has a fixed window ceiling, so even a cold resume cannot apply this override.
+        let cursor = null;
+        do {
+          const page = await originalSendRequest("model/list", { cursor, includeHidden: true }, recoveryOptions);
+          const nativeModels = codexPlusModelCollectionSnapshots.get(page.data)?.original ?? page.data;
+          if (nativeModels.some((item) => item.model === context.model)) break;
+          cursor = page.nextCursor;
+          if (!cursor) throw new Error("Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送");
+        } while (cursor);
+      }
       if (!needsRefresh) return null;
       if (!["idle", "notLoaded", "systemError"].includes(read.thread.status.type)) {
         if (options?.sessionContext) return "deferred";
@@ -26419,8 +26451,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       // 还没有历史的新线程不能卸载恢复。Codex 26.1106 起侧边聊天用 attachToSource 分叉、不再标 ephemeral（#3062），
       // 拦下发送会让侧聊完全不可用：放行原生首轮，不记签名，等有了历史后的下一次发送再应用上下文配置。
       if (turns.data.length === 0) {
+        if (options?.sessionContext || context.override !== null) {
+          throw new Error("会话尚未保存首轮记录，请在第一条回复结束后再修改上下文");
+        }
         sendCodexPlusDiagnostic("thread_model_context_refresh_deferred", { threadId, reason: "no_history" });
-        return options?.sessionContext ? "deferred" : null;
+        return null;
       }
       const current = await originalSendRequest("thread/resume", { threadId, excludeTurns: true }, recoveryOptions);
       if (!["idle", "systemError"].includes(current.thread.status.type)) {
@@ -26432,7 +26467,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       resumeParams.config = { ...resumeParams.config, ...context.config };
       resumeParams = applyCodexRemoteSessionProviderOverride("thread/resume", resumeParams);
       resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, "local");
+      contexts.delete(threadId);
       await originalSendRequest("thread/unsubscribe", { threadId }, recoveryOptions);
+      // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
+      const unloadDeadline = Date.now() + 70000;
+      for (;;) {
+        const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
+        if (!loaded.data.includes(threadId)) break;
+        if (Date.now() >= unloadDeadline) throw new Error("旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试");
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      }
       const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
       if (!["idle", "systemError"].includes(resumed.thread.status.type)) throw new Error("会话已开始其他回复，请等待结束后重新发送");
       contexts.set(threadId, context.signature);
@@ -31183,7 +31227,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
         let hook = fiber.memoizedState;
         const scopes = [fiber.memoizedProps?.value];
-        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) scopes.push(hook.memoizedState?.current);
+        for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+          scopes.push(Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current);
+        }
         for (const scope of scopes) {
           if (scope?.scope !== signal.scope || typeof scope.get !== "function"
               || !(scope.node?.familyBindings instanceof Map)
@@ -32287,7 +32333,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         if (fiber.tag === 22 && fiber.memoizedState !== null) continue;
         if (fiber.child) stack.push(fiber.child);
         for (let hook = fiber.memoizedState, count = 0; hook && count++ < 2000; hook = hook.next) {
-          const scope = hook.memoizedState?.current;
+          const scope = Array.isArray(hook.memoizedState) ? hook.memoizedState[0] : hook.memoizedState?.current;
           if (typeof scope?.get !== "function" || !scope.scope) continue;
           for (const Registry of registries) {
             try {
@@ -33838,6 +33884,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     "/diagnostics/log",
     "/thread-usage-history",
     "/usage/history",
+    "/usage/executions",
     // Daily 固定 schema 的消费者封存；写入只影响其独立数据库。
     "/usage/archive",
     "/archived-thread",
@@ -34602,17 +34649,55 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   let codexPlusManagerAtom = null;
 
   function codexPlusFindAppScope() {
+    const scopeFromFiber = (fiber) => {
+      let hook = fiber?.memoizedState;
+      for (let index = 0; hook && index < 96; index += 1, hook = hook.next) {
+        const state = hook.memoizedState;
+        const scope = Array.isArray(state) ? state[0] : (state?.current ?? state);
+        if (scope && typeof scope === "object" && typeof scope.get === "function" && scope.node) return scope;
+      }
+      return null;
+    };
+    const seen = new Set();
+    const roots = [];
     const candidates = document.querySelectorAll("[data-app-action-sidebar-thread-id], [data-codex-composer-root], main, aside");
     for (const node of candidates) {
       const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactFiber$"));
       let fiber = key ? node[key] : null;
-      for (let depth = 0; fiber && depth < 40; depth += 1, fiber = fiber.return) {
-        let hook = fiber.memoizedState;
-        for (let index = 0; hook && index < 64; index += 1, hook = hook.next) {
-          const scope = hook.memoizedState?.current;
-          if (scope && typeof scope.get === "function" && scope.node) return scope;
-        }
+      let top = null;
+      for (let depth = 0; fiber && depth < 128; depth += 1, fiber = fiber.return) {
+        top = fiber;
+        if (seen.has(fiber)) continue;
+        seen.add(fiber);
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
       }
+      if (top) {
+        while (top.return) top = top.return;
+        roots.push(top);
+      }
+    }
+    if (typeof window !== "undefined" && window.__codexRoot?._internalRoot?.current) {
+      roots.push(window.__codexRoot._internalRoot.current);
+    }
+    for (const node of [document.getElementById?.("root"), document.body, document.documentElement]) {
+      if (!node) continue;
+      const key = Object.getOwnPropertyNames(node).find((name) => name.startsWith("__reactContainer$") || name.startsWith("__reactFiber$"));
+      const fiber = key ? node[key] : null;
+      if (fiber) roots.push(fiber.stateNode?.current || fiber);
+    }
+    const visited = new Set();
+    const stack = roots.filter(Boolean);
+    for (let count = 0; stack.length && count < 4096; count += 1) {
+      const fiber = stack.pop();
+      if (!fiber || typeof fiber !== "object" || visited.has(fiber)) continue;
+      visited.add(fiber);
+      if (!seen.has(fiber)) {
+        const scope = scopeFromFiber(fiber);
+        if (scope) return scope;
+      }
+      if (fiber.sibling) stack.push(fiber.sibling);
+      if (fiber.child) stack.push(fiber.child);
     }
     return null;
   }
@@ -36119,11 +36204,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function codexPlusRpcContextSendRequest(client, signal) {
     return async (method, params, options) => {
       signal?.throwIfAborted();
-      if (method === "thread/unsubscribe") {
-        await client.unsubscribeInactiveConversation(params.threadId);
-        signal?.throwIfAborted();
-        // 原生方法会记录并吞掉失败；幂等请求让调用方收到错误。
-      }
+      // Keep the desktop cache attached during native unload, so the composer does not resume
+      // the thread with its old config while we wait for thread/loaded/list.
       const result = method === "thread/resume" && params.config
         ? await client.resumeThread(params) : await client.sendRequest(method, params, options);
       signal?.throwIfAborted();
@@ -36625,12 +36707,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     if (!codexPlusRpcIsPlainObject(value)) return null;
     const hasStart = codexPlusRpcIsPlainObject(value.start?.request) && Array.isArray(value.start.request.input);
     const hasSteer = codexPlusRpcIsPlainObject(value.steer) && Array.isArray(value.steer.input);
-    const refreshContext = hasStart && value.executionHostId === "local" && codexPlusRpcContextEnabled();
     if (!hasStart && !hasSteer) return null;
-    const localResume = value.executionHostId === "local"
-      && codexPlusRpcIsPlainObject(value.resume)
-      && typeof value.conversationId === "string" && value.conversationId === value.resume.conversationId
+    const localTurn = value.executionHostId === "local" && typeof value.conversationId === "string"
       && (value.start?.request?.threadId === undefined || value.start.request.threadId === value.conversationId);
+    const refreshContext = hasStart && localTurn && codexPlusRpcContextEnabled();
+    const localResume = localTurn && codexPlusRpcIsPlainObject(value.resume)
+      && value.conversationId === value.resume.conversationId;
     const prepareGateway = hasStart && localResume
       && typeof codexGatewayRecoveryEnabled === "function" && codexGatewayRecoveryEnabled();
     const prepareProvider = localResume && typeof prepareCodexThreadProviderResume === "function"
@@ -36697,7 +36779,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         }
         if (!refreshContext) return nextFrame;
         await refreshCodexThreadModelBeforeTurn({ hostId: "local" }, codexPlusRpcContextSendRequest(client, signal),
-          "turn/start", decoded.start.request);
+          "turn/start", { ...decoded.start.request, threadId: decoded.conversationId });
         signal?.throwIfAborted();
         return nextFrame;
       };
@@ -36773,6 +36855,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         signal?.throwIfAborted();
         return conversationId;
       };
+    }
+    if (refreshContext && !prepareProvider) {
+      // Required context preparation uses the per-turn gate, not the fail-open extension timeout.
+      plan.resumeIndex = "conversationId";
+      plan.before = (conversationId) => conversationId;
     }
     return plan;
   }

@@ -145,6 +145,8 @@ export type BackendSettings = WhaleBalanceSettings & {
   codexAppReportedUsageCompaction: boolean;
   /** 纯 API Key 模式启动 Codex 前把 Work 视图写回 Codex，避开 Work browser access 报错。 */
   codexAppDisableWorkView: boolean;
+  /** 启动 Codex 时透传 CODEX_APP_SERVER_FORCE_CLI=1，跳过云会话连接（#3435）。 */
+  codexAppSkipCloudSession: boolean;
   codexAppPetRealMouseLook: boolean;
   codexAppActivityOverlayRight: boolean;
   /** 协议代理内部自动重试（与 Rust `protocol_proxy_auto_retry` 对应）。 */
@@ -289,6 +291,8 @@ export type RelayProfile = {
   stripResponsesImageDetail?: boolean;
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`，默认关闭。 */
   stripResponsesOutputEncryptedContent?: boolean;
+  /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG，默认关闭。 */
+  imageCompress?: boolean;
   /** #2868：不向上游发送 tool_search，默认关闭。 */
   disableToolSearch?: boolean;
   /** #1433：纯 API 下让 Codex 注册原生生图工具，生图请求经本地代理发给本供应商，默认关闭。 */
@@ -484,6 +488,12 @@ export type SettingsPayload = {
   user_scripts: UserScriptInventory;
 };
 
+export type WeixinMessageFailure = {
+  peerId: string;
+  failedAtMs: number;
+  reason: string;
+};
+
 export type WeixinConnectStatusResult = CommandResult<{
   state: string;
   message: string;
@@ -492,6 +502,8 @@ export type WeixinConnectStatusResult = CommandResult<{
   lastPeerId: string;
   lastMessageAtMs: number;
   processedMessages: number;
+  failedMessages?: number;
+  recentFailures?: WeixinMessageFailure[];
 }>;
 
 export type WeixinQrResult = CommandResult<{

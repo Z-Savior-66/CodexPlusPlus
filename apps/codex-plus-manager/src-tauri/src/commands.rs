@@ -3854,6 +3854,14 @@ fn restart_codex_plus_blocking(request: LaunchRequest) -> CommandResult<Value> {
         Ok(shutdown) => shutdown,
         Err(error) => {
             let message = restart_stop_failure_message(&error);
+            if matches!(error, RestartStopError::Runtime(_)) {
+                let _ = save_requested_launch_status(
+                    &request,
+                    "failed",
+                    &message,
+                    current_timestamp_ms(),
+                );
+            }
             let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                 "manager.restart_stop_failed",
                 json!({"debug_port": request.debug_port, "message": message}),
@@ -5259,6 +5267,11 @@ fn spawn_weixin_connect(
     drop(runtime);
     let status = weixin_status();
     if let Ok(mut current) = status.lock() {
+        if !current.account_id.is_empty() && current.account_id != config.account_id {
+            current.processed_messages = 0;
+            current.failed_messages = 0;
+            current.recent_failures.clear();
+        }
         current.state = "starting".to_string();
         current.message = "正在启动微信连接...".to_string();
         current.account_id = config.account_id.clone();
@@ -5532,7 +5545,7 @@ pub fn save_settings(
                 &previous.codex_app_dream_skin_theme_config,
             );
             failed(
-                &format!("保存设置失败：{error}"),
+                &format!("保存设置失败：{error:#}"),
                 fallback_settings_payload(),
             )
         }
@@ -7774,6 +7787,18 @@ pub async fn refresh_script_market(force: Option<bool>) -> CommandResult<ScriptM
             failed_script_market_payload(&format!("脚本市场加载失败：{error:#}")),
         ),
     }
+}
+
+#[tauri::command]
+pub async fn list_native_installed_plugins() -> Result<Vec<Value>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        codex_plus_core::plugin_market::native_installed_plugins(
+            &codex_plus_core::codex_home::default_codex_home_dir(),
+        )
+        .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]

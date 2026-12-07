@@ -659,3 +659,25 @@ mod macos_install {
         assert_eq!(snapshot(&files), before);
     }
 }
+
+#[test]
+fn pacman_script_sets_epoch_and_pr_build_caches_with_timeout() {
+    let script =
+        std::fs::read_to_string("../../scripts/installer/linux/build-pacman.sh").unwrap();
+    assert!(script.contains("EPOCH=\"1\""), "默认应设 epoch=1 压过 AUR 旧包 1:1.2.47-2");
+    assert!(script.contains("PKGREL=\"1\""), "pkgrel 保持标准默认值 1");
+    assert!(script.contains("\"${DEPENDS[@]}\""), "系统依赖安装应覆盖全部运行时 DEPENDS");
+    assert!(script.contains("epoch=${EPOCH}"), "PKGBUILD 应写入 epoch");
+    assert!(script.contains("FULL_VER=\"${EPOCH}:${VERSION}-${PKGREL}\""));
+
+    let pr_build = std::fs::read_to_string("../../.github/workflows/pr-build.yml")
+        .unwrap()
+        .replace("\r\n", "\n");
+    let job = pr_build
+        .split_once("  linux-pacman:\n")
+        .expect("PR 构建应验证 Pacman 安装包")
+        .1;
+    assert!(job.contains("timeout-minutes:"), "Pacman 构建必须设超时上限");
+    assert!(job.contains("Swatinem/rust-cache@v2"), "Pacman 构建必须启用 Rust 缓存");
+    assert!(job.contains("shared-key: linux-pacman"), "Pacman 构建的缓存键应独立");
+}

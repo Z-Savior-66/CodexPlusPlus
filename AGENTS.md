@@ -143,8 +143,7 @@
 
 - 先在 `CHANGELOG.md` 顶部写好 `## X.Y.Z - YYYY-MM-DD` 一节（这一节原样成为 Release 说明），
   再跑 `node scripts/release.mjs X.Y.Z`（可先加 `--dry-run` 预览）：改 6 处版本号 → 提交 `release: vX.Y.Z` → 打 tag → 原子推送。
-- 推 `v*` tag 触发 `release-assets.yml`：校验版本号 → 建草稿 Release → 构建 Windows / macOS / Linux(.deb) → 上传 `SHA256SUMS.txt`、`latest.json` → Windows、macOS 齐了自动发布，只有最新版本才标 Latest。
-  Linux 不卡发布：它失败只少 .deb 这一个附件，事后补跑。
-- 不要再手动 `gh release create` / 在网页上点发布；网页发布不会触发构建。补跑某个平台用
-  `gh workflow run "Release assets" -f tag=vX.Y.Z -f platform=macos -f publish=true`（`platform` 可选 all / windows / macos / linux）。
+- 推 `v*` tag 触发 `release-assets.yml`：Windows x64 安装包与便携包齐全后，生成校验和及更新索引、自动公开发布。只有最新正式版本标 Latest。
+- 补跑草稿用 `gh workflow run "Release assets" -f tag=vX.Y.Z -f publish=true`。已有两个 Windows 包时可附加 `-f reuse_windows_assets=true`。
+- macOS、Linux 和 Windows ARM64 打包验证走 `pr-build.yml`。发布与补跑统一走 `Release assets`，以便生成更新索引。
 - 版本号文件清单在 `scripts/release-meta.mjs` 的 `VERSION_FILES`，新增带版本号的文件要登记进去。

@@ -1741,6 +1741,12 @@ fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
         return Err(UnsupportedNativeWebSearch.into());
     }
     let required = choice.and_then(Value::as_str) == Some("required");
+    let choice_search_name = choice
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .filter(|name| matches!(*name, "web_search" | "web_search_preview"))
+        .map(str::to_string);
+    let mut clear_dangling_choice = false;
     if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
         let before = tools.len();
         // 同名 function/custom 和命名空间工具由客户端执行，必须保留。
@@ -1752,6 +1758,22 @@ fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
         });
         if before != tools.len() && required && tools.is_empty() {
             return Err(UnsupportedNativeWebSearch.into());
+        }
+        // 若 tool_choice 指向被剔除的 web_search 函数，同步清除以免悬空引用（#3408）。
+        if before != tools.len() {
+            if let Some(target_name) = choice_search_name.as_deref() {
+                if !tools
+                    .iter()
+                    .any(|tool| tool.get("name").and_then(Value::as_str) == Some(target_name))
+                {
+                    clear_dangling_choice = true;
+                }
+            }
+        }
+    }
+    if clear_dangling_choice {
+        if let Some(object) = body.as_object_mut() {
+            object.remove("tool_choice");
         }
     }
     Ok(())
@@ -1765,20 +1787,24 @@ pub fn responses_to_chat_completions_with_options(
     body: Value,
     standard: bool,
 ) -> anyhow::Result<Value> {
-    responses_to_chat_completions_with_context(body, standard, false, false)
+    responses_to_chat_completions_with_context(body, standard, false, false, false)
 }
 
 /// 按真实供应商上下文转换。HY4 的 `none/high` 上限只在 OpenCode Go 上成立，
-/// 不能仅凭模型名影响其它供应商。
+/// 不能仅凭模型名影响其它供应商；Copilot 订阅的 `/chat/completions` 严格遵守标准 OpenAI
+/// 形状，不接受 `thinking` / `reasoning_content` / `strict: false` / `xhigh`（#3408）。
 pub fn responses_to_chat_completions_for_relay(
     body: Value,
     relay: &crate::settings::RelayProfile,
 ) -> anyhow::Result<Value> {
+    let is_copilot =
+        crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("copilot");
     responses_to_chat_completions_with_context(
         body,
-        relay.standard_openai_protocol,
+        relay.standard_openai_protocol || is_copilot,
         crate::gateway::opencode::is_go_relay(relay),
         upstream_needs_bare_base64_images(relay),
+        is_copilot,
     )
 }
 
@@ -1787,6 +1813,7 @@ fn responses_to_chat_completions_with_context(
     standard: bool,
     opencode_go_hy4_reasoning: bool,
     bare_base64_images: bool,
+    copilot_chat: bool,
 ) -> anyhow::Result<Value> {
     remove_unsupported_native_search(&mut body)?;
     validate_chat_attachments(&body)?;
@@ -1824,7 +1851,16 @@ fn responses_to_chat_completions_with_context(
     // 必须在 enforce_tool_call_pairing 之后：它依赖 tool 消息的连续性，
     // 而这一步会往中间插入 user 消息。
     relocate_tool_output_images(&mut messages);
-    ensure_tool_call_reasoning_content(&mut messages);
+    if copilot_chat {
+        // Copilot CAPI `/chat/completions` 是严格 OpenAI 协议，不接受 DeepSeek 的 `reasoning_content`（#3408）。
+        for message in &mut messages {
+            if let Some(object) = message.as_object_mut() {
+                object.remove("reasoning_content");
+            }
+        }
+    } else {
+        ensure_tool_call_reasoning_content(&mut messages);
+    }
     normalize_chat_messages(&mut messages);
     let model = body.get("model").and_then(Value::as_str).unwrap_or("");
     if bare_base64_images {
@@ -1867,6 +1903,20 @@ fn responses_to_chat_completions_with_context(
         standard,
         opencode_go_hy4_reasoning,
     );
+    if copilot_chat {
+        // Copilot `/chat/completions` 不支持 `max`/`xhigh`/`minimal` 等扩展 effort 值，收敛到标准三档（#3408）。
+        if let Some(effort) = result
+            .get("reasoning_effort")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            match effort.to_ascii_lowercase().as_str() {
+                "max" | "xhigh" => result["reasoning_effort"] = json!("high"),
+                "minimal" => result["reasoning_effort"] = json!("low"),
+                _ => {}
+            }
+        }
+    }
 
     let ChatToolProjection { context: tool_context, tools: converted } = chat_tool_projection(&body);
     // Codex 客户端把 tool_search 命中的 MCP 命名空间挂在历史里的 tool_search_output
@@ -1884,6 +1934,16 @@ fn responses_to_chat_completions_with_context(
         if upstream_requires_string_enums(model) {
             for tool in tools.iter_mut() {
                 coerce_enum_values_to_strings(tool);
+            }
+        }
+        if copilot_chat {
+            // Copilot 上非 OpenAI 后端（如 Gemini）会对 `function.strict: false` 严格校验报错（#3408）。
+            for tool in tools.iter_mut() {
+                if let Some(function) = tool.get_mut("function").and_then(Value::as_object_mut) {
+                    if function.get("strict").and_then(Value::as_bool) == Some(false) {
+                        function.remove("strict");
+                    }
+                }
             }
         }
         result["tools"] = json!(tools);
@@ -7033,7 +7093,25 @@ async fn upstream_request_parts(
     if !model.is_empty() {
         use crate::vision::ImageHandling;
         match crate::vision::image_handling_mode(&model, &relay.model_vlm) {
-            ImageHandling::SendAsIs => { /* 不做任何处理 */ }
+            ImageHandling::SendAsIs => {
+                // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
+                // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
+                if relay.compresses_large_images() {
+                    let mut replaced = 0;
+                    for key in &["messages", "input"] {
+                        if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
+                            replaced +=
+                                crate::image_compress::compress_image_data_urls(arr).await;
+                        }
+                    }
+                    if replaced > 0 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "protocol_proxy.image_compressed",
+                            json!({ "relayId": relay.id, "model": model, "count": replaced }),
+                        );
+                    }
+                }
+            }
             ImageHandling::Strip => {
                 for key in &["messages", "input"] {
                     if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
@@ -7152,6 +7230,15 @@ fn build_responses_upstream_request(
     // 只发往本机回环地址，外部中转站看不到这个头。
     if is_local_protocol_proxy_base_url(endpoint) {
         builder = builder.header(crate::extension_gateway::EXTENSIONS_APPLIED_HEADER, "1");
+    }
+    if crate::gateway::accounts::relay_account_kind(relay).as_deref() == Some("copilot")
+        && chat_body_contains_image_url(upstream_body)
+        && !relay
+            .custom_headers
+            .iter()
+            .any(|header| header.key.trim().eq_ignore_ascii_case("copilot-vision-request"))
+    {
+        builder = builder.header("Copilot-Vision-Request", "true");
     }
     if relay.protocol == crate::settings::RelayProtocol::AnthropicMessages {
         // 1M 上下文 / Claude Code 身份都靠 anthropic-beta 表达；用户显式配了该头就不插手。
@@ -10320,18 +10407,28 @@ fn responses_function_tool_to_chat_tool(tool: &Value) -> Option<Value> {
             }
         }
         if let Some(function) = chat_tool.get_mut("function").and_then(Value::as_object_mut) {
+            if function.get("description").is_some_and(Value::is_null) {
+                function.remove("description");
+            }
             let normalized =
                 normalize_chat_tool_parameters(function.get("parameters").unwrap_or(&json!({})));
             function.insert("parameters".to_string(), normalized);
         }
         return Some(chat_tool);
     }
+    let name = tool
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     let mut function = json!({
-        "name": tool.get("name").and_then(Value::as_str).unwrap_or(""),
-        "description": tool.get("description").cloned().unwrap_or(Value::Null),
+        "name": name,
         "parameters": normalize_chat_tool_parameters(tool.get("parameters").unwrap_or(&json!({})))
     });
-    if let Some(strict) = tool.get("strict") {
+    // 严格 Chat 上游（如 Copilot CAPI）会拒绝 `"description": null`，仅在存在非空字符串时写入（#3408）。
+    if let Some(description) = tool.get("description").and_then(Value::as_str) {
+        function["description"] = json!(description);
+    }
+    if let Some(strict) = tool.get("strict").filter(|value| !value.is_null()) {
         function["strict"] = strict.clone();
     }
     Some(json!({
@@ -10468,21 +10565,69 @@ fn normalize_chat_tool_parameters(parameters: &Value) -> Value {
         .as_object()
         .is_some_and(|object| object.len() == 1 && object.contains_key("$ref"));
     if !is_bare_ref {
-        // `type: null` 与缺失等价：严格供应商（如 deepseek）会以
-        // `got 'type: null'` 拒绝整个请求（issue #2247）。
+        // `type: null` 与缺失等价：严格供应商（如 deepseek / Copilot）会以
+        // `got 'type: null'` 或 `invalid request body` 拒绝整个请求（#2247、#3408）。
         if normalized.get("type").is_none_or(Value::is_null) {
             normalized["type"] = json!("object");
         }
-        if normalized.get("properties").is_none() {
+        if normalized.get("properties").is_none_or(Value::is_null) {
             normalized["properties"] = json!({});
         }
-        if normalized.get("required").is_none() {
+        if normalized.get("required").is_none_or(Value::is_null) {
             normalized["required"] = json!([]);
         }
     }
     let normalized = inline_ref_siblings(&normalized);
     // 必须先内联再摊平：合并分支时 $defs 已摊开才拿得到真实属性（issue #2367）。
-    flatten_top_level_combinators(normalized)
+    let mut normalized = flatten_top_level_combinators(normalized);
+    repair_array_schemas_missing_items(&mut normalized);
+    normalized
+}
+
+/// 严格 JSON Schema 校验器（Copilot / OpenAI / Gemini）要求 `type: "array"` 必须带 `items`，
+/// 且不能在 schema 节点里出现 `description: null`（#3408）。
+fn repair_array_schemas_missing_items(schema: &mut Value) {
+    match schema {
+        Value::Object(map) => {
+            if map.get("description").is_some_and(Value::is_null) {
+                map.remove("description");
+            }
+            let is_array = map
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("array"));
+            if is_array && map.get("items").is_none_or(Value::is_null) {
+                map.insert("items".to_string(), json!({}));
+            }
+            for value in map.values_mut() {
+                repair_array_schemas_missing_items(value);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                repair_array_schemas_missing_items(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 判断 Chat Completions 请求体是否包含图片内容，供 Copilot 补充 `Copilot-Vision-Request: true` 头。
+fn chat_body_contains_image_url(body: &Value) -> bool {
+    let Some(messages) = body.get("messages").and_then(Value::as_array) else {
+        return false;
+    };
+    messages.iter().any(|message| {
+        message
+            .get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    part.get("type").and_then(Value::as_str) == Some("image_url")
+                        || part.get("image_url").is_some()
+                })
+            })
+    })
 }
 
 /// JSON Schema 的顶层组合器（`oneOf` / `anyOf` / `allOf`）。
@@ -12308,13 +12453,17 @@ fn apply_chat_reasoning_options(
 
     match style {
         ChatReasoningStyle::Thinking => {
-            result["thinking"] = json!({
-                "type": if reasoning_enabled {
-                    kimi_thinking_enabled_type(model)
-                } else {
-                    "disabled"
-                }
-            });
+            // 上游不允许关闭思考时，`thinking.type = "disabled"` 会被直接 400
+            // （见 #3470）。这类模型索性整段不发，保持上游默认的恒开行为。
+            if reasoning_enabled || !thinking_cannot_be_disabled(model) {
+                result["thinking"] = json!({
+                    "type": if reasoning_enabled {
+                        kimi_thinking_enabled_type(model)
+                    } else {
+                        "disabled"
+                    }
+                });
+            }
         }
         ChatReasoningStyle::EnableThinking => {
             result["enable_thinking"] = json!(reasoning_enabled);
@@ -12363,11 +12512,28 @@ fn apply_chat_reasoning_options(
 }
 
 fn reasoning_requested(body: &Value) -> Option<bool> {
+    // Responses 的嵌套形状优先，保持既有行为。
     if let Some(effort) = body.pointer("/reasoning/effort").and_then(Value::as_str) {
         return Some(!matches!(
             effort.trim().to_ascii_lowercase().as_str(),
             "none" | "off" | "disabled"
         ));
+    }
+    // `reasoning_effort` 是 OpenAI Chat Completions 的官方扁平字段。对本进程的网关入口是
+    // 防御性冗余：`chat_inbound` 自 #3302 起就优先读扁平字段并转成嵌套形状，从网关进来的
+    // 请求到不了这里。但 `apply_chat_reasoning_options` 也可能被直接喂 Chat 形状的请求体，
+    // 那时只认嵌套形状就会把档位丢掉。
+    if let Some(value) = body.get("reasoning_effort") {
+        if let Some(effort) = value.as_str() {
+            return Some(!matches!(
+                effort.trim().to_ascii_lowercase().as_str(),
+                "none" | "off" | "disabled"
+            ));
+        }
+        // 显式 `"reasoning_effort": null` 视同没开；其余类型沿用下面的 reasoning 判据。
+        if value.is_null() {
+            return Some(false);
+        }
     }
 
     body.get("reasoning").map(|value| !value.is_null())
@@ -12413,8 +12579,11 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
     }
 
     match style {
+        // DeepSeek 只有 low / high / max 三档（Codex++ 自己的 catalog 也是这么写的）。
+        // 只把上游没有的 medium 收敛到 high；low 必须留在 low，否则选了「低」也按 high 跑。
         ChatReasoningStyle::DeepSeek => match effort.as_str() {
             "max" | "xhigh" => Some("max"),
+            "minimal" | "low" => Some("low"),
             _ => Some("high"),
         },
         ChatReasoningStyle::LowHigh => match effort.as_str() {
@@ -12455,6 +12624,16 @@ fn map_chat_reasoning_effort(effort: &str, style: ChatReasoningStyle) -> Option<
 fn is_kimi_coding_model(model: &str) -> bool {
     let model = model.to_ascii_lowercase();
     model.starts_with("k3") || model.contains("kimi-k3") || model.contains("for-coding")
+}
+
+/// 官方明确不接受关闭思考的模型：GLM-5.3 系列（含 flash/flashx）与 GLM-5.4
+/// 只接受 low/high/max，传 `thinking.type = "disabled"` 会报错；kimi-k2.7-code
+/// 同样只支持 enabled（"Only \"enabled\" is supported"）。
+fn thinking_cannot_be_disabled(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("glm-5.3")
+        || model.contains("glm-5.4")
+        || model.contains("kimi-k2.7-code")
 }
 
 fn kimi_thinking_enabled_type(model: &str) -> &'static str {
@@ -12875,6 +13054,52 @@ mod response_compatibility_tests {
             responses_to_chat_completions_with_options(request, true).unwrap()["reasoning_effort"],
             "high"
         );
+    }
+
+    #[test]
+    fn thinking_disabled_is_omitted_for_models_that_cannot_stop_thinking() {
+        // #3470：GLM-5.3 系与 GLM-5.4 只收 low/high/max，kimi-k2.7-code 只收
+        // enabled；给它们发 thinking.type=disabled 会被上游 400。
+        for model in [
+            "z-ai/glm-5.3",
+            "glm-5.3-flash",
+            "glm-5.3-flashx",
+            "z-ai/glm-5.4",
+            "moonshotai/kimi-k2.7-code",
+            "kimi-k2.7-code-highspeed",
+        ] {
+            let mut out = json!({"model": model});
+            apply_chat_reasoning_options(
+                &mut out,
+                &json!({"reasoning": {"effort": "none"}}),
+                model,
+                false,
+                false,
+            );
+            assert!(out.get("thinking").is_none(), "{model} 不该收到 disabled：{out}");
+        }
+
+        // 可以关闭思考的 Thinking 方言（GLM-5.2）保持原行为。
+        let mut out = json!({"model": "glm-5.2"});
+        apply_chat_reasoning_options(
+            &mut out,
+            &json!({"reasoning": {"effort": "none"}}),
+            "glm-5.2",
+            false,
+            false,
+        );
+        assert_eq!(out["thinking"]["type"], "disabled", "{out}");
+
+        // 开启思考时仍然写 enabled，不能因为上面的判断把开关整个吞掉。
+        let mut out = json!({"model": "glm-5.3"});
+        apply_chat_reasoning_options(
+            &mut out,
+            &json!({"reasoning": {"effort": "high"}}),
+            "glm-5.3",
+            false,
+            false,
+        );
+        assert_eq!(out["thinking"]["type"], "enabled", "{out}");
     }
 
     #[test]
@@ -15795,5 +16020,75 @@ mod callless_function_output_tests {
         let before = body.clone();
         assert_eq!(downgrade_orphan_function_calls(&mut body), 0);
         assert_eq!(body, before);
+    }
+
+    #[test]
+    fn copilot_chat_completions_omits_null_descriptions_reasoning_content_and_strict_false() {
+        let relay = crate::settings::RelayProfile {
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: "https://api.business.githubcopilot.com/chat/completions#".into(),
+            api_key: "ghu_test".into(),
+            auth_contents: json!({
+                crate::gateway::accounts::ACCOUNT_KIND_FIELD: "copilot",
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        let anthropic = json!({
+            "model": "gemini-4-carbon",
+            "max_tokens": 4096,
+            "thinking": { "type": "enabled", "budget_tokens": 4000 },
+            "output_config": { "effort": "max" },
+            "tools": [
+                {
+                    "name": "desktop_no_desc",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {
+                            "items": { "type": "array" }
+                        },
+                        "required": null
+                    }
+                }
+            ],
+            "messages": [
+                { "role": "user", "content": "hi" },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "internal" },
+                        { "type": "tool_use", "id": "call_1", "name": "desktop_no_desc", "input": null }
+                    ]
+                },
+                {
+                    "role": "user",
+                    "content": [
+                        { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" }
+                    ]
+                }
+            ]
+        });
+        let responses = crate::gateway::anthropic_inbound::anthropic_to_responses(&anthropic).unwrap();
+        let chat = responses_to_chat_completions_for_relay(responses, &relay).unwrap();
+        // 不发送非 OpenAI 的 thinking/enable_thinking/reasoning_split，且 reasoning_effort 收敛到 high。
+        assert!(chat.get("thinking").is_none());
+        assert!(chat.get("enable_thinking").is_none());
+        assert!(chat.get("reasoning_split").is_none());
+        assert_eq!(chat.get("reasoning_effort").and_then(Value::as_str), Some("high"));
+        // 工具不含 description: null 和 strict: false，null required 与缺失 items 的数组均已修复。
+        let func = &chat["tools"][0]["function"];
+        assert!(func.get("description").is_none(), "不应发出 description: null：{func}");
+        assert!(func.get("strict").is_none(), "Copilot 不应发出 strict: false：{func}");
+        assert_eq!(func["parameters"]["required"], json!([]));
+        assert_eq!(func["parameters"]["properties"]["items"]["items"], json!({}));
+        // assistant 消息不含 DeepSeek 专用 reasoning_content，且 null input 转成了 "{}"。
+        let assistant = chat["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "assistant")
+            .unwrap();
+        assert!(assistant.get("reasoning_content").is_none(), "{assistant}");
+        assert_eq!(assistant["tool_calls"][0]["function"]["arguments"], "{}");
     }
 }

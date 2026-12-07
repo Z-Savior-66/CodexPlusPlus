@@ -2,7 +2,7 @@ use super::*;
 use crate::usage_history::structured::{Index, Query, RETENTION_DAYS, index_budget::Budget};
 use chrono::{DateTime, Local};
 use rusqlite::{Connection, ErrorCode, config::DbConfig};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 
@@ -62,11 +62,11 @@ fn unknown_snapshot_version_is_not_modified() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("token.sqlite");
     let db = Connection::open(&path).unwrap();
-    db.pragma_update(None, "user_version", 2).unwrap();
+    db.pragma_update(None, "user_version", 3).unwrap();
     drop(db);
     let before = fs::read(&path).unwrap();
     let error = store::Store::open(&path).err().unwrap();
-    assert_eq!(error.to_string(), "unsupported Token snapshot version 2");
+    assert_eq!(error.to_string(), "unsupported Token snapshot version 3");
     assert_eq!(fs::read(&path).unwrap(), before);
 }
 
@@ -82,7 +82,7 @@ fn unknown_wal_version_does_not_checkpoint_unmerged_data_on_open() {
     db.execute_batch(
         "CREATE TABLE future (entry TEXT);
          INSERT INTO future VALUES ('uncheckpointed');
-         PRAGMA user_version = 2;",
+         PRAGMA user_version = 3;",
     )
     .unwrap();
     drop(db);
@@ -91,7 +91,7 @@ fn unknown_wal_version_does_not_checkpoint_unmerged_data_on_open() {
     let wal_before = fs::read(&wal).unwrap();
     assert!(wal_before.len() > 32);
     let error = store::Store::open(&path).err().unwrap();
-    assert_eq!(error.to_string(), "unsupported Token snapshot version 2");
+    assert_eq!(error.to_string(), "unsupported Token snapshot version 3");
     assert_eq!(fs::read(&path).unwrap(), main_before);
     assert_eq!(fs::read(&wal).unwrap(), wal_before);
 }
@@ -166,6 +166,247 @@ fn additive_payload_fields_do_not_change_counts_or_pending_evidence() {
 }
 
 #[test]
+fn v1_migration_preserves_source_positions_and_token_columns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap().join("rollout.jsonl");
+    fs::write(&path, source_rows().concat()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut state = FileState::default();
+    assert!(
+        state
+            .read_with_budget(&path, cutoff, &mut Budget::new(std::iter::empty()))
+            .unwrap()
+    );
+    let db_path = dir.path().join("tokens.sqlite");
+    let mut store = store::Store::open(&db_path).unwrap();
+    let revision = store.save(b"rollout", None, &state).unwrap();
+    // 还原 #3320 的正式接入前表结构，保留原始 v1 载荷和断点。
+    store
+        .db
+        .execute_batch("DROP INDEX token_observation_days;")
+        .unwrap();
+    for column in [
+        "day",
+        "model",
+        "provider",
+        "provider_source",
+        "role",
+        "input_tokens",
+        "cached_input_tokens",
+        "output_tokens",
+        "total_tokens",
+        "reasoning_output_tokens",
+        "cached_known",
+        "count_uncertain",
+        "count_incomplete",
+        "count_pending",
+        "rollout_ordinal",
+    ] {
+        store
+            .db
+            .execute(
+                &format!("ALTER TABLE token_observations DROP COLUMN {column}"),
+                [],
+            )
+            .unwrap();
+    }
+    store.db.pragma_update(None, "user_version", 1).unwrap();
+    drop(store);
+
+    let store = store::Store::open(&db_path).unwrap();
+    assert_eq!(
+        store
+            .db
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    let (restored_revision, checkpoint) = store.checkpoint(b"rollout").unwrap().unwrap();
+    assert_eq!(restored_revision, revision);
+    assert_eq!(checkpoint.offset, state.offset);
+    assert!(store.observations(b"rollout").unwrap() == state.events);
+    let mut stmt = store
+        .db
+        .prepare(
+            "SELECT day, model, provider, input_tokens, cached_input_tokens, output_tokens,
+                total_tokens, reasoning_output_tokens, cached_known FROM token_observations
+         ORDER BY position",
+        )
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    for event in &state.events {
+        let row = rows.next().unwrap().unwrap();
+        assert_eq!(row.get::<_, String>(0).unwrap(), event.date.to_string());
+        assert_eq!(row.get::<_, String>(1).unwrap(), event.model);
+        assert_eq!(row.get::<_, String>(2).unwrap(), event.provider);
+        assert_eq!(row.get::<_, u64>(3).unwrap(), event.delta.input_tokens);
+        assert_eq!(
+            row.get::<_, u64>(4).unwrap(),
+            event.delta.cached_input_tokens
+        );
+        assert_eq!(row.get::<_, u64>(5).unwrap(), event.delta.output_tokens);
+        assert_eq!(row.get::<_, u64>(6).unwrap(), event.delta.total_tokens);
+        assert_eq!(
+            row.get::<_, Option<u64>>(7).unwrap(),
+            event.delta.reasoning_output_tokens
+        );
+        assert_eq!(row.get::<_, bool>(8).unwrap(), event.delta.cached_known);
+    }
+    assert!(rows.next().unwrap().is_none());
+}
+
+#[test]
+fn optional_runtime_matches_legacy_at_the_same_cutoff_after_reopen_and_source_changes() {
+    use crate::usage_history::structured::Snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let sessions = root.join("sessions");
+    let archives = root.join("archived_sessions");
+    fs::create_dir(&sessions).unwrap();
+    fs::create_dir(&archives).unwrap();
+    let settings = root.join("settings.json");
+    let log = root.join("request-log.jsonl");
+    fs::write(
+        &settings,
+        r#"{"usageHistoryEnabled":true,"relayProfiles":[]}"#,
+    )
+    .unwrap();
+    let today = Local::now().date_naive();
+    let early = (today - chrono::Days::new(2)).to_string();
+    let late = (today - chrono::Days::new(1)).to_string();
+    let source = sessions.join("rollout-a.jsonl");
+    let mut rows = source_rows_on(today - chrono::Days::new(2));
+    for (ordinal, count) in [(2, 1), (4, 2), (5, 2), (7, 3), (8, 4)] {
+        let known = ordinal != 7;
+        let usage = |n| {
+            let mut usage = json!({
+                "input_tokens":100*n,"output_tokens":10*n,"reasoning_output_tokens":2*n
+            });
+            if known {
+                usage["cached_input_tokens"] = json!(20 * n);
+            }
+            usage
+        };
+        let date = if ordinal == 2 { &early } else { &late };
+        rows[ordinal] = format!(
+            "{}\n",
+            json!({
+                "type":"event_msg","timestamp":format!("{date}T12:{ordinal:02}:00Z"),
+                "ordinal":ordinal,"payload":{"type":"token_count","info":{
+                    "total_token_usage":usage(count),"last_token_usage":usage(1)
+                }}
+            })
+        )
+        .into_bytes();
+    }
+    for ordinal in [3, 6] {
+        let mut row: serde_json::Value = serde_json::from_slice(&rows[ordinal]).unwrap();
+        row["timestamp"] = json!(format!("{late}T12:{ordinal:02}:00Z"));
+        row["payload"]["model"] = json!("model-b");
+        rows[ordinal] = format!("{row}\n").into_bytes();
+    }
+    let at = DateTime::parse_from_rfc3339(&format!("{early}T12:02:00Z"))
+        .unwrap()
+        .timestamp_millis();
+    fs::write(&log, format!("{}\n", json!({
+        "id":"fixture-request","threadId":SESSION,"model":"model-a","upstreamModel":"model-a",
+        "relayId":"supplier-a","relayName":"Supplier A","success":true,"state":"success",
+        "statusCode":200,"timestampMs":at-10,"startedAtMs":at-100,"attempts":1,"autoRetries":0,
+        "usage":{"inputTokens":100,"cachedTokens":20,"outputTokens":10}
+    }))).unwrap();
+    let make_index = |persistent| Index {
+        use_token_snapshot: persistent,
+        settings_path: Some(settings.clone()),
+        storage_dir: Some(root.join(if persistent { "sqlite" } else { "legacy" })),
+        ..Index::default()
+    };
+    let mut legacy = make_index(false);
+    let mut persistent = make_index(true);
+    let query = Query::parse(&json!({"period":"all","includeSessionCursors":true}), today).unwrap();
+    let reconcile = |legacy: &mut Index, persistent: &mut Index| -> Snapshot {
+        let expected = legacy.update_with_request_log(&root, &log);
+        let actual = persistent.update_with_request_log(&root, &log);
+        assert!(actual.token_reader);
+        assert!(actual.token_snapshot_error.is_none());
+        assert_eq!(actual.errors, expected.errors);
+        assert_eq!(actual.issues, expected.issues);
+        assert_eq!(actual.events.len(), expected.events.len());
+        assert!(actual.events == expected.events);
+        for bounds in [
+            None,
+            Some((at, at + chrono::Duration::days(1).num_milliseconds())),
+        ] {
+            let gold = expected.response_page(&query, false, 1, None, bounds);
+            let observed = actual.response_page(&query, false, 1, None, bounds);
+            for key in [
+                "days",
+                "complete",
+                "sessionCursors",
+                "sessionInfo",
+                "sessionAliases",
+            ] {
+                assert_eq!(observed[key], gold[key], "{key}");
+            }
+            assert_eq!(
+                actual.scoped_usage(SESSION, &query, bounds),
+                expected.scoped_usage(SESSION, &query, bounds)
+            );
+        }
+        actual
+    };
+
+    fs::write(&source, rows[..3].concat()).unwrap();
+    let prefix = reconcile(&mut legacy, &mut persistent);
+    assert_eq!(prefix.events.len(), 1);
+    assert_eq!(prefix.events[0].provider, "supplier-a");
+    OpenOptions::new()
+        .append(true)
+        .open(&source)
+        .unwrap()
+        .write_all(&rows[3..].concat())
+        .unwrap();
+    let appended = reconcile(&mut legacy, &mut persistent);
+    assert_eq!(
+        appended
+            .events
+            .iter()
+            .filter(|event| event.delta.total_tokens > 0)
+            .count(),
+        4
+    );
+    // 两份相同来源以及压缩归档都不能增加用量。
+    let compressed = archives.join("rollout-a.jsonl.zst");
+    fs::write(
+        &compressed,
+        zstd::bulk::compress(&rows.concat(), 1).unwrap(),
+    )
+    .unwrap();
+    reconcile(&mut legacy, &mut persistent);
+    fs::rename(&source, root.join("previous-rollout.jsonl")).unwrap();
+    reconcile(&mut legacy, &mut persistent);
+
+    persistent = make_index(true);
+    let warm = reconcile(&mut legacy, &mut persistent);
+    assert_eq!(warm.bytes_read, 0);
+    assert!(warm.events == appended.events);
+
+    // 实际源替换仍以新文件身份重新建立计数，而不是保留旧观察。
+    let new_session = "00000000-0000-4000-8000-000000000011";
+    fs::rename(&compressed, root.join("previous-rollout.jsonl.zst")).unwrap();
+    let replacement = String::from_utf8(rows[..3].concat())
+        .unwrap()
+        .replace(SESSION, new_session);
+    fs::write(
+        &compressed,
+        zstd::bulk::compress(replacement.as_bytes(), 1).unwrap(),
+    )
+    .unwrap();
+    let replaced = reconcile(&mut legacy, &mut persistent);
+    assert_eq!(replaced.events.len(), 1);
+    assert_eq!(replaced.events[0].session, new_session);
+}
+
+#[test]
 #[ignore = "requires a generated synthetic session directory"]
 fn synthetic_token_snapshot_baseline() {
     let source =
@@ -176,16 +417,19 @@ fn synthetic_token_snapshot_baseline() {
         .collect::<Vec<_>>();
     paths.sort_unstable();
     assert!(!paths.is_empty());
+    let events_per_session: usize =
+        std::env::var("CODEX_USAGE_TOKEN_FIXTURE_EVENTS").map_or(1, |value| value.parse().unwrap());
     let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("token.sqlite");
     let scan_started = std::time::Instant::now();
     let mut store = store::Store::open(&path).unwrap();
+    let expected_count = (paths.len() * events_per_session) as u64;
     for source in &paths {
         let mut state = FileState::default();
         let mut budget = Budget::new(std::iter::empty());
         assert!(state.read_with_budget(source, cutoff, &mut budget).unwrap());
-        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events.len(), events_per_session);
         store
             .save(source.file_name().unwrap().as_encoded_bytes(), None, &state)
             .unwrap();
@@ -198,29 +442,38 @@ fn synthetic_token_snapshot_baseline() {
     let read_started = std::time::Instant::now();
     let store = store::Store::open(&path).unwrap();
     let mut totals = [0_u64; 4];
+    let mut restored_count = 0_u64;
     for source in &paths {
         let key = source.file_name().unwrap().as_encoded_bytes();
         let (_, checkpoint) = store.checkpoint(key).unwrap().unwrap();
         assert_eq!(checkpoint.offset, fs::metadata(source).unwrap().len());
         let rows = store.observations(key).unwrap();
-        assert_eq!(rows.len(), 1);
-        let usage = rows[0].delta;
-        for (total, value) in totals.iter_mut().zip([
-            usage.input_tokens,
-            usage.cached_input_tokens,
-            usage.output_tokens,
-            usage.total_tokens,
-        ]) {
-            *total += value;
+        restored_count += rows.len() as u64;
+        for event in rows {
+            let usage = event.delta;
+            for (total, value) in totals.iter_mut().zip([
+                usage.input_tokens,
+                usage.cached_input_tokens,
+                usage.output_tokens,
+                usage.total_tokens,
+            ]) {
+                *total += value;
+            }
         }
     }
     let sessions = paths.len() as u64;
     assert_eq!(
         totals,
-        [10 * sessions, 4 * sessions, 2 * sessions, 12 * sessions]
+        [
+            10 * expected_count,
+            4 * expected_count,
+            2 * expected_count,
+            12 * expected_count
+        ]
     );
+    assert_eq!(restored_count, expected_count);
     println!(
-        "{sessions} sessions: totals={totals:?}, scan/save={scan:?}, reopen/read={:?}, sqlite_bytes={}, wal_bytes={wal_bytes}",
+        "{sessions} sessions, {restored_count} observations: totals={totals:?}, scan/save={scan:?}, reopen/read={:?}, sqlite_bytes={}, wal_bytes={wal_bytes}",
         read_started.elapsed(),
         fs::metadata(path).unwrap().len(),
     );
@@ -327,6 +580,137 @@ fn checkpoint_does_not_treat_an_unread_suffix_as_end_of_an_unchanged_file() {
             .unwrap()
     );
     assert_eq!(resumed.events.len(), 4);
+}
+
+#[test]
+fn long_rollout_rows_keep_receipt_and_counts_across_checkpoint_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(dir.path()).unwrap();
+    let cutoff = NaiveDate::from_ymd_opt(2026, 1, 1).unwrap();
+    let mut rows = source_rows();
+    rows.truncate(3);
+    let timestamp = "2026-01-02T12:02:00Z";
+    let response_id = "response-".repeat(1_200);
+    let usage = json!({
+        "input_tokens": 53, "cached_input_tokens": 40, "cache_write_input_tokens": 3,
+        "output_tokens": 5, "reasoning_output_tokens": 2, "total_tokens": 58,
+    });
+    rows[2] = format!(
+        "{}\n",
+        json!({"type":"token_usage_record","timestamp":timestamp,"ordinal":2,"payload":{
+            "thread_id":SESSION,"turn_id":"first","response_id":response_id,
+            "usage":usage,"thread_token_usage":usage,
+        }})
+    )
+    .into_bytes();
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"response_item","ordinal":3,"timestamp":timestamp,"payload":{
+            "type":"function_call_output","call_id":"untracked","output":"short",
+        }})
+    ).into_bytes());
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"event_msg","timestamp":timestamp,"ordinal":4,"payload":{
+            "type":"token_count","info":null,"rate_limits":{},
+        }})
+    ).into_bytes());
+    rows.push(format!(
+        "{}\n",
+        json!({"type":"event_msg","timestamp":"2026-01-02T12:02:01Z","ordinal":5,"payload":{
+            "type":"token_count","info":{"total_token_usage":usage,"last_token_usage":usage},
+        }})
+    ).into_bytes());
+    let control = dir.join("control.jsonl");
+    fs::write(&control, rows.concat()).unwrap();
+    let mut expected = FileState::default();
+    assert!(
+        expected
+            .read_with_budget(&control, cutoff, &mut Budget::new(std::iter::empty()))
+            .unwrap()
+    );
+    let [event] = expected.events.as_slice() else {
+        panic!("expected one native count");
+    };
+    let receipt = event.native_response_id.as_ref().unwrap();
+    assert_eq!(&*receipt.id, response_id);
+    assert!(receipt.full_counts);
+
+    // Fixed fixture sizes, independent of the reader's limits.
+    let body = "x".repeat(9 * 1024 * 1024);
+    let dense = vec![(); 250_000];
+    let mut header = serde_json::from_slice::<Value>(&rows[1]).unwrap();
+    header["payload"]["irrelevant"] = json!(dense);
+    rows[1] = format!("{header}\n").into_bytes();
+    let mut output: Value = serde_json::from_slice(&rows[3]).unwrap();
+    output["payload"]["output"] = json!(body);
+    rows[3] = format!("{output}\n").into_bytes();
+    let mut rates: Value = serde_json::from_slice(&rows[4]).unwrap();
+    rates["payload"]["rate_limits"]["irrelevant"] = header["payload"]["irrelevant"].clone();
+    rows[4] = format!("{rates}\n").into_bytes();
+    let mut counter: Value = serde_json::from_slice(&rows[5]).unwrap();
+    counter["payload"]["info"]["irrelevant"] = header["payload"]["irrelevant"].take();
+    rows[5] = format!("{counter}\n").into_bytes();
+    let prefix: usize = rows[..3].iter().map(Vec::len).sum();
+    let counter_start = prefix + rows[3].len() + rows[4].len();
+    let mut expected = expected.events.pop().unwrap();
+    expected.source_end = (counter_start + rows[5].len()) as u64;
+    expected.rollout_position = Some((5, counter_start as u64, expected.source_end));
+    let text = rows.concat();
+
+    for compressed in [false, true] {
+        let path = dir.join(if compressed {
+            "long.jsonl.zst"
+        } else {
+            "long.jsonl"
+        });
+        if compressed {
+            fs::write(&path, zstd::bulk::compress(&text, 1).unwrap()).unwrap();
+        } else {
+            fs::write(&path, &text).unwrap();
+        }
+        let db = path.with_extension("sqlite");
+        let mut state = FileState::default();
+        let mut budget = Budget::new(std::iter::empty()).token_only();
+        budget.read_left = prefix as u64 + 2 * 1024 * 1024;
+        assert!(!state.read_with_budget(&path, cutoff, &mut budget).unwrap());
+        assert_eq!(Checkpoint::capture(&state).0, prefix as u64);
+        let revision = store::Store::open(&db)
+            .unwrap()
+            .save(b"long", None, &state)
+            .unwrap();
+        drop(state);
+        let mut store = store::Store::open(&db).unwrap();
+        let (saved, mut state) = store.checkpoint(b"long").unwrap().unwrap();
+        assert_eq!(saved, revision);
+        let mut finished = false;
+        for _ in 0..12 {
+            if state
+                .read_with_budget(
+                    &path,
+                    cutoff,
+                    &mut Budget::new(std::iter::empty()).token_only(),
+                )
+                .unwrap()
+            {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "compressed={compressed}");
+        assert_eq!(state.issues, 0);
+        assert!(!state.rollout_out_of_order);
+        store.save(b"long", Some(revision), &state).unwrap();
+        drop(store);
+        let events = store::Store::open(&db)
+            .unwrap()
+            .observations(b"long")
+            .unwrap();
+        assert!(
+            events == [expected.clone()],
+            "compressed={compressed}: usage or receipt changed"
+        );
+    }
 }
 
 #[test]

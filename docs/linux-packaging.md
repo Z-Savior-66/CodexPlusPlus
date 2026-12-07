@@ -50,7 +50,7 @@ ldd /usr/bin/codex-plus-plus
 ```
 
 The package contains exactly one executable, `/usr/bin/codex-plus-plus`.
-The PR build workflow verifies Linux release compilation and `.deb` package generation via the `linux-deb` job in `.github/workflows/pr-build.yml`.
+The PR build workflow verifies Linux release compilation and `.deb` package generation via the `linux-deb` job in `.github/workflows/pr-build.yml`; the `linux-pacman` job there verifies the Arch package when the workflow is dispatched manually.
 
 The CI build and package installation check is not a substitute for a manual GUI launch
 test in a real desktop session.
@@ -65,13 +65,13 @@ the same artifacts as the `.deb`:
 bash scripts/installer/linux/build-pacman.sh --deps-only
 
 # 构建前端 + release 二进制，并用 makepkg 打包
-bash scripts/installer/linux/build-pacman.sh [VERSION] [--pkgrel N]
+bash scripts/installer/linux/build-pacman.sh [VERSION] [--epoch N] [--pkgrel N]
 
 # 只打包：复用已有的前端产物和 target/release/codex-plus-plus
 bash scripts/installer/linux/build-pacman.sh --package-only
 ```
 
-The output is `dist/linux/codex-plus-plus-<pkgver>-<pkgrel>-<arch>.pkg.tar.zst`:
+The output is `dist/linux/codex-plus-plus-<epoch>:<pkgver>-<pkgrel>-<arch>.pkg.tar.zst` (default `epoch=1`, `pkgrel=1`, matching or superseding the outdated AUR `1:1.2.47-2` package under `vercmp` so `yay`/`paru` will not downgrade it):
 
 ```bash
 sudo pacman -U dist/linux/codex-plus-plus-*.pkg.tar.zst
@@ -84,7 +84,7 @@ Like the `.deb` script, it reads the default version from
 directory does not matter) and accepts an explicitly supplied version. Arch's
 `pkgver` may not contain `-`, `:`, `/` or whitespace, so a version such as
 `2.9.0-beta.1` is packaged as `2.9.0_beta.1` and the script warns about the rewrite.
-`--pkgrel N` overrides the package revision (default `1`).
+`--epoch N` overrides the package epoch (default `1`) and `--pkgrel N` overrides the package revision (default `1`).
 
 The package ships the same layout as the `.deb`: `/usr/bin/codex-plus-plus`, the
 frontend build under `/usr/lib/codex-plus-plus/dist`, the desktop entry
@@ -101,5 +101,7 @@ one executable, plus the desktop entry, icon and frontend entry point) and runs
 `ldd` on the unpacked binary, failing if any library is `not found`. It does not
 install the package itself; installation stays an explicit `pacman -U` step.
 
-The `linux-deb` CI jobs only produce the `.deb`; pacman packaging is built locally
-on an Arch-based machine with `makepkg`.
+在 GitHub Actions 手动运行 `pr-build.yml`，可下载 `linux-pacman` 生成的
+`CodexPlusPlus-<版本>-linux-x86_64.pkg.tar.zst` 构建产物。该任务在 Arch Linux
+容器中以普通用户运行同一个 `build-pacman.sh`。本仓库的正式 Release 仅提供
+Windows x64 安装包和便携包。
