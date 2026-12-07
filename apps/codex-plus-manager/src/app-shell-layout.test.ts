@@ -459,7 +459,7 @@ test("首页：状态、精选推荐、其他赞助商、常用入口；广告�
   assert.match(home, /const heroes = topAds;/);
   assert.match(home, /const rest = adPool\.filter\(\(ad\) => ad\.type === "sponsor"\);/);
   assert.match(home, /data-single=\{heroes\.length === 1 \|\| undefined\}/);
-  assert.match(home, /gridTemplateColumns: `repeat\(\$\{heroes\.length\}, minmax\(0, 1fr\)\)`/);
+  assert.match(home, /"--hero-cols": heroes\.length/);
   assert.match(home, /\{rest\.map\(\(ad\) => \(/);
   assert.doesNotMatch(home, /showAllAds|rest\.slice\(0, 3\)/);
   assert.match(home, /!topIdentities\.has\(adIdentity\(ad\)\)/);
@@ -534,7 +534,7 @@ test("Codex 被网关接管时隐藏旧版供应商功能；总开关关闭时�
   assert.doesNotMatch(screen, /actions=\{takenOverByGateway \? null : \(/);
   // 总开关收进页面底部「高级」；关闭时页面顶部一条提示带「打开配置切换」。
   // 被网关接管时整个「高级」不显示；只有总开关被关掉时才显示，好把它重新打开。
-  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?className="switch-row compact relay-master-switch/);
+  assert.match(screen, /\{takenOverByGateway && normalized\.relayProfilesEnabled \? null : \(\r?\n\s*<>[\s\S]*?<Switch[\s\S]*?label=\{t\("启用供应商配置切换"\)\}/);
   assert.match(screen, /onClick=\{\(\) => void saveRelaySettings\(\{ \.\.\.normalized, relayProfilesEnabled: true \}\)\}/);
   // 加进来的供应商两种方式都能用（直连供应商以引用的方式就在共享供应商里），按钮不再分「添加直连供应商」。
   assert.match(screen, /onClick=\{openCatalog\}[^>]*>\s*<Plus \/>\s*\{t\("添加供应商"\)\}/);
@@ -687,9 +687,9 @@ test("启动引导是挂在应用顶层的两步向导，进度卡投到侧栏�
   assert.match(settingsScreen, /onClick=\{onOpenSetup\}/);
   assert.match(settingsScreen, /onClick=\{onOpenTour\}/);
   // 设置页里点「重新打开引导」：换 key 让向导从第一步开始，并退出设置模式（进度卡在主侧栏里）。
-  assert.match(app, /onOpenSetup=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*setSetupRun\(\(run\) => run \+ 1\);\n\s*setSetupOpen\(true\);\n\s*setWizardOpen\(true\);\n\s*void navigate\(lastMainRoute\.current\);/);
+  assert.match(app, /onOpenSetup=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*setSetupRun\(\(run\) => run \+ 1\);\n\s*setSetupOpen\(true\);\n\s*setWizardOpen\(true\);\n\s*void navigate\(safeReturnRoute\(lastMainRoute\.current, hiddenSidebarAgents\)\);/);
   // 点「开始导览」：先回到进设置前的页面（导览高亮的入口在主侧栏里）。
-  assert.match(app, /onOpenTour=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*void navigate\(lastMainRoute\.current\);\n\s*setTourOpen\(true\);/);
+  assert.match(app, /onOpenTour=\{\(\) => \{\n(?:\s*\/\/[^\n]*\n)*\s*void navigate\(safeReturnRoute\(lastMainRoute\.current, hiddenSidebarAgents\)\);\n\s*setTourOpen\(true\);/);
   const model = readSource("./onboarding-model.ts");
   const sidebar = functionSource("AppSidebar");
   for (const match of model.matchAll(/target: "([^"]+)"/g)) {

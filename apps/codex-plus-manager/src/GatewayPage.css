@@ -79,6 +79,7 @@
 
 .gw-alert {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin: 0;
@@ -92,6 +93,15 @@
 .gw-alert svg {
   flex-shrink: 0;
   color: var(--gw-warn);
+}
+
+.gw-alert-action {
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.gw-inline-error {
+  color: var(--gw-err);
 }
 
 /* 卡片：整块圆角，行与行之间细线分隔。 */
@@ -175,11 +185,16 @@
 
 .gw-empty {
   display: grid;
+  justify-items: center;
   gap: 4px;
   padding: 22px 18px;
   color: var(--gw-mute);
   font-size: 12.5px;
   text-align: center;
+}
+
+.gw-empty > button {
+  margin-top: 8px;
 }
 
 .gw-empty strong {
@@ -466,18 +481,19 @@
 
 .gw-avatar-stack {
   display: flex;
+  gap: 4px;
 }
 
 .gw-avatar-stack .gw-avatar {
   width: 28px;
   height: 28px;
-  border: 2px solid var(--gw-card);
+  border: 1px solid hsl(var(--border));
   border-radius: 50%;
   font-size: 10px;
 }
 
 .gw-avatar-stack .gw-avatar + .gw-avatar {
-  margin-left: -8px;
+  margin-left: 0;
 }
 
 /* —— 网关 —— */
@@ -1379,6 +1395,11 @@
 .gw-chart {
   position: relative;
 }
+.gw-chart-time-range { display: flex; flex-wrap: wrap; gap: 8px 18px; padding-top: 12px; }
+.gw-chart-time-range label { display: flex; align-items: center; gap: 8px; flex: 1 1 220px; min-width: 0; color: var(--gw-mute); font-size: 12px; }
+.gw-chart-time-range label span { min-width: 52px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.gw-chart-time-range label.gw-chart-time-end span { text-align: right; }
+.gw-chart-time-range input { flex: 1; min-width: 0; cursor: ew-resize; accent-color: var(--gw-accent); }
 
 .gw-chart-axis {
   position: relative;
@@ -2051,7 +2072,7 @@ span.gw-avatar[data-size] {
 }
 
 .gw-portal .gw-mp-star[data-on="true"] {
-  color: #e0a100;
+  color: var(--gw-warn);
 }
 
 .gw-portal .gw-mp-star[data-on="true"] svg {
@@ -2838,8 +2859,10 @@ body.gw-sorting * {
 }
 
 .shell .gw-usage-agent {
+  flex: none;
   width: 20px;
   height: 20px;
+  color: var(--gw-ink);
 }
 
 .shell .gw-usage-share {
@@ -4164,3 +4187,6 @@ body:has(.gw-modal-backdrop) .app-select-menu-portal {
 .gw-portal .pcd-settings {
   padding-left: 56px;
 }
+
+.gw-chart-plot[data-pannable] { touch-action: pan-y; cursor: grab; }
+.gw-chart-plot[data-pannable]:active { cursor: grabbing; }

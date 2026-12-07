@@ -21,6 +21,8 @@ import {
   CheckCircle2,
   ChevronDown,
   Download,
+  Eye,
+  EyeOff,
   GripVertical,
   Info,
   FileCode2,
@@ -1647,6 +1649,8 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const [shownApiKeyIds, setShownApiKeyIds] = useState<Record<string, boolean>>({});
+  const [showVlmApiKey, setShowVlmApiKey] = useState(false);
   const applyPickedModels = (models: string[]) => {
     const keep = new Set(models);
     const kept = modelWindowRows
@@ -1802,9 +1806,19 @@ function RelayProfileEditor({
                             onChange={(event) => updateApiKeys(normalizedApiKeys.apiKeys.map((key) =>
                               key.id === entry.id ? { ...key, apiKey: event.currentTarget.value } : key))}
                             placeholder="sk-..."
-                            type="password"
+                            type={shownApiKeyIds[entry.id] ? "text" : "password"}
                             value={entry.apiKey}
                           />
+                          <button
+                            aria-label={shownApiKeyIds[entry.id] ? t("隐藏 API Key") : t("显示 API Key")}
+                            aria-pressed={Boolean(shownApiKeyIds[entry.id])}
+                            className="pf-icon"
+                            onClick={() => setShownApiKeyIds((previous) => ({ ...previous, [entry.id]: !previous[entry.id] }))}
+                            title={shownApiKeyIds[entry.id] ? t("隐藏 API Key") : t("显示 API Key")}
+                            type="button"
+                          >
+                            {shownApiKeyIds[entry.id] ? <EyeOff /> : <Eye />}
+                          </button>
                           {apiKeyPreview(entry.apiKey) ? (
                             <span className="relay-key-preview" title={t("Key 首尾预览")}>
                               {apiKeyPreview(entry.apiKey)}
@@ -1962,7 +1976,15 @@ function RelayProfileEditor({
                 <button
                   className="pf-action"
                   disabled={!modelWindowRows.some((row) => row.model.trim())}
-                  onClick={() => setModelWindowRows([])}
+                  onClick={() => {
+                    void appConfirm(t("清空后将移除所有已添加的模型及其窗口配置，保存后生效。确认清空吗？"), {
+                      title: t("清空模型列表"),
+                      confirmText: t("清空"),
+                      danger: true,
+                    }).then((ok) => {
+                      if (ok) setModelWindowRows([]);
+                    });
+                  }}
                   title={t("清空模型")}
                   type="button"
                 >
@@ -2431,6 +2453,7 @@ function RelayProfileEditor({
                           placeholder={t("例：gpt-5.6-luna")}
                         />
                         <AppSelect
+                          ariaLabel={t("目标供应商")}
                           value={route.targetRelayId}
                           onChange={(targetRelayId) => updateModelRoute(index, { targetRelayId })}
                           options={[
@@ -2467,16 +2490,29 @@ function RelayProfileEditor({
               <section className="pf-section relay-vlm-section">
                 <h4>{t("Vision Analysis Provider")}</h4>
                 <div className="relay-three-col">
-                  <label className="pf-field">
+                  <div className="pf-field">
                     <span>{t("VLM API Key")}</span>
-                    <Input
-                      className="pf-mono"
-                      onChange={(event) => updateDraft({ vlmApiKey: event.currentTarget.value })}
-                      placeholder="sk-..."
-                      type="password"
-                      value={profile.vlmApiKey}
-                    />
-                  </label>
+                    <div className="pf-key">
+                      <Input
+                        aria-label={t("VLM API Key")}
+                        className="pf-mono"
+                        onChange={(event) => updateDraft({ vlmApiKey: event.currentTarget.value })}
+                        placeholder="sk-..."
+                        type={showVlmApiKey ? "text" : "password"}
+                        value={profile.vlmApiKey}
+                      />
+                      <button
+                        aria-label={showVlmApiKey ? t("隐藏 VLM API Key") : t("显示 VLM API Key")}
+                        aria-pressed={showVlmApiKey}
+                        className="pf-icon"
+                        onClick={() => setShowVlmApiKey((value) => !value)}
+                        title={showVlmApiKey ? t("隐藏 VLM API Key") : t("显示 VLM API Key")}
+                        type="button"
+                      >
+                        {showVlmApiKey ? <EyeOff /> : <Eye />}
+                      </button>
+                    </div>
+                  </div>
                   <label className="pf-field">
                     <span>{t("VLM Model")}</span>
                     <Input
@@ -2525,6 +2561,7 @@ function RelayProfileEditor({
               <div className="pf-field relay-field-session-provider">
                 <span>{t("Codex 会话身份")}</span>
                 <AppSelect
+                  ariaLabel={t("Codex 会话身份")}
                   onChange={(value) => updateDraft({ sessionProvider: value })}
                   options={[
                     { value: "custom", label: t("Custom（默认）") },
@@ -2553,6 +2590,7 @@ function RelayProfileEditor({
               <div className="pf-field relay-field-multi-agent">
                 <span>{t("Multi Agent 协议")}</span>
                 <AppSelect
+                  ariaLabel={t("Multi Agent 协议")}
                   onChange={(value) => updateDraft({ multiAgent: value === "v1" || value === "v2" ? value : "" })}
                   options={[
                     { value: "auto", label: t("自动（推荐）") },
@@ -2673,7 +2711,7 @@ function RelayProfileEditor({
                   />
                   <span>
                     <strong>{t("搜索历史压缩兼容（实验）")}</strong>
-                    <small>response protection is unavailable</small>
+                    <small>{t("当上游压缩包含联网搜索记录的对话时报错「response protection is unavailable」，开启此项由本地代理兼容改写历史记录（仅 Responses API）。")}</small>
                   </span>
                   <ToggleVisual />
                 </label>
@@ -3345,33 +3383,40 @@ function AggregateRelayProfileEditor({
 
 function SyncedTextarea({
   value,
+  displayValue,
   onValueChange,
   className,
+  readOnly = false,
 }: {
   value: string;
+  displayValue?: string;
   onValueChange: (value: string) => void;
   className?: string;
+  readOnly?: boolean;
 }) {
-  const [localValue, setLocalValue] = useState(value);
+  const shown = displayValue ?? value;
+  const [localValue, setLocalValue] = useState(shown);
   const isFocusedRef = useRef(false);
-  const latestExternalValueRef = useRef(value);
+  const latestExternalValueRef = useRef(shown);
 
   useEffect(() => {
-    latestExternalValueRef.current = value;
-    if (!isFocusedRef.current) {
-      setLocalValue(value);
+    latestExternalValueRef.current = shown;
+    if (!isFocusedRef.current || readOnly) {
+      setLocalValue(shown);
     }
-  }, [value]);
+  }, [shown, readOnly]);
 
   return (
     <Textarea
       className={className}
+      readOnly={readOnly}
       value={localValue}
       onBlur={() => {
         isFocusedRef.current = false;
         setLocalValue(latestExternalValueRef.current);
       }}
       onChange={(event) => {
+        if (readOnly) return;
         const next = event.currentTarget.value;
         setLocalValue(next);
         onValueChange(next);
@@ -3382,6 +3427,32 @@ function SyncedTextarea({
       spellCheck={false}
     />
   );
+}
+
+/** 预览 config.toml / auth.json 时默认掩码凭据值，避免切到「配置预览」或截屏时直接暴露明文密钥。 */
+function maskPreviewSecretValue(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("...") || /^•+$/.test(trimmed)) return raw;
+  const bearer = /^(\s*Bearer\s+)(.+)$/i.exec(raw);
+  if (bearer) return `${bearer[1]}${maskPreviewSecretValue(bearer[2])}`;
+  if (trimmed.length >= 12) return `${trimmed.slice(0, 6)}...${trimmed.slice(-4)}`;
+  if (trimmed.length >= 5) return `${trimmed.slice(0, 2)}...${trimmed.slice(-2)}`;
+  return "••••";
+}
+
+function maskConfigPreviewSecrets(text: string): string {
+  if (!text) return text;
+  // JSON 凭据字段（auth.json 等）
+  let masked = text.replace(
+    /("(?:openai_api_key|api_key|apikey|access_token|refresh_token|id_token|bearer_token|experimental_bearer_token|authorization)"\s*:\s*")([^"\r\n]+)(")/gi,
+    (_m, pre: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  // TOML 凭据键值（config.toml 的 experimental_bearer_token / Authorization 等）
+  masked = masked.replace(
+    /^(\s*(?:["']?)(?:experimental_bearer_token|bearer_token|api_key|openai_api_key|authorization)(?:["']?)\s*=\s*(["']))([^"'\r\n]+)(\2)/gim,
+    (_m, pre: string, _q: string, val: string, suf: string) => `${pre}${maskPreviewSecretValue(val)}${suf}`,
+  );
+  return masked;
 }
 
 export function RelayCommonConfigScreen({ onSave, onBack, onDirtyChange }: {
@@ -3464,7 +3535,17 @@ function RelayFileEditors({
   actions: Actions;
 }) {
   const [fileTab, setFileTab] = useState<"config-preview" | "common-config" | "auth-preview">("config-preview");
+  const [revealSecrets, setRevealSecrets] = useState(false);
+  useEffect(() => {
+    setRevealSecrets(false);
+  }, [profileId]);
   const configPreview = effectiveRelayConfigPreview(profile, form, contextProfile);
+  const maskedConfigPreview = useMemo(() => maskConfigPreviewSecrets(configPreview), [configPreview]);
+  const maskedAuthContents = useMemo(() => maskConfigPreviewSecrets(profile.authContents), [profile.authContents]);
+  const configHasSecrets = maskedConfigPreview !== configPreview;
+  const authHasSecrets = maskedAuthContents !== profile.authContents;
+  const currentTabHasSecrets = (fileTab === "config-preview" && configHasSecrets)
+    || (fileTab === "auth-preview" && authHasSecrets);
   const entries = contextEntriesForProfile(form, contextProfile);
   const fileTabs: Array<{ id: "config-preview" | "common-config" | "auth-preview"; label: string }> = [
     { id: "config-preview", label: t("config.toml 预览") },
@@ -3489,6 +3570,16 @@ function RelayFileEditors({
             </button>
           ))}
         </div>
+        {currentTabHasSecrets ? (
+          <button
+            className="pf-action"
+            onClick={() => setRevealSecrets((value) => !value)}
+            type="button"
+          >
+            {revealSecrets ? <EyeOff /> : <Eye />}
+            {revealSecrets ? t("隐藏凭据") : t("显示完整凭据")}
+          </button>
+        ) : null}
         {fileTab === "common-config" ? (
           <button
             className="pf-action"
@@ -3525,9 +3616,12 @@ function RelayFileEditors({
         <>
           <p className="pf-note">
             {isActive ? t("当前供应商切换后会写入的预览；上下文开关变化会立即反映") : t("切换到此供应商时会写入的预览；上下文开关变化会立即反映")}
+            {configHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={configHasSecrets && !revealSecrets ? maskedConfigPreview : undefined}
+            readOnly={configHasSecrets && !revealSecrets}
             value={configPreview}
             onValueChange={(value) => {
               const withoutCommon = stripCommonConfigTextFallback(
@@ -3561,9 +3655,12 @@ function RelayFileEditors({
                 ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
               : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+            {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
+            displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}
+            readOnly={authHasSecrets && !revealSecrets}
             value={profile.authContents}
             onValueChange={(value) => onProfileChange(deriveRelayProfileFromFiles({ ...profile, authContents: value }, "auth"))}
           />
