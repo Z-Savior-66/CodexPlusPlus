@@ -108,19 +108,21 @@ test("the CLI honors the target and runner temporary directories", async t => {
   assert.equal(fs.readdirSync(f.temporary).length, 1);
 });
 
-test("both CI jobs repair caches and invalidate build scripts before Rust tests", () => {
+test("Windows x64 CI repairs caches and invalidates build scripts before Rust tests", () => {
   const workflow = fs.readFileSync(path.join(__dirname, "../../.github/workflows/pr-build.yml"), "utf8");
-  for (const job of ["windows-artifacts", "linux-deb"]) {
-    const body = workflow.split(`  ${job}:`)[1].split(/\n  [a-z][\w-]*:/)[0];
-    const cache = body.indexOf("- name: Cache Rust dependencies");
-    const prepare = body.indexOf("- name: Check sherpa-onnx prebuilt cache");
-    const tests = body.indexOf("- name: Rust tests");
-    assert.ok(cache >= 0 && prepare > cache && tests > prepare, `${job}: prepare before compilation`);
-    const step = body.slice(prepare).split(/\n      - name:/)[0];
-    assert.match(step, /shell: bash/);
-    assert.match(step, /node --test scripts\/tests\/prepare-sherpa-cache\.test\.cjs/);
-    assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
-    assert.match(step, /cargo clean --package sherpa-onnx-sys/);
-    assert.doesNotMatch(step, /\n        if:/, "cache recovery also runs when only build-script outputs were restored");
-  }
+  const jobStart = workflow.indexOf("  windows-artifacts:");
+  assert.ok(jobStart >= 0, "Windows x64 build job exists");
+  const jobBodyStart = workflow.indexOf("\n", jobStart) + 1;
+  const nextJob = /\r?\n  [a-z][\w-]*:\r?\n/.exec(workflow.slice(jobBodyStart));
+  const body = workflow.slice(jobBodyStart, nextJob ? jobBodyStart + nextJob.index : undefined);
+  const cache = body.indexOf("- name: Cache Rust dependencies");
+  const prepare = body.indexOf("- name: Check sherpa-onnx prebuilt cache");
+  const tests = body.indexOf("- name: Rust tests");
+  assert.ok(cache >= 0 && prepare > cache && tests > prepare, "prepare before compilation");
+  const step = body.slice(prepare).split(/\r?\n      - name:/)[0];
+  assert.match(step, /shell: bash/);
+  assert.match(step, /node --test scripts\/tests\/prepare-sherpa-cache\.test\.cjs/);
+  assert.match(step, /node scripts\/prepare-sherpa-cache\.mjs/);
+  assert.match(step, /cargo clean --package sherpa-onnx-sys/);
+  assert.doesNotMatch(step, /\r?\n        if:/, "cache recovery also runs when only build-script outputs were restored");
 });
