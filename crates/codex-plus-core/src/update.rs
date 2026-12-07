@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 pub mod macos;
 
 pub const DEFAULT_REPOSITORY: &str = "Z-Savior-66/CodexPlusPlus";
-pub const DEFAULT_LATEST_RELEASE_API_URL: &str =
-    "https://api.github.com/repos/Z-Savior-66/CodexPlusPlus/releases/latest";
+pub const DEFAULT_LATEST_JSON_URL: &str =
+    "https://github.com/Z-Savior-66/CodexPlusPlus/releases/latest/download/latest.json";
 const UPDATE_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -202,21 +202,21 @@ fn select_update_asset_by(
     })
 }
 
-pub async fn fetch_latest_release(release_api_url: &str) -> anyhow::Result<Release> {
+pub async fn fetch_latest_release(latest_json_url: &str) -> anyhow::Result<Release> {
     let client = update_http_client()?;
     let payload = client
-        .get(release_api_url)
+        .get(latest_json_url)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await?
         .error_for_status()?
         .json::<Value>()
         .await?;
-    release_from_github_payload(&payload)
+    release_from_latest_json_payload(&payload)
 }
 
 pub async fn check_for_update(current_version: &str) -> anyhow::Result<UpdateCheck> {
-    let release = fetch_latest_release(DEFAULT_LATEST_RELEASE_API_URL).await?;
+    let release = fetch_latest_release(DEFAULT_LATEST_JSON_URL).await?;
     let update_available = is_newer_version(&release.version, current_version)?;
     Ok(UpdateCheck {
         current_version: current_version.to_string(),
