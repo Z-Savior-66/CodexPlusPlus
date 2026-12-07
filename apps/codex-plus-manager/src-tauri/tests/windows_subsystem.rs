@@ -376,6 +376,29 @@ fn github_release_workflow_keeps_update_metadata_without_extra_packages() {
 }
 
 #[test]
+fn pr_build_workflow_only_builds_windows_x64_installer() {
+    let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workflow = manifest_dir
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join(".github/workflows/pr-build.yml");
+    let workflow = std::fs::read_to_string(&workflow).expect("read PR build workflow");
+
+    assert!(workflow.contains("windows_arch: x64"));
+    assert!(workflow.contains("codex-plus-plus-windows-x64-installer"));
+    assert!(!workflow.contains("windows-11-arm"));
+    assert!(!workflow.contains("windows-binaries"));
+    assert!(!workflow.contains("macos-dmg:"));
+    assert!(!workflow.contains("linux-deb:"));
+    assert!(!workflow.contains("linux-pacman:"));
+    assert!(!workflow.contains(".dmg"));
+    assert!(!workflow.contains(".deb"));
+    assert!(!workflow.contains("pkg.tar"));
+}
+
+#[test]
 fn relay_settings_keeps_profile_config_and_auth_files_isolated() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let app_tsx = read_manager_app_source(manifest_dir);
