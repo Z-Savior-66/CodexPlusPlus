@@ -2,9 +2,9 @@ name: Release assets
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     只构建 Windows x64 安装包和便携包，附件传到草稿
-#   收尾     校验这两个包并生成 SHA256SUMS.txt 与 latest.json，齐备后才公开发布
-# 草稿可从默认分支手动补跑；已有两个 Windows 包时可直接复用。
+#   构建     只构建并上传 Windows x64 安装程序
+#   收尾     校验安装程序，更新旧版客户端需要的 latest.json 后公开发布
+# 草稿可从默认分支手动补跑；已有安装程序时可直接复用。
 
 on:
   push:
@@ -17,11 +17,11 @@ on:
         required: true
         type: string
       reuse_windows_assets:
-        description: "跳过构建，复用草稿中已有的 Windows 安装包和便携包"
+        description: "跳过构建，复用草稿中已有的 Windows x64 安装程序"
         default: false
         type: boolean
       publish:
-        description: "Release 还是草稿时，附件与更新元数据齐备后公开发布"
+        description: "Release 还是草稿时，安装程序和更新索引齐备后公开发布"
         default: false
         type: boolean
 
@@ -171,13 +171,6 @@ jobs:
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
 
-      - name: Build Windows zip asset
-        shell: pwsh
-        run: |
-          $version = ($env:RELEASE_TAG).TrimStart("v", "V")
-          New-Item -ItemType Directory -Force dist/windows | Out-Null
-          Compress-Archive -Path dist/windows/app/* -DestinationPath "dist/windows/CodexPlusPlus-$version-windows-x64.zip" -Force
-
       - name: Build Windows installer
         shell: pwsh
         run: |
@@ -205,19 +198,17 @@ jobs:
             Pop-Location
           }
 
-      - name: Upload Windows packages
+      - name: Upload Windows x64 installer
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           version="${RELEASE_TAG#v}"
-          gh release upload "$RELEASE_TAG" \
-            "dist/windows/CodexPlusPlus-$version-windows-x64-setup.exe" \
-            "dist/windows/CodexPlusPlus-$version-windows-x64.zip" \
+          gh release upload "$RELEASE_TAG" "dist/windows/CodexPlusPlus-$version-windows-x64-setup.exe" \
             --clobber --repo "$GITHUB_REPOSITORY"
 
-  latest-json:
-    name: Verify Windows assets and publish
+  publish:
+    name: Verify installer and publish
     # 只有手动复用已有附件时，才允许跳过 Windows 构建。
     if: >-
       !cancelled() && needs.prepare.result == 'success' &&
@@ -228,68 +219,64 @@ jobs:
     needs: [prepare, windows-installer]
     permissions:
       contents: write
-      actions: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - name: Verify assets and generate release metadata
+      - name: Verify installer and generate compatibility metadata
         shell: bash
         run: |
           set -euo pipefail
           version="${TAG#v}"
           installer="CodexPlusPlus-$version-windows-x64-setup.exe"
-          portable="CodexPlusPlus-$version-windows-x64.zip"
           gh release view "$TAG" --json assets,body,isDraft > release.json
-          INSTALLER="$installer" PORTABLE="$portable" node <<'NODE'
+          INSTALLER="$installer" node <<'NODE'
           const fs = require("fs");
           const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
-          const { GH_REPO: repo, TAG: tag, INSTALLER: installer, PORTABLE: portable } = process.env;
+          const { GH_REPO: repo, TAG: tag, INSTALLER: installer } = process.env;
           if (!release.isDraft) {
             throw new Error("只能更新发行草稿的附件");
           }
-          const packages = [installer, portable];
-          const expected = [...packages, "SHA256SUMS.txt"];
-          const allowed = new Set([...expected, "latest.json"]);
-          for (const name of packages) {
-            if (!release.assets.some((asset) => asset.name === name && asset.size > 0)) {
-              throw new Error("发布附件缺失或为空：" + name);
-            }
+          const packages = release.assets.filter((asset) => asset.name !== "latest.json");
+          if (packages.length !== 1 || packages[0].name !== installer || packages[0].size <= 0) {
+            throw new Error("发行草稿必须只包含一个有效的 Windows x64 安装程序");
           }
-          const unexpected = release.assets.filter((asset) => !allowed.has(asset.name));
-          if (unexpected.length) {
-            throw new Error("请先从草稿移除以下附件：" + unexpected.map((asset) => asset.name).join("、"));
-          }
-          const baseUrl = `https://github.com/${repo}/releases`;
-          const platformNote = "> 本版仅提供 Windows x64 安装包和便携包。";
+          const platformNote = "> 本版仅提供 Windows x64 安装程序。";
           const originalBody = release.body || "";
           const body = originalBody.startsWith(platformNote)
             ? originalBody
             : [platformNote, originalBody].filter(Boolean).join("\n\n");
+          const baseUrl = `https://github.com/${repo}/releases`;
           const payload = {
             version: tag,
-            // 草稿的 URL 是临时地址，更新索引要指向公开后的标签。
             url: `${baseUrl}/tag/${tag}`,
             body,
-            assets: expected.map((name) => ({ name, url: `${baseUrl}/download/${tag}/${encodeURIComponent(name)}` }))
+            assets: [{ name: installer, url: `${baseUrl}/download/${tag}/${encodeURIComponent(installer)}` }]
           };
           fs.writeFileSync("release-notes.md", body, "utf8");
           fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
           NODE
-          gh release download "$TAG" --pattern "$installer" --pattern "$portable" --dir assets
-          (
-            cd assets
-            if [[ ! -s "$installer" || ! -s "$portable" ]]; then
-              echo "::error::下载的 Windows 附件缺失或为空" >&2
-              exit 1
-            fi
-            sha256sum -- "$installer" "$portable"
-          ) > SHA256SUMS.txt
+          gh release upload "$TAG" latest.json --clobber --repo "$GH_REPO"
+          gh release edit "$TAG" --notes-file release-notes.md
 
-      - name: Upload release metadata
+      - name: Verify the release has no extra packages
         shell: bash
-        run: gh release upload "$TAG" SHA256SUMS.txt latest.json --clobber
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          installer="CodexPlusPlus-$version-windows-x64-setup.exe"
+          gh release view "$TAG" --json assets > release-assets.json
+          INSTALLER="$installer" node <<'NODE'
+          const fs = require("fs");
+          const release = JSON.parse(fs.readFileSync("release-assets.json", "utf8"));
+          const { INSTALLER: installer } = process.env;
+          const names = release.assets.map((asset) => asset.name).sort();
+          const expected = [installer, "latest.json"].sort();
+          if (JSON.stringify(names) !== JSON.stringify(expected)) {
+            throw new Error("Release 必须只包含 Windows x64 安装程序和更新索引");
+          }
+          NODE
 
       - name: Publish Release
         if: github.event_name == 'push' || inputs.publish
@@ -314,9 +301,3 @@ jobs:
           fi
           gh release edit "$TAG" --tag "$TAG" --draft=false --prerelease="$prerelease" \
             --latest="$latest" --verify-tag --notes-file release-notes.md
-
-      - name: Refresh site
-        # 官网重新部署失败不影响已公开的 Release。
-        if: (github.event_name == 'push' || inputs.publish) && github.event.repository.has_pages
-        continue-on-error: true
-        run: gh workflow run pages.yml --ref main

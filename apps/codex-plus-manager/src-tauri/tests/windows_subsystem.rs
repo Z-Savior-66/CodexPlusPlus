@@ -338,7 +338,7 @@ fn macos_packager_builds_one_visible_native_gui_with_legacy_update_shim() {
 }
 
 #[test]
-fn github_release_workflow_only_publishes_windows_packages() {
+fn github_release_workflow_only_publishes_windows_x64_installer() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow = manifest_dir
         .parent()
@@ -350,14 +350,15 @@ fn github_release_workflow_only_publishes_windows_packages() {
 
     assert!(workflow.contains("runs-on: windows-latest"));
     assert!(workflow.contains("-windows-x64-setup.exe"));
-    assert!(workflow.contains("-windows-x64.zip"));
+    assert!(!workflow.contains("-windows-x64.zip"));
+    assert!(!workflow.contains("-windows-arm64"));
     assert!(!workflow.contains("runs-on: macos-"));
     assert!(!workflow.contains(".dmg"));
     assert!(!workflow.contains(".deb"));
 }
 
 #[test]
-fn github_release_workflow_uploads_static_latest_json() {
+fn github_release_workflow_keeps_update_metadata_without_extra_packages() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let workflow = manifest_dir
         .parent()
@@ -367,9 +368,11 @@ fn github_release_workflow_uploads_static_latest_json() {
         .join(".github/workflows/release-assets.yml");
     let workflow = std::fs::read_to_string(&workflow).expect("read release assets workflow");
 
-    assert!(workflow.contains("latest-json:"));
+    assert!(workflow.contains("CodexPlusPlus-$version-windows-x64-setup.exe"));
+    assert!(workflow.contains("gh release upload \"$TAG\" latest.json --clobber"));
+    assert!(!workflow.contains(".zip"));
+    assert!(!workflow.contains("SHA256SUMS.txt"));
     assert!(workflow.contains("latest.json"));
-    assert!(workflow.contains("gh release upload \"$TAG\" SHA256SUMS.txt latest.json --clobber"));
 }
 
 #[test]

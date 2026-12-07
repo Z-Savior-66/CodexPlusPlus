@@ -50,6 +50,28 @@ fn github_payload_selects_platform_installer() {
 }
 
 #[test]
+fn single_windows_x64_installer_release_is_available_to_updater() {
+    let installer_name = "CodexPlusPlus-2.9.8-windows-x64-setup.exe";
+    let installer_url = format!(
+        "https://github.com/Z-Savior-66/CodexPlusPlus/releases/download/v2.9.8/{installer_name}"
+    );
+    let release = release_from_github_payload(&json!({
+        "tag_name": "v2.9.8",
+        "html_url": "https://github.com/Z-Savior-66/CodexPlusPlus/releases/tag/v2.9.8",
+        "body": "更新说明",
+        "assets": [
+            {"name": installer_name, "browser_download_url": installer_url}
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(release.version, "v2.9.8");
+    assert_eq!(release.body, "更新说明");
+    assert_eq!(release.asset_name.as_deref(), Some(installer_name));
+    assert_eq!(release.asset_url.as_deref(), Some(installer_url.as_str()));
+}
+
+#[test]
 fn fork_manifest_selects_windows_installer_over_portable_zip() {
     let release_url = "https://github.com/Z-Savior-66/CodexPlusPlus/releases/tag/v2.8.1";
     let installer_name = "CodexPlusPlus-2.8.1-windows-x64-setup.exe";
