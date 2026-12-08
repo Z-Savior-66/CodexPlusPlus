@@ -38,7 +38,7 @@ import {
   withModels,
 } from "./provider-form-model";
 import { windowSummary } from "./ProviderWindowsDialog";
-import { filterModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
+import { filterModels, pendingPickerModels, pickerOutcome, pickerRows, type PickerRow } from "./provider-sync-model";
 import "./ProviderFormDialog.css";
 import { SubscriptionPolicyFields } from "./SubscriptionPolicyFields";
 import { RelayHeaderRows } from "./RelayHeaderRows";
@@ -66,8 +66,10 @@ export function ProviderFormDialog({
   agentPicks,
   windowsEntry,
   onEditWindows: onEditWindowsProp,
+  onRefreshQuota,
   keyList,
   accessField,
+  resetCredits,
   submitLabel,
   defaultProtocol,
   renderTabs,
@@ -87,6 +89,8 @@ export function ProviderFormDialog({
   keyList?: ReactNode;
   /** 编辑时接在 API Key 下面的「访问令牌」一行（new-api 查账户余额用，自带保存）。 */
   accessField?: ReactNode;
+  onRefreshQuota?: () => void;
+  resetCredits?: ReactNode;
   /** 自定义提交按钮文案（新建默认按调用方语境显示「添加供应商」或「添加到共享供应商」）。 */
   submitLabel?: string;
   /** 自定义新建时的默认协议（如 Codex 传 responses，Claude 传 anthropicMessages）。 */
@@ -120,9 +124,13 @@ export function ProviderFormDialog({
   const [keyRowIds, setKeyRowIds] = useState<string[]>(() => draftKeys(draft).map(() => makeKeyRowId()));
   const [shownKeyRows, setShownKeyRows] = useState<Record<string, boolean>>({});
   const update = (patch: Partial<ProviderDraft>) => setDraft((previous) => ({ ...previous, ...patch }));
+  // 勾选面板还开着时用户直接点底部「保存」，自动合并已勾上的增删，不静默丢弃（#3524）。
+  const pendingPicked = pendingPickerModels(picker);
+  const submitDraft = pendingPicked ? withModels(draft, pendingPicked) : draft;
+  const submitChosenModel = defaultModel(submitDraft);
   const validation = subscriptionEditing
-    ? (!draft.name.trim() ? t("名称不能为空") : proxyAddressError(draft.proxy))
-    : validateProviderDraft(draft, editing);
+    ? (!submitDraft.name.trim() ? t("名称不能为空") : proxyAddressError(submitDraft.proxy))
+    : validateProviderDraft(submitDraft, editing);
   const keys = draftKeys(draft);
   const resolvedKeyRowIds = keys.map((_, index) => keyRowIds[index] ?? `pf-key-fallback-${index}`);
   const models = draftModels(draft);
@@ -287,7 +295,13 @@ export function ProviderFormDialog({
         onSubmit={(event) => {
           event.preventDefault();
           setAttempted(true);
-          if (!validation) onSubmit({ ...draft, model: chosenModel });
+          if (!validation) {
+            if (pendingPicked) {
+              setDraft(submitDraft);
+              setPicker(null);
+            }
+            onSubmit({ ...submitDraft, model: submitChosenModel });
+          }
         }}
       >
         <header className="pf-head">
@@ -301,6 +315,7 @@ export function ProviderFormDialog({
         {renderTabs?.((action) => void confirmAction(action))}
 
         <div className="pf-body">
+          {subscriptionEditing ? resetCredits : null}
           <section className="pf-section">
             <h4>{t("连接")}</h4>
             <div className="pf-grid">
@@ -475,9 +490,9 @@ export function ProviderFormDialog({
             ) : null}
           </section>
 
-          {(draft.protocol === "responses" || !subscriptionEditing) ? (
+          {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
             <section className="pf-section pf-advanced-section">
-              {(draft.protocol === "responses" || !subscriptionEditing) ? (
+              {(draft.protocol === "responses" || draft.protocol === "chatCompletions" || !subscriptionEditing) ? (
                 <details
                   className="pf-fold"
                   onToggle={(event) => setCompatOpen(event.currentTarget.open)}
@@ -490,8 +505,8 @@ export function ProviderFormDialog({
                     <small>{compatEnabledCount ? tf("已开启 {0} 项", [compatEnabledCount]) : t("默认全部关闭，上游报错时按需开启")}</small>
                   </summary>
                   <div className="pf-fold-body pf-compat-list">
-                    {draft.protocol === "responses" ? (
-                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" />
+                    {draft.protocol === "responses" || draft.protocol === "chatCompletions" ? (
+                      <CompatToggles onChange={(patch) => update(patch)} values={draft} variant="gateway" protocol={draft.protocol} />
                     ) : null}
                     {!subscriptionEditing ? (
                       <div className="pf-field">
@@ -540,7 +555,7 @@ export function ProviderFormDialog({
             </section>
           ) : null}
           {subscriptionEditing ? (
-            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
+            <SubscriptionPolicyFields disabled={busy !== null} onChange={(subscriptionPolicy) => update({ subscriptionPolicy })} onRefreshQuota={onRefreshQuota} quota={form.mode === "edit" ? form.entry.quota : null} value={draft.subscriptionPolicy} />
           ) : null}
         </div>
 

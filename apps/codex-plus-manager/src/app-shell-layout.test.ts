@@ -308,6 +308,9 @@ test("「Codex 连接」页顶部是连接方式（经网关 / 直连）：没�
   const unifiedList = functionSource("CodexProviderList");
   assert.match(unifiedList, /"set_gateway_pool_member", \{ agents: \["codex"\], id: entry\.id, used: !aggOn \}/);
   assert.match(unifiedList, /\{0\} 家仅支持聚合模式/);
+  assert.match(unifiedList, /isChatgptAccount && entry \? \(\s*<button[^>]*onClick=\{\(\) => openPoolDialog\(\{ kind: "edit", id: entry\.id, scope: "full" \}\)\}[^>]*>\s*\{t\("重置券"\)\}/s);
+  assert.match(readSource("./CodexPoolEditHost.tsx"), /resetCredits=\{entry\.account === "chatgpt" \? <ResetCreditsRow\b/);
+  assert.match(readSource("./ProviderFormDialog.tsx"), /<div className="pf-body">\s*\{subscriptionEditing \? resetCredits : null\}/);
   assert.match(unifiedList, /\{0\} 家仅支持直连模式/);
   // 合并规则在共用模块里（Codex 里的供应商页经 42 分片用同一份），管理器从那里引入。
   assert.match(readSource("./codex-unified-providers.ts"), /return item\.profile !== null \|\| item\.poolEntry\?\.account === "chatgpt";/);
@@ -325,7 +328,7 @@ test("Skills 与 MCP 同一种行：每个 Skill 一行，右侧每个 Agent 一
   const css = readSource("./ManagementPages.css");
   assert.match(extra, /<CxRow className="cx-skill-row"/);
   // 列数组是每一行的属性，按隐藏设置过滤并用 useMemo 保持引用稳定。
-  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents\)/);
+  assert.match(extra, /const agentColumns = useMemo<McpAgentId\[\]>\(\n\s*\(\) => filterVisibleMcpAgents\(MCP_AGENTS, hiddenAgents, showGrok\)/);
   // 行里每个 Agent 一枚开关；分组标题同一列是这一组的批量开关。
   assert.match(extra, /agentColumns\.map\(\(agent\) => \{[\s\S]*?return <AgentToggle /);
   assert.match(extra, /agentColumns\.map\(\(agent\) => <GroupAgentSelect /);
@@ -353,6 +356,9 @@ test("安装维护并进 Codex 设置：在设置模式的「Codex」分类里�
   assert.doesNotMatch(maintenance, /t\("当前识别"\)|t\("保存的应用路径"\)/);
   assert.match(maintenance, /actions\.chooseCodexAppPath\("folder"\)/);
   assert.match(maintenance, /actions\.clearCodexAppPath\(\)/);
+  // Linux 下允许选择无扩展名的可执行文件，文案与选择器不硬编码 .exe/.app 过滤（#3557）。
+  assert.match(maintenance, /t\("选择可执行文件"\)/);
+  assert.match(app, /title: t\("选择可执行文件"\)/);
 });
 
 test("页内目录收成单列：分组锚点不再显示；增强页不再分页签；设置模式内容限宽", () => {

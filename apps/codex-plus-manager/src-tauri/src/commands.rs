@@ -9203,14 +9203,7 @@ fn current_skills_payload(manager: &codex_plus_core::skills::SkillsManager) -> S
 }
 
 pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager {
-    let manager = codex_plus_core::skills::SkillsManager::new(
-        codex_plus_core::paths::default_skills_source_dir(),
-        codex_plus_core::paths::default_skill_backups_dir(),
-        codex_plus_core::paths::default_skills_state_path(),
-        codex_plus_core::codex_home::default_codex_home_dir(),
-    )
-    // Claude Code 与 Grok 都按 `<dir>/<id>/SKILL.md` 读 Skill，可以同一份源软链过去。
-    .with_agent_dirs(vec![
+    let mut agent_dirs = vec![
         (
             "claude".to_string(),
             codex_plus_core::tools::default_claude_home_dir().join("skills"),
@@ -9219,7 +9212,30 @@ pub(crate) fn default_skills_manager() -> codex_plus_core::skills::SkillsManager
             "grok".to_string(),
             codex_plus_core::grok_config::default_grok_home_dir().join("skills"),
         ),
-    ]);
+    ];
+    // 扩展支持更多已安装 Agent 的 Skills 目录（#2983）：DeepSeek Harness / OpenCode / Cursor / Windsurf。
+    if let Some(base) = codex_plus_core::user_dirs::BaseDirs::new() {
+        let home = base.home_dir();
+        let candidates = [
+            ("dsh", home.join(".dsh"), home.join(".dsh").join("skills")),
+            ("opencode", home.join(".config").join("opencode"), home.join(".config").join("opencode").join("skills")),
+            ("cursor", home.join(".cursor"), home.join(".cursor").join("skills")),
+            ("windsurf", home.join(".codeium").join("windsurf"), home.join(".codeium").join("windsurf").join("skills")),
+        ];
+        for (id, root, skills_dir) in candidates {
+            if root.is_dir() {
+                agent_dirs.push((id.to_string(), skills_dir));
+            }
+        }
+    }
+    let manager = codex_plus_core::skills::SkillsManager::new(
+        codex_plus_core::paths::default_skills_source_dir(),
+        codex_plus_core::paths::default_skill_backups_dir(),
+        codex_plus_core::paths::default_skills_state_path(),
+        codex_plus_core::codex_home::default_codex_home_dir(),
+    )
+    // 多个 Agent 均按 `<dir>/<id>/SKILL.md` 读 Skill，同一份源软链过去。
+    .with_agent_dirs(agent_dirs);
     let shared = std::env::var_os("CODEX_PLUS_SHARED_SKILLS_DIR")
         .map(std::path::PathBuf::from)
         .or_else(|| codex_plus_core::user_dirs::BaseDirs::new().map(|dirs| dirs.home_dir().join(".agents").join("skills")));
@@ -9242,6 +9258,10 @@ pub async fn set_skill_enabled_for(
         let name = match agent.as_str() {
             "claude" => "Claude Code",
             "grok" => "Grok",
+            "dsh" => "DeepSeek Harness",
+            "opencode" => "OpenCode",
+            "cursor" => "Cursor",
+            "windsurf" => "Windsurf",
             _ => "Codex",
         };
         let result = manager.set_enabled_for(agent.trim(), id.trim(), enabled);
@@ -9919,6 +9939,15 @@ pub fn clear_request_logs() -> CommandResult<Value> {
     match codex_plus_core::request_log::clear_request_logs() {
         Ok(()) => ok("请求日志已清空。", json!({})),
         Err(error) => failed(&format!("清空请求日志失败：{error}"), json!({})),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_request_log_live(id: String) -> CommandResult<Value> {
+    if codex_plus_core::request_log::cancel_live_request(&id) {
+        ok("已发送取消信号，正在中断上游请求。", json!({ "id": id, "cancelled": true }))
+    } else {
+        failed("该请求已结束或不存在。", json!({ "id": id, "cancelled": false }))
     }
 }
 
@@ -12763,6 +12792,53 @@ fn default_helper_port() -> u16 {
     57321
 }
 
+/// 查询主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml）状态（#3448）。
+#[tauri::command]
+pub fn get_full_access_lock_status() -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+    CommandResult {
+        status: "ok".to_string(),
+        message: "已读取权限锁定状态".to_string(),
+        payload: status,
+    }
+}
+
+/// 开启或关闭主 Codex 窗口「锁定完全访问权限」（机器级 requirements.toml，#3448）。
+#[tauri::command]
+pub fn set_full_access_lock(
+    enabled: bool,
+) -> CommandResult<codex_plus_core::requirements_lock::RequirementsLockStatus> {
+    let path = codex_plus_core::requirements_lock::default_requirements_path();
+    let state_dir = codex_plus_core::paths::default_app_state_dir();
+    let result = if enabled {
+        codex_plus_core::requirements_lock::enable_at(&path, &state_dir)
+    } else {
+        codex_plus_core::requirements_lock::disable_at(&path, &state_dir)
+    };
+    match result {
+        Ok(status) => CommandResult {
+            status: "ok".to_string(),
+            message: if enabled {
+                "已写入机器级 requirements.toml 锁定完全访问权限，重启 Codex 后生效。"
+            } else {
+                "已解除完全访问权限锁定并还原策略文件，重启 Codex 后生效。"
+            }
+            .to_string(),
+            payload: status,
+        },
+        Err(error) => {
+            let status = codex_plus_core::requirements_lock::status_at(&path, &state_dir);
+            CommandResult {
+                status: "failed".to_string(),
+                message: error.to_string(),
+                payload: status,
+            }
+        }
+    }
+}
+
 fn default_log_lines() -> usize {
     200
 }
@@ -14139,6 +14215,9 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14175,6 +14254,9 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
             }],
             ..BackendSettings::default()
         };
@@ -14233,6 +14315,9 @@ base_url = "https://example.invalid/v1"
                 default_relay_id: String::new(),
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
             }],
             ..BackendSettings::default()
         };

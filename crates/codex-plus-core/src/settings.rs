@@ -267,6 +267,17 @@ pub struct RelayProfile {
     /// 只有一个账号时这里为空，和以前完全一样。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accounts: Vec<RelayAccount>,
+    /// 按模型覆盖上游协议（#3410）：同一供应商内混用 Chat Completions / Responses / Anthropic / Gemini，
+    /// 键是上游模型名（不带 `[1M]` 窗口后缀，大小写不敏感）；未命中时回退供应商默认 `protocol`。
+    #[serde(
+        rename = "modelProtocols",
+        default,
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub model_protocols: BTreeMap<String, RelayProtocol>,
+    /// 仅用于直连模式（不自动以引用同步进共享供应商池，避免与池中原条目重复或联动删除，#3377）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
     /// 运行时标记：这份 relay 是 `accounts` 里哪个账号的视图（`auth_contents` 已换成它的）。
     /// 空串是第一个账号 / 供应商本身。只在内存里，不落盘。
     #[serde(skip)]
@@ -374,7 +385,7 @@ impl RelaySessionProvider {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AggregateRelayProfile {
     pub id: String,
@@ -410,6 +421,17 @@ pub struct AggregateRelayProfile {
     /// 空串表示未设置，保持原有行为。
     #[serde(rename = "autoReviewRelayId", default, skip_serializing_if = "String::is_empty")]
     pub auto_review_relay_id: String,
+    /// 记忆成员（#3539）：单独指定一个聚合成员处理 Codex 后台记忆提取与整合。
+    /// 指定后由 Codex++ 写入 `[memories]` 的 `extract_model` / `consolidation_model`
+    /// 并在本地代理中固定路由给该成员；不可用时直接报错，不静默回落给其他成员。
+    #[serde(rename = "memoryRelayId", default, skip_serializing_if = "String::is_empty")]
+    pub memory_relay_id: String,
+    /// 记忆提取阶段（`[memories].extract_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryExtractModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_extract_model: String,
+    /// 记忆整合阶段（`[memories].consolidation_model`）在记忆成员上使用的上游模型；空串回落该成员默认模型。
+    #[serde(rename = "memoryConsolidationModel", default, skip_serializing_if = "String::is_empty")]
+    pub memory_consolidation_model: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -479,12 +501,55 @@ impl Default for RelayProfile {
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
             accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
             account_id: String::new(),
         }
     }
 }
 
 impl RelayProfile {
+    /// 按模型解析实际使用的上游协议（#3410）：
+    /// 1. 优先命中 `model_protocols` 中的显式覆盖（忽略 `[1M]` 等窗口后缀与大小写）；
+    /// 2. 未显式配置时，Copilot 订阅下已知仅支持 `/responses` 的模型自动走 `RelayProtocol::Responses`；
+    /// 3. 其余回退供应商级默认 `self.protocol`。
+    pub fn protocol_for_model(&self, model: &str) -> RelayProtocol {
+        let normalized = model
+            .trim()
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if let Some((_, proto)) = self.model_protocols.iter().find(|(key, _)| {
+                key.trim()
+                    .split('[')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(&normalized)
+            }) {
+                return *proto;
+            }
+            // GitHub Copilot 订阅中以下模型仅开放 `/responses` 端点，走 `/chat/completions` 会报 unsupported_api_for_model。
+            if crate::gateway::accounts::relay_account_kind(self).as_deref() == Some("copilot")
+                && matches!(
+                    normalized.as_str(),
+                    "gpt-6-sol"
+                        | "gpt-6.1-sol"
+                        | "gpt-6.1-terra"
+                        | "gpt-6-astra"
+                        | "gpt-6.2-astra"
+                        | "grok-4.7"
+                )
+            {
+                return RelayProtocol::Responses;
+            }
+        }
+        self.protocol
+    }
+
     /// 凭据引用：供应商本身 / 第一个账号是 `id`，其余账号是 `id~账号 id`。
     pub fn credential_ref(&self) -> String {
         if self.account_id.is_empty() {
@@ -1297,6 +1362,9 @@ pub struct BackendSettings {
     pub relay_profiles_enabled: bool,
     #[serde(rename = "enhancementsEnabled", default = "default_true")]
     pub enhancements_enabled: bool,
+    /// 管理器界面语言偏好（"zh" / "en" / "" 跟随宿主）；同步给 Codex 注入页使用。
+    #[serde(rename = "uiLanguage", default, skip_serializing_if = "String::is_empty")]
+    pub ui_language: String,
     /// 管理器启动时及运行期间自动检查 Codex++ 更新（#1272）。默认开；
     /// 关闭后只在用户手动点「检查更新」时联网检查。
     #[serde(rename = "updateAutoCheck", default = "default_true")]
@@ -1336,6 +1404,9 @@ pub struct BackendSettings {
     /// 本机用量历史默认关闭，仅显式开启后允许只读查询。
     #[serde(rename = "usageHistoryEnabled", default)]
     pub usage_history_enabled: bool,
+    /// 旧的元数据授权不会自动允许读取工具输入、输出或图片。
+    #[serde(rename = "usageExecutionDetailEnabled", default)]
+    pub usage_execution_detail_enabled: bool,
     // 默认开启：输入框上方的请求状态条（#2824），纯展示层；关掉后注入层停止轮询 /proxy-status。
     #[serde(rename = "codexAppProxyRequestStatus", default = "default_true")]
     pub codex_app_proxy_request_status: bool,
@@ -1604,6 +1675,38 @@ pub struct BackendSettings {
         deserialize_with = "deserialize_dream_skin_user_transparency"
     )]
     pub codex_app_dream_skin_user_transparency: Option<u8>,
+    /// 皮肤壁纸模糊半径（#3234）：0–24 px，None 或 0 表示不额外模糊。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperBlur",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_blur"
+    )]
+    pub codex_app_dream_skin_wallpaper_blur: Option<u8>,
+    /// 皮肤壁纸缩放比例（#3234）：100–200%，None 或 100 表示原始尺寸。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperScale",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_wallpaper_scale"
+    )]
+    pub codex_app_dream_skin_wallpaper_scale: Option<u16>,
+    /// 皮肤壁纸水平偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetX",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_x: Option<u8>,
+    /// 皮肤壁纸垂直偏移（#3234）：0–100%，None 表示跟随主题焦点。
+    #[serde(
+        rename = "codexAppDreamSkinWallpaperOffsetY",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_dream_skin_user_transparency"
+    )]
+    pub codex_app_dream_skin_wallpaper_offset_y: Option<u8>,
     #[serde(rename = "codexGoalsEnabled", default)]
     pub codex_goals_enabled: bool,
     #[serde(rename = "weixinConnectEnabled", default)]
@@ -1782,6 +1885,7 @@ impl Default for BackendSettings {
             ccs_import_sources: BTreeMap::new(),
             relay_profiles_enabled: true,
             enhancements_enabled: true,
+            ui_language: String::new(),
             update_auto_check: true,
             update_auto_download: true,
             update_skipped_version: String::new(),
@@ -1796,6 +1900,7 @@ impl Default for BackendSettings {
             codex_app_markdown_export: true,
             codex_app_usage_status_line: true,
             usage_history_enabled: false,
+            usage_execution_detail_enabled: false,
             codex_app_proxy_request_status: true,
             claude_desktop_local: ClaudeLocalSettings::default(),
             claude_app_auto_takeover: false,
@@ -1863,6 +1968,10 @@ impl Default for BackendSettings {
             codex_app_dream_skin_theme_config: DreamSkinThemeConfig::default(),
             codex_app_dream_skin_image_path: String::new(),
             codex_app_dream_skin_user_transparency: None,
+            codex_app_dream_skin_wallpaper_blur: None,
+            codex_app_dream_skin_wallpaper_scale: None,
+            codex_app_dream_skin_wallpaper_offset_x: None,
+            codex_app_dream_skin_wallpaper_offset_y: None,
             codex_goals_enabled: false,
             weixin_connect_enabled: false,
             weixin_connect_base_url: default_weixin_connect_base_url(),
@@ -1990,6 +2099,8 @@ impl BackendSettings {
                 anthropic_thinking_mode: String::new(),
                 gateway_proxy: None,
                 accounts: Vec::new(),
+                model_protocols: BTreeMap::new(),
+                direct_only: false,
                 account_id: String::new(),
             };
         }
@@ -2070,6 +2181,8 @@ impl BackendSettings {
             anthropic_thinking_mode: String::new(),
             gateway_proxy: None,
             accounts: Vec::new(),
+            model_protocols: BTreeMap::new(),
+            direct_only: false,
             account_id: String::new(),
         }
     }
@@ -2606,12 +2719,38 @@ pub fn normalize_dream_skin_user_transparency(value: &Value) -> Option<u8> {
     Some(number.round().clamp(0.0, 100.0) as u8)
 }
 
+/// 皮肤壁纸模糊半径（#3234）：限制在 0–24 px。
+pub fn normalize_dream_skin_wallpaper_blur(value: &Value) -> Option<u8> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(0.0, 24.0) as u8)
+}
+
+/// 皮肤壁纸缩放比例（#3234）：限制在 100–200%。
+pub fn normalize_dream_skin_wallpaper_scale(value: &Value) -> Option<u16> {
+    let number = value.as_f64().filter(|number| number.is_finite())?;
+    Some(number.round().clamp(100.0, 200.0) as u16)
+}
+
 /// 手改坏的值不能让整份设置读不出来：读不懂就当跟随主题。
 fn deserialize_dream_skin_user_transparency<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     Ok(normalize_dream_skin_user_transparency(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_blur<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_blur(&Value::deserialize(deserializer)?))
+}
+
+fn deserialize_dream_skin_wallpaper_scale<'de, D>(deserializer: D) -> Result<Option<u16>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(normalize_dream_skin_wallpaper_scale(&Value::deserialize(deserializer)?))
 }
 
 fn deserialize_stepwise_max_items<'de, D>(deserializer: D) -> Result<u8, D::Error>
@@ -3386,10 +3525,16 @@ fn merge_known_setting_fields(target: &mut Map<String, Value>, source: &Map<Stri
     merge_bool_setting(target, source, "codexAppMarkdownExport");
     merge_bool_setting(target, source, "codexAppUsageStatusLine");
     merge_bool_setting(target, source, "usageHistoryEnabled");
+    merge_bool_setting(target, source, "usageExecutionDetailEnabled");
     merge_bool_setting(target, source, "codexAppProxyRequestStatus");
     merge_bool_setting(target, source, "codexAppPasteFix");
     merge_bool_setting(target, source, "codexAppPromptArgs");
     merge_bool_setting(target, source, "codexAppForceChineseLocale");
+    if let Some(value @ ("" | "zh" | "en")) =
+        source.get("uiLanguage").and_then(Value::as_str)
+    {
+        target.insert("uiLanguage".to_string(), Value::String(value.to_string()));
+    }
     if let Some(value @ ("off" | "rainbow" | "fireworks" | "stars")) =
         source.get("codexAppTypingEffect").and_then(Value::as_str)
     {
@@ -5640,6 +5785,9 @@ experimental_bearer_token = "sk-existing""#
                 model_aggregation_enabled: true,
                 sync_default_member_login: false,
                 auto_review_relay_id: String::new(),
+                memory_relay_id: String::new(),
+                memory_extract_model: String::new(),
+                memory_consolidation_model: String::new(),
                 strategy: AggregateRelayStrategy::WeightedRoundRobin,
                 members: vec![
                     AggregateRelayMember {

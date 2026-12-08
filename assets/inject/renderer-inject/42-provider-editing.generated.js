@@ -128,9 +128,12 @@ var codexPlusProviderEditing = (() => {
 
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
-    return zh;
+    const translate = globalThis.__codexPlusTranslateText;
+    return typeof translate === "function" ? translate(zh) : zh;
   }
   function tf(key, args) {
+    const translateTemplate = globalThis.__codexPlusTranslateTemplate;
+    if (typeof translateTemplate === "function") return translateTemplate(key, args);
     return String(key).replace(/\{(\d+)\}/g, (match, index) => {
       const value = args[Number(index)];
       return value === void 0 || value === null ? match : String(value);
@@ -1165,7 +1168,10 @@ ${key} = ${value}`]);
         })),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       };
     });
   }
@@ -1474,6 +1480,12 @@ ${key} = ${value}`]);
       aggregate?.autoReviewRelayId,
       new Set(members.map((member) => member.profileId))
     );
+    const memoryRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.memoryRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
+    const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1481,7 +1493,10 @@ ${key} = ${value}`]);
       routes,
       defaultRelayId,
       syncDefaultMemberLogin: aggregate?.syncDefaultMemberLogin === true,
-      autoReviewRelayId
+      autoReviewRelayId,
+      memoryRelayId,
+      memoryExtractModel,
+      memoryConsolidationModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1631,7 +1646,10 @@ ${key} = ${value}`]);
         routes: normalizeAggregateRoutes(aggregate.routes ?? []),
         defaultRelayId: aggregate.defaultRelayId ?? "",
         syncDefaultMemberLogin: aggregate.syncDefaultMemberLogin === true,
-        autoReviewRelayId: aggregate.autoReviewRelayId ?? ""
+        autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
+        memoryRelayId: aggregate.memoryRelayId ?? "",
+        memoryExtractModel: aggregate.memoryExtractModel ?? "",
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
       }
     };
   }
