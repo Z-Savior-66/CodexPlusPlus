@@ -1,11 +1,14 @@
 mod agent_collaboration_commands;
 mod extension_creator_commands;
+mod deepseek_tools_commands;
+mod image_mcp_commands;
 mod agent_launch_commands;
 mod agent_mcp_commands;
 mod auto_takeover;
 mod claude_auto_takeover;
 pub mod commands;
 mod computer_use_commands;
+mod codex_wsl_sync_commands;
 mod config_doctor_commands;
 mod cu_pip;
 mod dsh_plugin_commands;
@@ -401,6 +404,8 @@ pub fn run() {
             extension_publish_commands::extension_publish_request,
             extension_curation_commands::extension_curation_request,
             extension_creator_commands::extension_creator_request,
+            deepseek_tools_commands::deepseek_tools_request,
+            image_mcp_commands::image_mcp_request,
             commands::backend_version,
             commands::startup_options,
             commands::consume_pending_manager_navigation,
@@ -419,11 +424,13 @@ pub fn run() {
             commands::stop_codex_plus,
             commands::load_settings,
             config_doctor_commands::config_doctor_request,
+            codex_wsl_sync_commands::codex_wsl_sync_request,
             remote_control_commands::remote_control_request,
             remote_control_commands::chat_robot_request,
             commands::load_request_logs,
             commands::load_request_flow,
             commands::clear_request_logs,
+            commands::reveal_log_file,
             commands::cancel_request_log_live,
             commands::dictation_local_model_status,
             commands::enable_local_sensevoice_for_claude,

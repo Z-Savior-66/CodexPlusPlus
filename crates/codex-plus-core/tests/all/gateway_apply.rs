@@ -3377,6 +3377,8 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
         memory_relay_id: String::new(),
         memory_extract_model: String::new(),
         memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
     };
     let settings = BackendSettings {
         relay_profiles: vec![
@@ -3405,7 +3407,10 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
         gateway.provider(&imported_a).unwrap().linked_codex_relay.as_deref(),
         Some("relay-a")
     );
-    let group = gateway.group(result.group.as_deref().unwrap()).unwrap();
+    // Codex 的聚合导入进 Codex 自己的模型组列表，不动各 Agent 共用的那份。
+    assert!(gateway.shared_groups().is_empty());
+    let codex_view = gateway.for_agent(&ToolId::Codex);
+    let group = codex_view.group(result.group.as_deref().unwrap()).unwrap();
     assert_eq!(group.name, "聚合 agg");
     assert_eq!(group.mode, GroupMode::Weighted);
     let imported_b = gateway
@@ -3447,7 +3452,7 @@ fn direct_aggregates_move_into_the_gateway_as_linked_providers_and_a_group() {
     let again = import_codex_aggregate(store, &settings, "agg", None).unwrap();
     assert_eq!(again.added, 0);
     assert_eq!(again.group, result.group);
-    assert_eq!(store.load().unwrap().groups.len(), 1);
+    assert_eq!(store.load().unwrap().groups_for("codex").len(), 1);
 
     // 按模型聚合：成员进池就够了，不建组。
     let by_model = import_codex_aggregate(store, &settings, "by-model", None).unwrap();

@@ -1171,7 +1171,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       };
     });
   }
@@ -1486,6 +1488,11 @@ ${key} = ${value}`]);
     );
     const memoryExtractModel = memoryRelayId ? (aggregate?.memoryExtractModel ?? "").trim() : "";
     const memoryConsolidationModel = memoryRelayId ? (aggregate?.memoryConsolidationModel ?? "").trim() : "";
+    const titleRelayId = normalizeAggregateDefaultRelayId(
+      aggregate?.titleRelayId,
+      new Set(members.map((member) => member.profileId))
+    );
+    const titleModel = titleRelayId ? (aggregate?.titleModel ?? "").trim() : "";
     return {
       strategy: modelAggregationEnabled ? "failover" : strategy,
       modelAggregationEnabled,
@@ -1496,7 +1503,9 @@ ${key} = ${value}`]);
       autoReviewRelayId,
       memoryRelayId,
       memoryExtractModel,
-      memoryConsolidationModel
+      memoryConsolidationModel,
+      titleRelayId,
+      titleModel
     };
   }
   function clampAggregateWeight(value) {
@@ -1649,7 +1658,9 @@ ${key} = ${value}`]);
         autoReviewRelayId: aggregate.autoReviewRelayId ?? "",
         memoryRelayId: aggregate.memoryRelayId ?? "",
         memoryExtractModel: aggregate.memoryExtractModel ?? "",
-        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? ""
+        memoryConsolidationModel: aggregate.memoryConsolidationModel ?? "",
+        titleRelayId: aggregate.titleRelayId ?? "",
+        titleModel: aggregate.titleModel ?? ""
       }
     };
   }
@@ -1764,6 +1775,7 @@ ${key} = ${value}`]);
     agentModels: () => agentModels,
     agentName: () => agentName,
     agentPoolProviders: () => agentPoolProviders,
+    allGroups: () => allGroups,
     appendGroupMembers: () => appendGroupMembers,
     averageDuration: () => averageDuration,
     axisLabelIndexes: () => axisLabelIndexes,
@@ -1800,8 +1812,10 @@ ${key} = ${value}`]);
     groupModeDescription: () => groupModeDescription,
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
+    groupOwner: () => groupOwner,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
+    groupsForAgent: () => groupsForAgent,
     imageModelLabel: () => imageModelLabel,
     importCandidates: () => importCandidates,
     isDirectProxy: () => isDirectProxy,
@@ -1825,6 +1839,8 @@ ${key} = ${value}`]);
     parseKeyLimit: () => parseKeyLimit,
     parseWeight: () => parseWeight,
     patternMatches: () => patternMatches,
+    payloadForAgent: () => payloadForAgent,
+    payloadForGroupEditor: () => payloadForGroupEditor,
     pendingImportCount: () => pendingImportCount,
     pendingImports: () => pendingImports,
     pickerSections: () => pickerSections,
@@ -1860,6 +1876,7 @@ ${key} = ${value}`]);
     speedOf: () => speedOf,
     splitModels: () => splitModels,
     subscriptionBlockReason: () => subscriptionBlockReason,
+    toGatewayPreset: () => toGatewayPreset,
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
@@ -2342,6 +2359,40 @@ ${count + 1}`;
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function groupOwner(agent) {
+    return agent === "claude-desktop-local" ? "claude-desktop" : agent;
+  }
+  function groupsForAgent(payload, agent) {
+    const owner = groupOwner(agent);
+    return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
+  }
+  var agentPayloads = /* @__PURE__ */ new WeakMap();
+  function payloadForAgent(payload, agent) {
+    if (!payload) return payload;
+    const groups = groupsForAgent(payload, agent);
+    if (groups === payload.groups) return payload;
+    let cache2 = agentPayloads.get(payload);
+    if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
+    let scoped = cache2.get(agent);
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    return scoped;
+  }
+  function allGroups(payload) {
+    const seen = /* @__PURE__ */ new Set();
+    const groups = [];
+    for (const group of [...payload?.groups ?? [], ...(payload?.agentGroups ?? []).flatMap((view) => view.groups)]) {
+      if (seen.has(group.id)) continue;
+      seen.add(group.id);
+      groups.push(group);
+    }
+    return groups;
+  }
+  function payloadForGroupEditor(payload, agent) {
+    const scoped = payloadForAgent(payload, agent);
+    if (!scoped) return scoped;
+    const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
+    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+  }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
   }
@@ -2521,7 +2572,8 @@ ${count + 1}`;
   }
   function groupDisplayName(payload, model) {
     const key = model.trim().toLowerCase();
-    return payload?.groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
+    return found(payload?.groups ?? []) ?? found(allGroups(payload));
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2804,7 +2856,7 @@ ${count + 1}`;
     const requested = groupDisplayName(payload, record.requestedModel || record.model) ?? (record.requestedModel || record.model);
     const plan = record.planned.map((member) => `${maskAccountName(member.relayName)}/${groupDisplayName(payload, member.model) ?? member.model}`).join(", ");
     if (record.groupId) {
-      const group = payload?.groups.find((item) => item.id === record.groupId);
+      const group = groupsForAgent(payload, agent).find((item) => item.id === record.groupId) ?? allGroups(payload).find((item) => item.id === record.groupId);
       lines.push({ tone: "muted", text: "{0} 请求 {1}，交给模型组「{2}」：{3}", args: [who, requested, group?.name ?? record.groupId, plan] });
       if (record.planned[0]) lines.push({ tone: "step", text: "{0} 排在第一个。", args: [maskAccountName(record.planned[0].relayName)] });
     } else {
@@ -2937,7 +2989,7 @@ ${count + 1}`;
       model: preset.model,
       modelList: preset.modelList ?? (preset.model ? [preset.model] : []),
       section,
-      apiKeyUrl: preset.apiKeyUrl
+      apiKeyUrl: preset.apiKeyUrl || preset.websiteUrl
     };
   }
   function gatewayPresets(sponsors = []) {

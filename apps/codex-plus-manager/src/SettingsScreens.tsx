@@ -4,6 +4,7 @@ import { Copy, Download, Github, ExternalLink, Play, MessageCircle, RefreshCw, S
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
+import { CodexWslSyncSection } from "./CodexWslSyncSection";
 import { ConfigDoctorPanel } from "./ConfigDoctorPanel";
 import { Switch } from "./gateway-ui";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
@@ -493,6 +494,8 @@ export function MaintenanceScreen({
           </CxRow>
         </CxCard>
       </CxSection>
+      {/* WSL 只在 Windows 上有：工作位置选 WSL 时 WSL 侧是另一份 CODEX_HOME（#3235）。 */}
+      {enhancementPlatform === "windows" ? <CodexWslSyncSection /> : null}
       <CxSection id="codex-settings-manual-launch" title={t("高级")}>
         <CxCard>
           {advanced}
