@@ -63,6 +63,8 @@ fn deepseek_input() -> ProviderInput {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -89,6 +91,8 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -1658,7 +1662,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     create_provider(
         &ctx.gateway,
         &ProviderInput {
-            name: "ChatGPT Pro · 2649340134@qq.com".into(),
+            name: "ChatGPT Pro · 1000000001@example.com".into(),
             base_url: "https://relay.test/v1".into(),
             protocol: RelayProtocol::Responses,
             keys: vec!["sk-relay".into()],
@@ -1672,6 +1676,8 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            zstd_request_compression: None,
+            compaction_model: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,
@@ -1727,12 +1733,12 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
         "{opus}"
     );
     // 分组名和描述显示在 Codex 的模型选择器里，账号要打码。
-    assert_eq!(opus["codex_plus_group"], "ChatGPT Pro · 26****34@qq.com");
+    assert_eq!(opus["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
     assert!(
         !opus["description"]
             .as_str()
             .unwrap_or_default()
-            .contains("2649340134"),
+            .contains("1000000001"),
         "悬停说明里也不能有原始账号：{}",
         opus["description"]
     );
@@ -1742,11 +1748,11 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let pinned = model(&format!("{deepseek_id}/deepseek-v4-pro"));
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
-    let second_id = profile_id_of(ctx, "ChatGPT Pro · 2649340134@qq.com");
+    let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
     let second = model(&format!("{second_id}/deepseek-v4-pro"));
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
-    assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 26****34@qq.com");
+    assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
     let auto = model("deepseek-v4-pro");
     assert_eq!(auto["display_name"], "DeepSeek-V4-Pro（自动）");
     assert_eq!(auto["codex_plus_group"], "自动组");
@@ -1813,7 +1819,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     );
     assert_eq!(
         ui["codex_plus_group_id"],
-        profile_id_of(ctx, "ChatGPT Pro · 2649340134@qq.com")
+        profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com")
     );
 
     // 关掉「模型名后带供应商」：同名几份的显示名只差看不见的零宽字符，去掉它们都是模型名本身，但互不相同。
@@ -1876,6 +1882,8 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 strip_responses_image_detail: None,
                 strip_responses_output_encrypted_content: None,
                 image_compress: None,
+                zstd_request_compression: None,
+                compaction_model: None,
                 disable_tool_search: None,
                 multi_agent: None,
                 custom_headers: None,
@@ -4987,6 +4995,8 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5183,6 +5193,8 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         strip_responses_image_detail: None,
         strip_responses_output_encrypted_content: None,
         image_compress: None,
+        zstd_request_compression: None,
+        compaction_model: None,
         disable_tool_search: None,
         multi_agent: None,
         custom_headers: None,
@@ -5681,6 +5693,8 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             strip_responses_image_detail: None,
             strip_responses_output_encrypted_content: None,
             image_compress: None,
+            zstd_request_compression: None,
+            compaction_model: None,
             disable_tool_search: None,
             multi_agent: None,
             custom_headers: None,

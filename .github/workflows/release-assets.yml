@@ -231,10 +231,13 @@ jobs:
           version="${TAG#v}"
           installer="CodexPlusPlus-$version-windows-x64-setup.exe"
           gh release view "$TAG" --json assets,body,isDraft > release.json
-          INSTALLER="$installer" node <<'NODE'
+          mkdir -p release-assets
+          gh release download "$TAG" --pattern "$installer" --dir release-assets --repo "$GH_REPO"
+          sha256=$(sha256sum "release-assets/$installer" | cut -d ' ' -f1)
+          INSTALLER="$installer" SHA256="$sha256" node <<'NODE'
           const fs = require("fs");
           const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
-          const { GH_REPO: repo, TAG: tag, INSTALLER: installer } = process.env;
+          const { GH_REPO: repo, TAG: tag, INSTALLER: installer, SHA256: sha256 } = process.env;
           if (!release.isDraft) {
             throw new Error("只能更新发行草稿的附件");
           }
@@ -250,9 +253,14 @@ jobs:
           const baseUrl = `https://github.com/${repo}/releases`;
           const payload = {
             version: tag,
+            prerelease: tag.includes("-"),
             url: `${baseUrl}/tag/${tag}`,
             body,
-            assets: [{ name: installer, url: `${baseUrl}/download/${tag}/${encodeURIComponent(installer)}` }]
+            assets: [{
+              name: installer,
+              url: `${baseUrl}/download/${tag}/${encodeURIComponent(installer)}`,
+              sha256: sha256.toLowerCase(),
+            }]
           };
           fs.writeFileSync("release-notes.md", body, "utf8");
           fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
