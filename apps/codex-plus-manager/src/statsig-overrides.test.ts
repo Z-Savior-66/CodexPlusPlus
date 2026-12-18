@@ -268,6 +268,89 @@ it("客户端忽略适配器时回退，换成兼容实例后可重新应用", a
   assert.equal(compatible.checkGate(target), true);
 });
 
+async function nativeTimeline() {
+  const source = await readFile(NATIVE_HINTS_URL, "utf8");
+  const entry = "app://-/assets/123.abc.js";
+  const atom = () => ({ resolve() {} });
+  const api = { q: atom(), A: atom(), L: atom(), Q: atom() };
+  const factory = () => ["itemDetailReaders", "setItemDetailsOpen", "turnEntityKeys"];
+  const props = { hostId: "local", conversationId: "first" };
+  const state = { status: "inProgress", edits: [] as string[], starts: 0, stops: 0 };
+  const details: string[] = [];
+  function get(resource: unknown, key: { threadId: string; entityKey: string; itemId: string }) {
+    if (resource === api.q) return [{ ...key, entityKey: "previous" }, { ...key, entityKey: "current" }];
+    if (resource === api.A) return { status: state.status };
+    if (resource === api.L) return [
+      { type: "commandExecution", itemId: "command" },
+      ...state.edits.map(itemId => ({ type: "fileChange", itemId })),
+    ];
+    if (resource === api.Q) details.push([key.threadId, key.entityKey, key.itemId].join("/"));
+  }
+  const watchers = new Set<() => void>();
+  const scope = {
+    scope: { __scopeBrand: "AppScope" },
+    watch(read: (ctx: { get: typeof get }) => void) {
+      state.starts++;
+      const run = () => read({ get });
+      watchers.add(run);
+      run();
+      return () => { state.stops++; watchers.delete(run); };
+    },
+  };
+  const composer = {
+    closest: () => null,
+    __reactFiber$root: { memoizedProps: props, memoizedState: { memoizedState: [scope] } },
+  };
+  const document = Object.assign(new EventTarget(), {
+    readyState: "complete", scripts: [{ type: "module", src: entry }], querySelectorAll: () => [composer],
+  });
+  const load = async (src: string) => {
+    assert.equal(src, entry);
+    return { __webpack_require__: { c: { view: { exports: api } }, m: { view: factory } } };
+  };
+  const page = { location: new URL("app://-/index.html"), document };
+  const sync = new Function("globalThis", "load", `return (${source.replace("import(src)", "load(src)")});`)(page, load);
+  return { sync, props, document, state, details, update: () => watchers.forEach(run => run()) };
+}
+
+it("在首屏订阅本轮文件详情，跳过历史记录、普通命令和已结束轮次", async () => {
+  const { sync, document, state, details, update } = await nativeTimeline();
+  document.readyState = "loading";
+  const entries = document.scripts.splice(0);
+  sync(true);
+  document.scripts.push(...entries);
+  document.readyState = "interactive";
+  document.dispatchEvent(new Event("DOMContentLoaded"));
+  await new Promise(resolve => setImmediate(resolve));
+  sync(true);
+  assert.equal(state.starts, 1);
+  assert.deepEqual(details, []);
+  state.edits.push("a", "b");
+  update();
+  assert.deepEqual(details, ["first/current/a", "first/current/b"]);
+  state.status = "completed";
+  update();
+  assert.equal(details.length, 2);
+});
+
+it("准备期间关闭不订阅，切换会话和关闭提示会停止旧订阅", async () => {
+  const { sync, state, props, details, update } = await nativeTimeline();
+  sync(true);
+  sync(false);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(state.starts, 0);
+  sync(true);
+  await new Promise(resolve => setImmediate(resolve));
+  props.conversationId = "second";
+  sync(true);
+  state.edits.push("edit");
+  update();
+  sync(false);
+  update();
+  assert.equal(state.stops, 2);
+  assert.deepEqual(details, ["second/current/edit"]);
+});
+
 it("开关打开时强制列出的闸门，checkGate 与 getFeatureGate 都能读到", async () => {
   const client = fakeClient({ "1174206456": false, "2120612410": false, "999": false });
   const app = await runtime(client, { loaded: true, enabled: true });

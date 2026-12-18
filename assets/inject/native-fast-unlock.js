@@ -813,8 +813,9 @@
     const active = activeRewriters();
     const features = { fast: runtime.status().enabled, picker: root.__codexPlusGatewayPickerPatchRequested === true };
     if (!active.length && !features.picker) return { ok: false, modules: [], diagnostics: { reason: "disabled", rewriters: {} } };
-    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个，
-    // 只取前 4 个会漏掉 runtime 而退回 Vite 发现（missing-app-initial，issue #3103）。上限只防异常页面。
+    if (document?.readyState === "loading") {
+      await new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
+    }
     const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
       try {
         const parsed = new URL(src);
@@ -824,11 +825,12 @@
       } catch {
         return false;
       }
-    }).slice(0, 12);
+    });
     const rspack = root.__codexPlusNativeFastRspack;
     if ((features.fast || features.picker) && rspack) {
       const candidates = [];
-      for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
+      // Rspack 的 runtime 位于入口脚本末尾，26.1215 已有 24 个入口。
+      for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url)).slice(-12)) {
         let source;
         try { source = await (options.fetchText ?? defaultFetchText)(url); } catch { continue; }
         if (typeof source === "string" && source.length <= moduleSourceLimit && rspack.isRuntime(source)) candidates.push({ url, source });
@@ -849,7 +851,7 @@
         }
       }
     }
-    const discovered = await discoverModules(entries, active, options.fetchText);
+    const discovered = await discoverModules(entries.slice(0, 12), active, options.fetchText);
     return prepareModules(discovered);
   }
 

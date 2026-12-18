@@ -2520,6 +2520,49 @@ async fn degraded_packaged_launch_captures_identity_before_monitoring_and_keeps_
 }
 
 #[tokio::test]
+async fn file_change_hints_do_not_request_a_page_reload() {
+    let _state = crate::common::IsolatedTestState::new();
+    for enhancements_enabled in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let app_dir = temp.path().join("Codex.app");
+        std::fs::create_dir(&app_dir).unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let settings = BackendSettings {
+            enhancements_enabled,
+            relay_profiles_enabled: false,
+            codex_app_native_file_change_hints: true,
+            codex_app_native_fast_unlock: false,
+            codex_app_native_predictions: false,
+            ..BackendSettings::default()
+        };
+        let settings_path = temp.path().join("settings.json");
+        codex_plus_core::settings::SettingsStore::new(settings_path.clone())
+            .save(&settings)
+            .unwrap();
+        let mut hooks = FakeHooks::new(events.clone()).with_settings(settings);
+        hooks.native_file_change_hints_settings_path = Some(settings_path);
+        let handle = launch_and_inject_with_hooks(
+            LaunchOptions {
+                app_dir: Some(app_dir),
+                debug_port: 0,
+                status_store: StatusStore::new(temp.path().join("latest-status.json")),
+                ..LaunchOptions::default()
+            },
+            &hooks,
+        )
+        .await
+        .unwrap();
+        handle.stop_native_file_change_hints().await;
+        let events = events.lock().unwrap();
+        assert!(!events.iter().any(|event| event.starts_with("native-modules:")));
+        assert_eq!(
+            events.iter().any(|event| event.starts_with("inject:")),
+            enhancements_enabled
+        );
+    }
+}
+
+#[tokio::test]
 async fn file_change_hints_can_start_after_launch_with_enhancements_disabled() {
     use tokio::io::AsyncReadExt;
 

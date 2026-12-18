@@ -462,20 +462,26 @@ test("Rspack document preparation discovers numbered entries and preserves the i
   assert.equal((await api.prepareDocumentModules(options)).diagnostics.reason, "disabled");
 });
 
-test("Rspack document preparation finds the runtime after four leading entry scripts (issue #3103)", async () => {
+test("入口尚未加载完时，等待文档就绪再查找 Rspack 末尾的运行时（#3103）", async () => {
   const window = context();
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "native-fast-rspack.js"), "utf8"), { window, Error, URL });
   const api = window.__codexPlusNativeFastUnlock;
-  // 26.1111 起 index.html 有 5 个入口，runtime 排在最后；前面的都是普通分块。
   const runtimeUrl = "app://-/assets/348410.abcdef.js";
-  const leading = ["903838.a1", "203305.b2", "727403.c3", "936243.d4"].map(name => `app://-/assets/${name}.js`);
+  const document = Object.assign(new EventTarget(), {
+    readyState: "loading",
+    scripts: Array.from({ length: 23 }, (_, id) => ({ src: `app://-/assets/${id}.abc.js` })),
+  });
   const fetched = [];
-  const result = await api.prepareDocumentModules({
+  const preparing = api.prepareDocumentModules({
     location: new URL("app://-/index.html"),
-    document: { scripts: [...leading, runtimeUrl].map(src => ({ src })) },
+    document,
     fetchText: async value => { fetched.push(value); return value === runtimeUrl ? reorderedRuntimeSource : chunkSource; },
     readRspackFactories: async () => inlineFixtures(),
   });
+  document.scripts.push({ src: runtimeUrl });
+  document.readyState = "interactive";
+  document.dispatchEvent(new Event("DOMContentLoaded"));
+  const result = await preparing;
   assert.equal(result.ok, true, JSON.stringify(result.diagnostics));
   assert.ok(fetched.includes(runtimeUrl));
   assert.equal(result.modules[0].url, "app://-/assets/782259.abcdef.js");
