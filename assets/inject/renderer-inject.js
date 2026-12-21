@@ -71,8 +71,13 @@
     const config = window.__CODEX_PLUS_FORCE_CHINESE_LOCALE__;
     if (!config) return;
     const enabled = config.enabled === true;
-    const locale = typeof config.locale === "string" && config.locale ? config.locale : "zh-CN";
-    const installationKey = `2:${enabled ? "on" : "off"}:${locale}`;
+    // locale 語義：字串＝強制該語種；null＝跟隨系統（localeOverride 寫回預設 null、
+    // 不覆寫 navigator）；缺陣列／舊版無此鍵＝"zh-CN" 相容舊配置。
+    const locale = typeof config.locale === "string" && config.locale
+      ? config.locale
+      : (config.locale === null ? null : "zh-CN");
+    // key 升版：locale 可能是字串或 null，模式變更（含 off→system）都要觸發重裝。
+    const installationKey = `3:${enabled ? "on" : "off"}:${locale === null ? "null" : locale}`;
     if (window.__codexPlusForceChineseLocaleInstalled === installationKey) return;
     window.__codexPlusForceChineseLocaleInstalled = installationKey;
     const languages = [locale, "zh", "en-US", "en"];
@@ -85,14 +90,21 @@
         const value = JSON.parse(window.localStorage.getItem(managedLocaleStorageKey) || "null");
         if (!value || typeof value !== "object") return null;
         // 兼容旧版受管记录键名 `applied`（#3523）。
-        const appliedLocale = typeof value.appliedLocale === "string"
-          ? value.appliedLocale
-          : (typeof value.applied === "string" ? value.applied : null);
-        if (!appliedLocale) return null;
-        return {
-          appliedLocale,
-          previousValue: value.previousValue ?? null,
-        };
+        // `appliedLocale` 键存在即为受管记录：值可为 null（跟随系统模式写回
+        // 默认值），回滚只还原自己写过的值。
+        if ("appliedLocale" in value) {
+          return {
+            appliedLocale: typeof value.appliedLocale === "string" ? value.appliedLocale : null,
+            previousValue: value.previousValue ?? null,
+          };
+        }
+        if (typeof value.applied === "string") {
+          return {
+            appliedLocale: value.applied,
+            previousValue: value.previousValue ?? null,
+          };
+        }
+        return null;
       } catch {
         return null;
       }
@@ -190,10 +202,15 @@
     // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
     const isCodexUiStuckInEnglish = () => {
       try {
-        if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
+        // 跟随系统模式 locale 为 null，读真实系统语种（navigator 未被覆写）。
+        const effectiveLocale = locale || navigator.language || "";
+        if (!/^zh(?:\b|[-_])/i.test(effectiveLocale)) return false;
         const text = String(document?.body?.innerText || "");
         if (!text) return false;
-        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
+        // 前三个是简中语言包标记，后三个是繁中（zh-TW.json）标记：界面已渲染
+        // 任一中文即不算卡英文。
+        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")
+          || text.includes("新對話") || text.includes("跳至內容") || text.includes("我們要打造什麼")) {
           return false;
         }
         return (
@@ -225,8 +242,14 @@
           }
           return;
         }
-        if (!managed) {
-          writeManagedLocale({ appliedLocale: locale, previousValue: currentValue });
+        // 受管记录描述的模式与本次要应用的 locale 不一致（例如上一轮是别的
+        // 模式写的）时要刷新：当前值正是上次自己写的就保留原始回滚值，否则
+        // 把当前值当作新的回滚目标。
+        if (!managed || managed.appliedLocale !== locale) {
+          const previousValue = managed && currentValue === managed.appliedLocale
+            ? (managed.previousValue ?? null)
+            : currentValue;
+          writeManagedLocale({ appliedLocale: locale, previousValue });
         }
         await writeLocaleOverride(locale);
         reloadAfterLocaleChange(locale);
@@ -240,6 +263,14 @@
         return;
       }
       const previousValue = managed.previousValue ?? null;
+      if (currentValue === previousValue) {
+        // 当前值已等于要还原的值（例如用户自己改回了默认）：只清受管记录，
+        // 不写不刷新。
+        writeManagedLocale(null);
+        clearLocaleReloadMarker();
+        clearLateLocalePatchReload();
+        return;
+      }
       await writeLocaleOverride(previousValue);
       writeManagedLocale(null);
       clearLateLocalePatchReload();
@@ -266,8 +297,12 @@
       }
     };
 
-    defineNavigatorGetter("language", locale);
-    defineNavigatorGetter("languages", languages);
+    // 跟随系统模式（locale 为 null）：Statsig gate 照常补（语言包仍要加载），
+    // 但不覆写 navigator.language / languages，让 App 按真实系统语种渲染。
+    if (locale !== null) {
+      defineNavigatorGetter("language", locale);
+      defineNavigatorGetter("languages", languages);
+    }
 
     const patchI18nConfig = (dynamicConfig) => {
       if (!dynamicConfig || typeof dynamicConfig !== "object") return dynamicConfig;
@@ -493,7 +528,7 @@
   const codexPlusWindowZoomVar = "--codex-window-zoom";
   const codexDeleteVersion = "7";
   const codexExportVersion = "1";
-  const codexActionGroupVersion = "8";
+  const codexActionGroupVersion = "9";
   const codexArchiveRowActionsVersion = "1";
   const codexArchiveDeleteAllVersion = "2";
   const codexConversationViewVersion = "1";
@@ -521,7 +556,7 @@
   const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
-  const codexThreadScrollListenerVersion = "6";
+  const codexThreadScrollListenerVersion = "7";
   const codexThreadScrollUserIntentVersion = "dispatcher:2";
   const codexPlusDreamSkinStyleId = "codex-dream-skin-style";
   const codexPlusDreamSkinPlatform = String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || "macos");
@@ -546,6 +581,7 @@
   window.__codexPlusConversationViewCleanup = null;
   const selectors = {
     sidebarThread: "[data-app-action-sidebar-thread-id]",
+    sidebarScrollRoot: 'aside.app-shell-left-panel, nav.sidebar-foreground, nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], [data-app-action-sidebar-thread-id]',
     threadTitle: "[data-thread-title]",
     appHeader: '[data-app-shell-titlebar], [class*="ApplicationMenuTopBar"], .app-header-tint',
     archiveNav: 'button[aria-label="已归档对话"], button[aria-label="Archived conversations"]',
@@ -630,45 +666,89 @@
   } catch (_) {}
 
   /**
-   * 注入端界面语言判断：
-   * 1. 管理器显式切到英文（settings.uiLanguage === "en"）时返回 true；
-   * 2. Codex 宿主显式声明英文（<html lang="en...">）时返回 true；
-   * 3. 中文界面及未声明 lang 的单测环境默认走中文，避免影响既有断言。
+   * 注入端界面语言判断（三态）：
+   * 1. 管理器显式把 uiLanguage 切到 "en" / "zh-TW" 时跟随；
+   * 2. Codex 宿主显式声明 <html lang="en..."> 或 "zh-TW"/"zh-Hant..." 时跟随；
+   * 3. 中文界面及未声明 lang 的单测环境默认走简体中文，避免影响既有断言。
    */
-  function codexPlusUiIsEnglish() {
+  function codexPlusUiLanguage() {
     try {
       const pref = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
         ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
         : "";
-      if (pref === "en") return true;
+      if (pref === "en") return "en";
+      if (pref === "zh-tw" || pref === "zh-hant") return "zh-tw";
       const lang = String(document?.documentElement?.lang || "").trim();
-      return /^en(?:\b|[-_])/i.test(lang);
+      if (/^en(?:\b|[-_])/i.test(lang)) return "en";
+      if (/^zh(?:[-_](?:tw|hant))(?:$|[-_])/i.test(lang)) return "zh-tw";
+      return "zh";
     } catch (_) {
-      return false;
+      return "zh";
     }
   }
 
-  /** 注入端轻量双语文本选择：英文 Codex 下显示英文，中文下显示中文。 */
+  /** 兼容入口：界面是否英文（既有分片与测试依赖这个语义）。 */
+  function codexPlusUiIsEnglish() {
+    return codexPlusUiLanguage() === "en";
+  }
+
+  /** 是否需要走词典翻译：英文与繁中都翻译，简中零开销。 */
+  function codexPlusUiWantsTranslation() {
+    return codexPlusUiLanguage() !== "zh";
+  }
+
+  /** 注入端轻量双语文本选择：英文界面显示英文，繁中界面按词典转换，简中显示原文。 */
   function codexPlusL(zh, en) {
-    return codexPlusUiIsEnglish() && en ? en : zh;
+    const language = codexPlusUiLanguage();
+    if (language === "en" && en) return en;
+    if (language === "zh-tw") return codexPlusT(zh);
+    return zh;
   }
 
   const codexPlusHasChineseRe = /[\u4e00-\u9fff]/;
 
-  function codexPlusLookupPlainDict(text) {
-    if (typeof codexPlusInjectEnDict === "object" && codexPlusInjectEnDict && typeof codexPlusInjectEnDict[text] === "string") {
-      return codexPlusInjectEnDict[text];
+  /**
+   * 当前语言的翻译剖面：词典、后缀拼接表、正则模式表、模板表与复合标签分隔符。
+   * EN 机制最全；TW 只有词典与模板（正则与后缀拼接无法机械转换，未命中回退简中原文）；简中返回 null。
+   */
+  function codexPlusTranslationProfile() {
+    const language = codexPlusUiLanguage();
+    if (language === "en") {
+      return {
+        dict: typeof codexPlusInjectEnDict === "object" && codexPlusInjectEnDict ? codexPlusInjectEnDict : null,
+        appended: typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended ? codexPlusInjectEnAppended : null,
+        patterns: typeof codexPlusInjectEnPatterns !== "undefined" && Array.isArray(codexPlusInjectEnPatterns) ? codexPlusInjectEnPatterns : null,
+        templates: typeof codexPlusInjectEnTemplates === "object" && codexPlusInjectEnTemplates ? codexPlusInjectEnTemplates : null,
+        separators: [[" · ", " · "], ["：", ": "], [" / ", " / "], ["，", ", "]],
+      };
     }
-    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended && typeof codexPlusInjectEnAppended[text] === "string") {
-      return codexPlusInjectEnAppended[text];
+    if (language === "zh-tw") {
+      return {
+        dict: typeof codexPlusInjectTwDict === "object" && codexPlusInjectTwDict ? codexPlusInjectTwDict : null,
+        appended: null,
+        patterns: null,
+        templates: typeof codexPlusInjectTwTemplates === "object" && codexPlusInjectTwTemplates ? codexPlusInjectTwTemplates : null,
+        separators: [[" · ", " · "], ["：", "："], [" / ", " / "], ["，", "，"]],
+      };
     }
     return null;
   }
 
-  /** 按英文词典、后缀拼接表和正则模式表把一段中文翻译成英文（含递归翻译捕获组与复合短语）。 */
+  function codexPlusLookupPlainDict(text) {
+    const profile = codexPlusTranslationProfile();
+    if (!profile) return null;
+    if (profile.dict && typeof profile.dict[text] === "string") return profile.dict[text];
+    // EN 的后缀拼接表同时充当精确匹配词典（历史行为，保持不变）。
+    if (profile.appended && typeof profile.appended[text] === "string") return profile.appended[text];
+    return null;
+  }
+
+  /** 按当前语言的词典、后缀拼接表和正则模式表把一段中文翻译过去（含递归翻译捕获组与复合短语）。 */
   function codexPlusTranslatePlainText(raw, depth = 0) {
     if (typeof raw !== "string" || !raw || depth > 4) return raw;
     if (!codexPlusHasChineseRe.test(raw)) return raw;
+    const profile = codexPlusTranslationProfile();
+    if (!profile) return raw;
     const trimmed = raw.trim();
     if (!trimmed) return raw;
     const preserveWrap = (translated) => (translated === trimmed ? raw : raw.replace(trimmed, translated));
@@ -676,17 +756,17 @@
     const direct = codexPlusLookupPlainDict(trimmed);
     if (direct !== null) return preserveWrap(direct);
 
-    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended) {
-      for (const [suffix, english] of Object.entries(codexPlusInjectEnAppended)) {
+    if (profile.appended) {
+      for (const [suffix, translated] of Object.entries(profile.appended)) {
         if (trimmed.length > suffix.length && trimmed.endsWith(suffix)) {
           const head = codexPlusTranslatePlainText(trimmed.slice(0, -suffix.length), depth + 1);
-          return preserveWrap(`${head} ${english}`);
+          return preserveWrap(`${head} ${translated}`);
         }
       }
     }
 
-    if (typeof codexPlusInjectEnPatterns !== "undefined" && Array.isArray(codexPlusInjectEnPatterns)) {
-      for (const [pattern, replacement] of codexPlusInjectEnPatterns) {
+    if (profile.patterns) {
+      for (const [pattern, replacement] of profile.patterns) {
         if (!pattern.test(trimmed)) continue;
         const replaced = trimmed.replace(pattern, (...args) => {
           const captures = args.slice(1, -2);
@@ -703,7 +783,7 @@
     }
 
     // 复合标签兜底（如 "状态：已启用"、"模型 · 已保存"、"启用 / 停用"）
-    for (const [sep, outSep] of [[" · ", " · "], ["：", ": "], [" / ", " / "], ["，", ", "]]) {
+    for (const [sep, outSep] of profile.separators) {
       if (!trimmed.includes(sep)) continue;
       const parts = trimmed.split(sep);
       if (parts.length < 2 || parts.length > 6) continue;
@@ -720,27 +800,25 @@
     return raw;
   }
 
-  /** 注入页文本翻译入口：中文界面零开销原样返回，英文界面按词典与模式表翻译。 */
+  /** 注入页文本翻译入口：简中界面零开销原样返回，英文 / 繁中界面按词典与模式表翻译。 */
   function codexPlusT(zh) {
-    if (!codexPlusUiIsEnglish() || typeof zh !== "string") return zh;
+    if (typeof zh !== "string") return zh;
+    if (!codexPlusUiWantsTranslation()) return zh;
     return codexPlusTranslatePlainText(zh, 0);
   }
 
   /** 注入页模板翻译入口（对齐管理器 tf(key, args) 签名）。 */
   function codexPlusTf(key, args = []) {
     const list = Array.isArray(args) ? args : [];
-    const english = codexPlusUiIsEnglish();
-    const template = english
-      && typeof codexPlusInjectEnTemplates === "object"
-      && codexPlusInjectEnTemplates
-      && typeof codexPlusInjectEnTemplates[key] === "string"
-      ? codexPlusInjectEnTemplates[key]
+    const profile = codexPlusTranslationProfile();
+    const template = profile && profile.templates && typeof profile.templates[key] === "string"
+      ? profile.templates[key]
       : String(key);
     const rendered = template.replace(/\{(\d+)\}/g, (match, index) => {
       const value = list[Number(index)];
       return value === undefined || value === null ? match : String(value);
     });
-    if (!english) return rendered;
+    if (!profile) return rendered;
     return template === String(key) && codexPlusHasChineseRe.test(rendered)
       ? codexPlusTranslatePlainText(rendered, 0)
       : rendered;
@@ -750,7 +828,7 @@
   globalThis.__codexPlusTranslateText = codexPlusT;
   globalThis.__codexPlusTranslateTemplate = codexPlusTf;
 
-  /** 按词表与模式表把单条中文文案翻成英文；非英文界面或未命中时原样返回。 */
+  /** 按词表与模式表把单条中文文案翻成目标语言；简中界面或未命中时原样返回。 */
   function codexPlusTr(text) {
     return codexPlusT(text);
   }
@@ -779,60 +857,56 @@
     return style;
   }
 
-  // 原始中文快照（WeakMap 不泄露脱离节点）：英文下翻成英文，切回中文时原样还原。
+  // 只在当前值仍是上次译文时复用原文。宿主复用节点显示新数据后，旧记录立即失效。
   const codexPlusOriginTextMap = new WeakMap();
   const codexPlusOriginAttrMap = new WeakMap();
   const codexPlusObservedTranslateContainers = new WeakMap();
 
   /**
-   * 同步注入页容器的界面语言：
-   * - 英文模式下，把文本节点与 placeholder/aria-label/title 按词典+模式表翻译，并记住原始中文；
-   * - 切回中文模式时，把之前翻译过的节点无损恢复为原始中文；
-   * - 跳过 script/style/code/pre/textarea，绝不改写用户输入或代码片段。
+   * 同步注入页容器的界面语言。简繁同形或词典缺词时也要恢复原文，
+   * 避免切换语言后保留上一种译文。跳过用户输入和代码片段。
    */
   function codexPlusTranslateInjectedSubtree(root) {
     if (!root || typeof document === "undefined") return;
-    const english = codexPlusUiIsEnglish();
+    const translating = codexPlusUiWantsTranslation();
     const attrs = ["placeholder", "aria-label", "title"];
+    const sourceText = (cur, saved) => saved && cur === saved.out ? saved.zh : cur;
+    const translate = (zh) => translating && zh ? codexPlusTranslatePlainText(zh, 0) || zh : zh;
     const visitElement = (el) => {
       if (!el || el.nodeType !== 1) return;
       const tag = el.tagName;
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") return;
       let attrRecord = codexPlusOriginAttrMap.get(el);
       for (const attr of attrs) {
+        const saved = attrRecord?.[attr];
+        if (!translating && !saved) continue;
         const cur = el.getAttribute(attr);
-        if (english) {
-          if (!cur) continue;
-          const orig = codexPlusHasChineseRe.test(cur) ? cur : (attrRecord?.[attr]?.zh ?? null);
-          if (!orig) continue;
-          const next = codexPlusTranslatePlainText(orig, 0);
-          if (next && next !== orig) {
-            if (!attrRecord) {
-              attrRecord = {};
-              codexPlusOriginAttrMap.set(el, attrRecord);
-            }
-            attrRecord[attr] = { zh: orig, en: next };
-            if (cur !== next) el.setAttribute(attr, next);
+        const zh = sourceText(cur, saved);
+        const next = translate(zh);
+        if (next !== zh) {
+          if (!attrRecord) {
+            attrRecord = {};
+            codexPlusOriginAttrMap.set(el, attrRecord);
           }
-        } else if (attrRecord?.[attr] && cur === attrRecord[attr].en) {
-          el.setAttribute(attr, attrRecord[attr].zh);
+          if (!saved || saved.zh !== zh || saved.out !== next) attrRecord[attr] = { zh, out: next };
+        } else if (saved) {
+          delete attrRecord[attr];
         }
+        if (cur !== next) el.setAttribute(attr, next);
       }
       for (const child of el.childNodes) {
         if (child.nodeType === 3) {
-          const cur = child.nodeValue || "";
           const saved = codexPlusOriginTextMap.get(child);
-          if (english) {
-            const orig = codexPlusHasChineseRe.test(cur) ? cur : (saved?.zh ?? null);
-            if (!orig) continue;
-            const next = codexPlusTranslatePlainText(orig, 0);
-            if (next && next !== orig) {
-              codexPlusOriginTextMap.set(child, { zh: orig, en: next });
-              if (cur !== next) child.nodeValue = next;
-            }
-          } else if (saved && cur === saved.en) {
-            child.nodeValue = saved.zh;
+          if (!translating && !saved) continue;
+          const cur = child.nodeValue || "";
+          const zh = sourceText(cur, saved);
+          const next = translate(zh);
+          if (next !== zh) {
+            if (!saved || saved.zh !== zh || saved.out !== next) codexPlusOriginTextMap.set(child, { zh, out: next });
+          } else if (saved) {
+            codexPlusOriginTextMap.delete(child);
           }
+          if (cur !== next) child.nodeValue = next;
         } else if (child.nodeType === 1) {
           visitElement(child);
         }
@@ -841,17 +915,17 @@
     visitElement(root);
   }
 
-  /** 对动态重绘的注入容器挂轻量微任务合并观察器，仅英文模式激活，中文零开销。 */
+  /** 对动态重绘的注入容器挂轻量微任务合并观察器，仅英文 / 繁中模式激活，简中零开销。 */
   function codexPlusObserveInjectedContainer(root) {
     if (!root || typeof MutationObserver !== "function") return;
     if (codexPlusObservedTranslateContainers.has(root)) return;
     let scheduled = false;
     const observer = new MutationObserver(() => {
-      if (!codexPlusUiIsEnglish() || scheduled) return;
+      if (!codexPlusUiWantsTranslation() || scheduled) return;
       scheduled = true;
       queueMicrotask(() => {
         scheduled = false;
-        if (root.isConnected && codexPlusUiIsEnglish()) {
+        if (root.isConnected && codexPlusUiWantsTranslation()) {
           codexPlusTranslateInjectedSubtree(root);
         }
       });
@@ -860,7 +934,7 @@
     codexPlusObservedTranslateContainers.set(root, observer);
   }
 
-  /** 刷新页面上所有 Codex++ 注入容器的语言（中↔英即时切换，无需重启）。 */
+  /** 刷新页面上所有 Codex++ 注入容器的语言（简中↔英↔繁中即时切换，无需重启）。 */
   function codexPlusRefreshInjectedLocale() {
     if (typeof document === "undefined") return;
     const selector = [
@@ -901,12 +975,15 @@
     "- 有用的命令（构建、测试、启动）和它们最近一次的结果；": "- Useful commands (build, test, launch) and their latest results;",
     "- 用户的目标和约束；": "- User goals and constraints;",
     "- 还没解决的报错，原样摘录；": "- Unresolved errors, quoted verbatim;",
+    "1 分钟": "1 minute",
     "1. 目标：用户要完成什么，验收标准是什么。": "1. Goal: what the user wants to accomplish and the acceptance criteria.",
+    "10 分钟": "10 minutes",
     "14 天": "14 days",
     "2. 已做的决定和理由，包括否掉的方案及原因。": "2. Decisions & rationale: choices made, including rejected options and why.",
     "3. 当前进度：已完成的、正在做的。": "3. Progress: what is completed and what is in progress.",
     "30 天": "30 days",
     "4. 待办：按顺序列出下一步，标出卡住的地方。": "4. To-dos: list next steps in order and highlight any blockers.",
+    "5 分钟": "5 minutes",
     "5 小时": "5 hours",
     "5. 关键事实：文件路径、命令、报错原文、版本号、用户明确提出的要求和偏好。": "5. Key facts: file paths, commands, exact error messages, versions, and explicit user requirements or preferences.",
     "7 天": "7 days",
@@ -934,11 +1011,15 @@
     "Code mode 输出截断保护": "Code Mode Output Truncation Guard",
     "Code mode 预热": "Code Mode Warmup",
     "Code mode（仅此模式）": "Code Mode (Only)",
+    "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。": "In Codex 26.1212+, showing Ultra in the model picker is controlled by Statsig flag 1186680773 and Available Reasoning Levels.",
     "Codex App Tools（跨会话操控 MCP）": "Codex App Tools (Cross-Thread MCP)",
     "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop ships with the full suite of official Local Plugins (",
     "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "All experimental flags exposed by Codex App Server. Changes are written to config.toml under",
+    "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "WebSocket long-lived connections between Codex and Codex++ are enabled. Already-running Codex sessions need to be restarted or reloaded to switch to WebSocket.",
+    "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex talks to Codex++ over a long-lived WebSocket for lower latency. Only recommended when the upstream is a ChatGPT account or the OpenAI API; third-party relays often don't keep per-connection context, which loses context after tool calls. When off, Codex uses HTTP as in 2.6. Applies to new connections.",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex will restore the settings from before connecting to Local Service. Changes to be reverted are shown below.",
     "Codex 会话身份": "Codex session identity",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here.",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex pushes a remote default on startup when unset; once written here, config.toml takes precedence.",
     "Codex 启动时总是把它推成关闭；要开必须在这里写入（写进 config.toml 的值优先）。": "Codex always pushes this off on startup; to enable it, write it here (config.toml takes precedence).",
     "Codex 和工作使用额度已用完": "Codex and work usage limit reached",
@@ -955,6 +1036,7 @@
     "Codex 没有返回授权地址": "Codex did not return an authorization URL",
     "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex is currently aggregated via Local Service. Click Use on any provider to switch directly (Local Service will disconnect automatically).",
     "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex UI and built-in Plugin availability is mostly controlled by Statsig remote flags. Overrides here affect only local UI and local Plugin capabilities; server-side features (Cloud tasks, real quotas) are unchanged. Selections are saved in Codex++ settings and ",
+    "Codex 界面语言": "Codex UI Language",
     "Codex 界面还没准备好，稍后再试": "Codex UI is not ready yet. Try again shortly",
     "Codex 登录身份": "Codex sign-in identity",
     "Codex 的实时配置被改过": "Live Codex config was modified",
@@ -1120,6 +1202,8 @@
     "trigger 是一个符号开头的短前缀，例如 \"#\"、\"%\"、\"#issue\"": "trigger must be a short prefix starting with a symbol, e.g. \"#\", \"%\", \"#issue\"",
     "zsh fork 优化": "Zsh Fork Optimization",
     "{0} 秒": "{0} s",
+    "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。": "[model_providers.custom] in ~/.codex/config.toml explicitly sets supports_websockets = false, so Codex will keep using HTTP POST (preserving your choice).",
+    "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。": "[model_providers.custom] in ~/.codex/config.toml is missing supports_websockets = true, so existing sessions synced to custom or non-login mode will keep using HTTP POST.",
     "· 使用中": "· Active",
     "· 已停用": "· Disabled",
     "· 已接管原生倒计时": "· Native countdown taken over",
@@ -1230,12 +1314,14 @@
     "仅支持 PNG、JPEG、WebP 或 GIF 图片": "Only PNG, JPEG, WebP, and GIF images are supported.",
     "仅支持另一种模式的供应商": "Providers only supported in the other mode",
     "仅新标签页（new-tab）": "New tab only (new-tab)",
+    "仅显示最近 1,000 个会话": "Showing the 1,000 most recent chats",
     "仅直连": "Direct only",
     "仅聚合": "Aggregate only",
     "仅通知": "Notifications only",
     "介绍": "Description",
     "仍然开启": "Enable Anyway",
     "仍然打开": "Enable Anyway",
+    "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。": "Download and verify the classic portrait wallpaper from GitHub. This will not turn on skins. If the default theme is active, it will use this wallpaper.",
     "从上游获取模型": "Fetch models from upstream",
     "从共享供应商删除": "Remove from Shared Providers",
     "从共享供应商删除供应商": "Remove provider from Shared Providers",
@@ -1279,6 +1365,7 @@
     "会话启动阶段提前发现连接器暴露的资源清单。": "Discover resources exposed by Connectors early during session startup.",
     "会话在哪里运行": "Where sessions run",
     "会话在这里执行": "Sessions run here",
+    "会话完成时也会更新。": "Also refresh after each turn.",
     "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "The first turn has not been saved yet. Modify context settings after the first response finishes",
     "会话尚未切换到目标供应商，请重试": "The session has not switched to the target provider yet. Please try again.",
     "会话已切换，请重新打开上下文设置": "Conversation changed. Please reopen context settings",
@@ -1303,6 +1390,7 @@
     "会话镜像（钩子 → dsh 会话日志）": "Session mirror (hooks → dsh session log)",
     "低": "Low",
     "低风险": "Low risk",
+    "余量不超过 10% 时提醒": "Warn at 10% remaining or less",
     "余额查询失败": "Balance check failed",
     "作者": "Author",
     "你在为同一任务的下一段工作写交接摘要。读者是接手的模型，它看不到之前的对话。": "You are writing a handoff summary for the next phase of the same task. The reader is the incoming model, which cannot see prior messages.",
@@ -1312,6 +1400,7 @@
     "使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。": "Enter the signing secret if your bot uses signatures. When changing the webhook, enter the new bot’s signing secret as well.",
     "使用已登录的 ChatGPT 账号凭据": "Uses the signed-in ChatGPT account credentials",
     "使用更严格隔离的图片解码管线处理用户与工具图片。": "Process user and tool images through a more strictly isolated decoding pipeline.",
+    "使用系统选择器": "Use system folder picker",
     "使用要求": "Requirements",
     "使用说明": "Usage guide",
     "使用量": "Usage",
@@ -1332,6 +1421,7 @@
     "依次": "In order",
     "依次：按成员顺序，前一个答不了才换下一个，每个成员再按自己的 Key 轮换。": "In order: member by member, moving on only when one can't answer, each over its own keys.",
     "侧栏、主区和输入框的底色透出多少壁纸（0% 不透，100% 全透）。「跟随主题」用主题配色自带的透明度，没写的透出 30%。只存在本机设置里，不写进主题包。": "How much wallpaper shows through the sidebar, main area, and input box (0% opaque, 100% transparent). \"Follow theme\" uses the theme's built-in opacity (defaults to 30%). Stored locally only, not exported in theme packs.",
+    "侧栏底部": "Bottom of sidebar",
     "侧栏显示项目": "Sidebar items",
     "侧聊保存": "Side chat save",
     "侧边栏音频频谱动效": "Sidebar Audio Spectrum",
@@ -1340,6 +1430,7 @@
     "保存中…": "Saving…",
     "保存为普通会话": "Save as regular chat",
     "保存全局热键失败": "Failed to save global hotkey",
+    "保存分组": "Save group",
     "保存后信任我新建或改过的 hook": "Trust hooks I create or edit on save",
     "保存壁纸调节失败": "Failed to save wallpaper adjustments",
     "保存壁纸透出失败": "Failed to save wallpaper translucency",
@@ -1445,6 +1536,8 @@
     "再开一个 Codex 对话": "Open another Codex chat",
     "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。": "Sign in with another account to add to this provider and rotate across quotas. Opens your browser to sign in.",
     "写 stdin 需审批": "Approve Stdin Writes",
+    "写入 Codex 配置": "Write Codex config",
+    "写入兼容账号推理偏好失败": "Failed to save compat account reasoning preference",
     "决定将网页批注发给模型时何时自动附带对应区域截图。": "Choose when to automatically attach a region screenshot when sending web annotations to the model.",
     "决定点击其他应用时，Mini 浮窗是始终保持可见还是按需自动隐身。": "Choose whether the Mini overlay stays always visible or auto-hides when clicking other apps.",
     "冷却中": "Cooling down",
@@ -1488,6 +1581,7 @@
     "刷新 UI 配置": "Refresh UI config",
     "刷新中…": "Refreshing…",
     "刷新拓展": "Refresh extensions",
+    "刷新本地项目": "Refresh local projects",
     "刷新状态": "Refresh state",
     "前往配对": "Go to pairing",
     "前端请求路由": "Front-end request routes",
@@ -1507,6 +1601,7 @@
     "协作模式": "Collaboration Modes",
     "协作模式说明": "Collaboration mode instructions",
     "协议": "Protocol",
+    "协议池受限": "Mixed protocol pool",
     "协议转换": "Protocol conversion",
     "单位像素。": "In pixels.",
     "单文件脚本没有 README，说明见上方简介。": "Single-file scripts do not have a README; see the summary above.",
@@ -1514,6 +1609,10 @@
     "卡住": "Blocked",
     "危险操作": "Danger zone",
     "卸载": "Uninstall",
+    "卸载中…": "Uninstalling…",
+    "卸载后保留个人主题和素材。": "Personal themes and media are kept after uninstalling.",
+    "卸载旧版示例壁纸": "Uninstall classic sample wallpaper",
+    "卸载皮肤拓展": "Uninstall skin extension",
     "历史轮次补全": "History turn recovery",
     "历史轮次补载": "History Turn Recovery",
     "历史轮次补载（实验）": "Historical turn recovery (experimental)",
@@ -1548,8 +1647,10 @@
     "发布版本号不是有效的语义化版本（x.y.z）": "Enter a valid semantic version (x.y.z).",
     "取回仓库": "Clone repository",
     "取消": "Cancel",
+    "取消保存": "Cancel save",
     "取消即中断": "Cancel as Interrupt",
     "取消归档": "Unarchive",
+    "取消本轮结束后的自动保存": "Cancel saving at the end of this turn",
     "取消登录": "Cancel sign-in",
     "取消请求直接触发中断，不再等当前步骤跑完。": "Treat cancel requests as immediate interrupts instead of waiting for the current step.",
     "取消选中（Esc）": "Deselect (Esc)",
@@ -1775,7 +1876,12 @@
     "守护进程自动更新": "Daemon Auto-Update",
     "安全图片解码器": "Safe Image Decoder",
     "安装": "Install",
+    "安装中…": "Installing…",
+    "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。": "Installing keeps the original Codex appearance. You can enable the skin later. The portrait wallpaper is a separate download.",
     "安装失败": "Installation failed",
+    "安装失败，请检查 GitHub 连接及示例文件。": "Installation failed. Check the GitHub connection and sample file.",
+    "安装旧版示例壁纸": "Install classic sample wallpaper",
+    "安装皮肤拓展": "Install skin extension",
     "完全兼容": "Compatible",
     "完全控制": "Full control",
     "完全访问": "Full access",
@@ -1890,6 +1996,7 @@
     "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "Saved keys show only the first and last few characters; whichever key is selected will be used by Codex after saving.",
     "已保存，新建本地项目会使用此目录。": "Saved. New local projects will use this directory.",
     "已保存，留空保留": "Saved. Leave blank to keep it.",
+    "已保存，重启 Codex 后生效。": "Saved. Restart Codex to apply the change.",
     "已信任": "Trusted",
     "已修改": "Modified",
     "已停止": "Stopped",
@@ -1907,16 +2014,20 @@
     "已取消": "Cancelled",
     "已取消切换，未改动任何文件。": "Switch canceled; no files were modified.",
     "已取消导出，恢复记录仍保留在本机。": "Export canceled. The recovery log is still saved locally.",
+    "已取消自动保存，原旁支未改动": "Automatic save canceled. Your side chat is unchanged.",
     "已启用": "Enabled",
     "已启用的拓展注册的开关与操作。": "Toggles and actions registered by enabled extensions.",
+    "已回退 HTTP": "HTTP fallback active",
     "已在浏览器打开登录页，登录完成后回到这里。": "Sign-in page opened in your browser. Return here after signing in.",
     "已处理消息": "Processed messages",
     "已复制": "Copied",
     "已复制识别结果": "Transcript copied",
     "已复制输出": "Output copied",
     "已安装": "Installed",
+    "已安装人物壁纸，可单独卸载。": "The portrait wallpaper is installed. You can uninstall it separately.",
     "已安装（停用）": "Installed (Disabled)",
     "已导入": "Imported",
+    "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Reset virtual account Available Reasoning Efforts to defaults and verified (reload Codex if new chats in this window do not update immediately).",
     "已弃用": "Deprecated",
     "已归档": "Archived",
     "已打开": "Open",
@@ -1925,6 +2036,7 @@
     "已按 prompt 展开参数，按回车发送": "Arguments expanded from prompt; press Enter to send",
     "已收藏（在 Codex++ 里收藏的模型）": "Starred (models starred in Codex++)",
     "已断开本地服务，Codex 改回直连。": "Disconnected from Local Service; Codex switched back to Direct.",
+    "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "Updated virtual account Available Reasoning Efforts and verified (reload Codex if new chats in this window do not update immediately).",
     "已添加消息书签": "Message bookmarked",
     "已添加的项目目录": "Added project directories",
     "已生效": "Active",
@@ -1982,7 +2094,6 @@
     "引导模型在输出中使用更清晰的终端排版与可视化结构。": "Guide the model to format Terminal output with clearer layout and visual structure.",
     "引用文字": "Quote text",
     "弱化文字色": "Muted text",
-    "强制中文界面": "Force Chinese UI",
     "强制关闭": "Force Off",
     "强制打开": "Force On",
     "强调色": "Accent color",
@@ -1990,6 +2101,8 @@
     "当前 Codex 构建没有可用的 Statsig 刷新接口": "This Codex build has no available Statsig refresh interface",
     "当前 Codex 版本无法登记项目归属，原旁支已保留": "This Codex version cannot register project ownership; original branch kept",
     "当前 Codex 版本的旁支接口尚未就绪": "Branch API is not ready in this Codex version",
+    "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "Virtual account mode active, but compat account preferences could not be loaded. Adjust this in native Settings → General → Persistent mode instead of editing unused local hidden settings.",
+    "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "Virtual account mode active: new chats read the compat account preference (model_picker_reasoning_effort_visibility). Changes here read and update that preference only; reload Codex or use native Settings → General → Persistent mode if this window does not refresh immediately.",
     "当前主题": "Current theme",
     "当前主题使用的皮肤引擎不支持调节壁纸透出。": "The skin engine used by the current theme does not support wallpaper translucency.",
     "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "The session provider does not match Local Service. This message will be handled by the native session and may still use the previous provider.",
@@ -1999,11 +2112,13 @@
     "当前供应商": "Current provider",
     "当前供应商或模型已改变": "Selected provider or model changed",
     "当前供应商有未保存的修改。": "The current provider has unsaved changes.",
+    "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。": "The current provider pool includes non-Responses protocols (Chat Completions / Anthropic), so WebSocket handshakes fall back via HTTP 426.",
     "当前值": "Current value",
     "当前共享供应商有未保存的修改。": "Current Shared Providers have unsaved changes.",
     "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "No native Save As API is available in this client; recovery log is still saved locally.",
     "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "No file-save API is available in this client to export the recovery log.",
     "当前宿主未启用会话上下文设置": "Session context settings are not enabled on this host",
+    "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "Signed in to a ChatGPT account: new chats use account-level preferences instead of local hidden settings. Adjust this in native Settings → General → Persistent mode or the reasoning effort menu.",
     "当前文件": "Current file",
     "当前无法安全还原，请先处理上面的文件问题。": "Restoration is blocked. Resolve the file issues above first.",
     "当前时间提醒": "Current Time Hint",
@@ -2021,6 +2136,8 @@
     "当前环境无法转换本地 SenseVoice 音频": "Unable to convert local SenseVoice audio in this environment",
     "当前纯 API 供应商不可用": "The current API-only provider is unavailable.",
     "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "Page is not connected to the Codex desktop bridge (electronBridge unavailable)",
+    "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "This page is not connected to the Codex desktop bridge (settings, applicationState, and electronBridge are all unavailable)",
+    "当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）": "Page is not connected to the Codex++ bridge (cannot update compat account reasoning preference)",
     "当前项目已不在项目列表中，请重新选择。": "Current project is no longer in the list. Please choose another.",
     "当前默认成员不是官方登录账号，无法把登录同步到 Codex；只有「官方登录」类型的成员才有 ChatGPT 凭据。": "The current default member is not an official-login account, so its login cannot be synced into Codex; only official-login members carry ChatGPT credentials.",
     "录制你在 Mac 上的鼠标点击、输入和窗口交互（最长 30 分钟），自动提炼成可复用 Skill。纯本地 stdio MCP。": "Record mouse clicks, typing, and window actions on your Mac (up to 30 min) and distill them into reusable Skills. Fully local stdio MCP.",
@@ -2050,6 +2167,7 @@
     "总开关：Statsig 界面增强": "Master Switch: Statsig UI Enhancements",
     "恢复": "Restore",
     "恢复 Codex 原始外观": "Restore original Codex look",
+    "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。": "Restore the original Codex appearance and uninstall the extension and any installed classic sample wallpaper. Personal themes and media will be kept.",
     "恢复全部侧栏项目": "Restore all sidebar items",
     "恢复历史会话预热": "Resume Session Warmup",
     "恢复记录保存中断。": "Saving recovery log was interrupted.",
@@ -2149,8 +2267,10 @@
     "按对话轮转": "Per-conversation round-robin",
     "按对话轮转会让同一对话尽量保持固定成员，降低上下文漂移。": "Per-conversation round-robin keeps the same conversation on a fixed member where possible, reducing context drift.",
     "按工作区解析与安装依赖。": "Resolve and install dependencies per workspace.",
+    "按工作目录归类本机外部会话。拖动分组或项目可排序，不改动原目录。": "Group local sessions by working directory. Drag groups or projects to reorder them without changing folders.",
     "按工作目录相对路径输出 Diff": "Working-Directory Relative Diffs",
     "按应用与网站记录活动，供记忆与技能生成使用（可设排除名单）。": "Record activity by app and website for Memory and Skill generation (supports an exclusion list).",
+    "按当前登录显示 5 小时和每周余量，点击可刷新。": "Show remaining 5-hour and weekly limits for this account. Click to refresh.",
     "按成员权重分配请求，权重越高承担越多。": "Distribute requests by member weight; higher weight takes on more.",
     "按成员顺序请求，失败后切到下一个供应商。": "Request members in order, switching to the next provider on failure.",
     "按权重": "Weighted",
@@ -2162,6 +2282,7 @@
     "按请求轮转": "Per-request round-robin",
     "按请求轮转会逐请求切换成员，适合供应商能力接近的场景。": "Per-request round-robin switches members request by request, suited to providers with similar capabilities.",
     "按阶段过滤": "Filter by stage",
+    "按需安装，可自定义壁纸和窗口外观。安装后需手动启用。": "Install to customize the wallpaper and window appearance. Enable it manually when ready.",
     "按需显示（on-demand）": "On demand (on-demand)",
     "按项目分组时，仍把项目内的会话同步展示在「最近」列表里。": "Keep project threads visible in the Recents list even when grouping by project.",
     "按风险过滤": "Filter by risk",
@@ -2222,6 +2343,7 @@
     "搜索编号、标题、内容、项目": "Search ID, title, content, or project",
     "搜索隐藏设置": "Search hidden settings",
     "搜索隐藏设置名称或 key": "Search hidden setting name or key",
+    "搜索项目或分组": "Search projects or groups",
     "撤销": "Undo",
     "撤销上一步操作。": "Undo the previous action.",
     "撤销完成": "Undone",
@@ -2232,6 +2354,7 @@
     "收藏的模型": "Starred models",
     "收起": "Collapse",
     "收集": "Backlog",
+    "改为启用并同步": "Enable & sync",
     "改动在新开 Codex 对话后生效": "Changes apply to new Codex chats",
     "改好了。": "Done.",
     "改完重启 Codex 后生效。": "Restart Codex for changes to take effect.",
@@ -2243,6 +2366,7 @@
     "放弃未保存的修改？": "Discard unsaved changes?",
     "故障转移": "Failover",
     "整个会话固定": "Whole conversation",
+    "整个会话固定（重启保留）": "Keep across restarts",
     "整理文件": "Prepare files",
     "文件不存在": "File not found",
     "文件内容无需修改": "No file content changes needed",
@@ -2256,6 +2380,7 @@
     "新": "New",
     "新任务默认 Plan 模式": "Default new tasks to Plan mode",
     "新会话历史不完整，原旁支已保留": "New conversation history is incomplete; original branch kept",
+    "新会话图片不完整，原旁支已保留": "Images are missing from the saved chat. Your side chat has been kept.",
     "新会话在这个目录里工作。": "New sessions run in this directory.",
     "新会话归到 Codex 里的哪个项目；点「刷新」读取项目列表。": "Project in Codex for new sessions; click Refresh to load the project list.",
     "新会话归到 Codex 里的哪个项目；选项目会把工作目录换成它的目录。": "Project in Codex for new sessions; selecting a project updates the working directory to its folder.",
@@ -2273,6 +2398,7 @@
     "新建 hook": "New hook",
     "新建任务": "New task",
     "新建任务时默认以工作区完整视图展开。": "Open new tasks in full workspace view by default.",
+    "新建分组": "New group",
     "新建故障转移": "New failover",
     "新建模型聚合": "New model aggregation",
     "新建项目默认目录": "Default directory for new projects",
@@ -2298,6 +2424,7 @@
     "无法核对服务端会话历史，原对话保留。": "Unable to verify server conversation history; original conversation kept.",
     "无法确定会话主机归属，未删除": "Unable to determine session host ownership; not deleted.",
     "无法确定会话主机归属，请使用 Codex 原生会话管理": "Unable to determine the host for this conversation. Please use native Codex session management",
+    "无法确认示例壁纸文件，已保留原文件。": "Could not verify the sample wallpaper. The original file was kept.",
     "无法结束录音，请重录": "Unable to stop recording. Please record again",
     "无法获取此聊天的原生回退接口，未执行回退。请确认通过最新 Codex++ 测试版启动客户端。": "Unable to access the native rollback API for this chat; rollback skipped. Make sure the client was launched via the latest Codex++ beta.",
     "无法获取还原预览": "Unable to load restore preview",
@@ -2306,6 +2433,7 @@
     "无法读取主会话历史": "Unable to read main conversation history",
     "无法读取全局热键设置": "Unable to read global hotkey settings",
     "无法读取兼容补丁状态": "Unable to read compatibility patch status",
+    "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。": "Could not read or parse ~/.codex/config.toml. Please manually check supports_websockets = true under [model_providers.custom].",
     "无法读取本地模型状态，请重试。": "Unable to read the local model status. Please retry.",
     "无法读取此聊天的完整执行记录，原对话保留。": "Unable to read complete execution history for this chat; original conversation kept.",
     "无法读取目标区间的完整执行记录，未执行回滚。": "Unable to read complete execution history for the target range; rollback skipped.",
@@ -2317,10 +2445,12 @@
     "旧供应商会话尚未卸载，请稍后重试": "The previous provider session has not unloaded yet. Please try again shortly.",
     "旧版 Landlock": "Legacy Landlock",
     "旧版报告未记录时间": "Timestamp unavailable in this older report",
+    "旧版示例壁纸": "Classic sample wallpaper",
     "时间": "Time",
     "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存": "Time changes every turn; removing it stabilizes the prompt prefix for better cache hits",
     "星数": "Stars",
     "星标是默认模型；窗口选「默认」表示沿用 Codex 默认长度。Agent 请求这些模型名时会路由到这个供应商。": "The starred model is the default; selecting \"Default\" for the window keeps Codex's default length. Requests for these model names are routed to this provider.",
+    "显示 ChatGPT 剩余额度": "Show remaining ChatGPT usage",
     "显示位置": "Position",
     "显示其他 Agent 的供应商": "Show other agents' providers",
     "显示在 Codex 输入框的左侧或右侧；180 KB 以内的 PNG、JPEG、WebP 或 GIF。": "Displayed to the left or right of the Codex input box; PNG, JPEG, WebP, or GIF up to 180 KB.",
@@ -2331,6 +2461,7 @@
     "暂无": "None",
     "暂无推荐内容。": "No recommendations yet.",
     "暂无描述。": "No description.",
+    "暂无本地会话": "No local chats yet",
     "暂无路由规则，未匹配的模型会按聚合策略选择成员。": "No route rules yet; unmatched models fall back to the aggregate strategy.",
     "暂时无法确认安装结果，请刷新已安装目录查看；后台任务可能仍在运行。": "Unable to confirm installation status right now. Refresh the installed list to check; the background task may still be running.",
     "暂时没法继续": "Unable to proceed for now",
@@ -2377,6 +2508,8 @@
     "未了结": "Open",
     "未保存": "Not saved",
     "未信任，不会运行": "Untrusted, won't run",
+    "未写入配置": "Not written to config",
+    "未分组": "Ungrouped",
     "未加载": "Not loaded",
     "未加载（项目未受信任）": "Not loaded (project untrusted)",
     "未发现已安装的拓展。": "No installed extensions found.",
@@ -2393,6 +2526,7 @@
     "未声明敏感后台或网关权限": "No sensitive background or gateway permissions declared",
     "未存进主题库": "Not in theme library",
     "未安装": "Not installed",
+    "未安装。也可以使用自己的图片或视频。": "Not installed. You can also use your own image or video.",
     "未应用旧版兼容补丁：当前运行时版本不匹配": "Legacy compatibility patch not applied: runtime version mismatch",
     "未开始": "Not started",
     "未打开": "Closed",
@@ -2410,6 +2544,8 @@
     "未知作者": "Unknown author",
     "未知开关": "Unknown Flag",
     "未知错误": "Unknown error",
+    "未能打开系统选择器，请将目录拖入源文件夹区域。": "Could not open the system picker. Drag the folder into Source folders.",
+    "未能添加文件夹，请将目录拖入源文件夹区域。": "Could not add the folder. Drag it into Source folders.",
     "未获取到默认模型": "Could not retrieve default model",
     "未设置封面或截图，市场卡片将没有预览图": "No cover or screenshots are set. The marketplace card will have no preview.",
     "未识别到文字，请重录": "No speech recognized. Please record again",
@@ -2438,12 +2574,17 @@
     "本地模型尚未下载": "Local model not downloaded",
     "本地模型已下载": "Local model downloaded",
     "本地版本已变更，请重新检查后发布": "The local version changed. Check again before publishing.",
+    "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "WebSocket is enabled in both the local gateway and Codex config. Already-running Codex sessions need to be restarted or reloaded to switch to WebSocket.",
+    "本地项目分组": "Local project groups",
+    "本地项目暂不可用，请刷新": "Local projects unavailable. Try refreshing.",
     "本月": "This month",
     "本期": "This period",
     "本机旧链接会立即失效，已配对设备无需重新配对。": "Old local links stop working immediately. Paired devices do not need to pair again.",
     "本机源码": "Local source",
     "本机用量历史": "Local usage history",
     "本机访问链接": "Link on this computer",
+    "本轮结束后将自动保存，请保留旁支标签": "This chat will be saved when the turn ends. Keep the side chat tab open.",
+    "本轮结束后自动保存为普通会话": "Save as a regular chat when this turn ends",
     "机器人": "Bot",
     "机器人 Webhook": "Robot webhook",
     "机器人操作失败": "Bot action failed",
@@ -2532,6 +2673,7 @@
     "正在导入…": "Importing…",
     "正在导出…": "Exporting…",
     "正在接入…": "Connecting…",
+    "正在更新虚拟账号推理档位偏好…": "Updating virtual account reasoning effort preference…",
     "正在查询本地内置插件状态…": "Checking local bundled Plugin status…",
     "正在检查…": "Checking…",
     "正在检查后端": "Checking backend",
@@ -2605,6 +2747,7 @@
     "没有匹配的拓展。": "No matching extensions.",
     "没有匹配的插件。": "No matching plugins.",
     "没有匹配的隐藏设置": "No matching hidden settings",
+    "没有匹配的项目": "No matching projects",
     "没有可编辑的 hooks 文件。": "No editable hooks files.",
     "没有可选项": "No options available",
     "没有在 Codex 页面里找到 React（Codex 版本不兼容）": "React not found on Codex page (incompatible Codex version)",
@@ -2718,6 +2861,9 @@
     "皮肤": "Skin",
     "皮肤主题": "Skin theme",
     "皮肤已关闭，Codex 显示原始外观。": "Dream Skin is off; Codex shows its original look.",
+    "皮肤拓展": "Skin extension",
+    "皮肤拓展已卸载。个人主题和素材已保留。": "Skin extension uninstalled. Personal themes and media were kept.",
+    "皮肤拓展已安装。启用后才会改变外观。": "Skin extension installed. The appearance changes only after you enable it.",
     "皮肤设置已保存，重启 Codex 后完整生效。": "Skin settings saved; restart Codex for them to take full effect.",
     "目前只支持保存本地临时旁支": "Only local temporary branches can be saved",
     "目录已被更改，请重新打开设置": "Directory changed. Please reopen settings",
@@ -2752,6 +2898,8 @@
     "移除": "Remove",
     "移除 dsh 插件": "Remove dsh plugin",
     "移除后这台设备立刻无法访问，要再用需重新配对。": "The device loses access immediately and must pair again to reconnect.",
+    "移除旧版人物壁纸，保留自定义主题及图片。": "Remove the classic portrait wallpaper and keep your custom themes and images.",
+    "移除空分组": "Remove empty group",
     "移除账号？": "Remove account?",
     "移除这个模型": "Remove this model",
     "移除项目目录": "Remove project directory",
@@ -2777,6 +2925,7 @@
     "粘贴修复": "Paste fix",
     "精简文件系统上下文": "Compact Filesystem Context",
     "精简系统提示": "Trim system prompt",
+    "精简额度显示": "Compact usage",
     "精选": "Featured",
     "精选推荐": "Featured",
     "系统": "System",
@@ -2815,6 +2964,8 @@
     "编辑资料": "Edit profile",
     "网关": "Gateway",
     "网关中间件": "Gateway middleware",
+    "网关已开启": "Gateway enabled",
+    "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。": "WebSocket is enabled on the gateway, but Codex is not connected to the local gateway yet. Connect Codex, then restart or reload your Codex session for it to take effect.",
     "网络代理限制": "Network Proxy Restrictions",
     "网页批注附带截图策略": "Web Annotation Screenshot Policy",
     "网页搜索作为独立能力，不依附于特定工具面。": "Expose web search as a standalone capability independent of any specific tool surface.",
@@ -2856,6 +3007,7 @@
     "获取": "Fetch",
     "获取中…": "Fetching…",
     "虚拟账号": "Virtual account",
+    "虚拟账号偏好": "Virtual account preference",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
@@ -2924,7 +3076,9 @@
     "请先在 Codex++ 设置中开启轮次回退。": "Enable turn rollback in Codex++ settings first.",
     "请先在管理工具中配置并启用语音服务": "Configure and enable Dictation service in the manager first",
     "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
+    "请先安装皮肤拓展": "Install the skin extension first.",
     "请先开启实验性轮次回退，原对话保留。": "Enable experimental turn rollback first; original conversation kept.",
+    "请先确认皮肤操作": "Confirm the skin action first.",
     "请先等待当前回复结束，再应用上下文配置": "Please wait for the current response to finish before applying the context configuration",
     "请先结束原生语音输入": "Please stop native Dictation first",
     "请先选择可用的供应商配置": "Select an available provider configuration first.",
@@ -2949,7 +3103,6 @@
     "请求标识：扩展未提供状态": "Request header: Status not reported by extension",
     "请求被拒": "Request rejected",
     "请求频率受限": "Request rate limited",
-    "请等待旁支本轮回复和工具执行结束后再保存": "Wait for the branch's current reply and tool calls to finish before saving",
     "请等待本地聊天加载完成且任务结束后再回退。": "Wait for the local chat to finish loading and any active tasks to complete before rolling back.",
     "请等待此聊天当前任务结束，再点击回退。": "Wait for the current task in this chat to finish before rolling back.",
     "请输入有效版本号，例如 1.2.3。": "Enter a valid version, such as 1.2.3.",
@@ -2987,6 +3140,7 @@
     "调用随包内置的 Tectonic 引擎本地编译 LaTeX/PDF，自动回退系统 TeX Live / MacTeX。": "Compile LaTeX/PDF locally with the bundled Tectonic engine, falling back to system TeX Live / MacTeX.",
     "账号": "Account",
     "账号与订阅": "Accounts & subscriptions",
+    "账号偏好控制": "Account preference",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",
@@ -3019,8 +3173,10 @@
     "辅助色": "Secondary",
     "输入与发送": "Input and sending",
     "输入工作目录的完整路径": "Enter full path to working directory",
+    "输入新分组名": "New group name",
     "输入新的主题名称": "Enter a new theme name",
     "输入框 @ 提及文件/会话的新版实现。": "Updated @-mention picker for files and sessions in the composer.",
+    "输入框下方": "Below the composer",
     "输入框或会话已变化，请复制识别结果到目标输入框": "Input box or conversation changed. Copy the transcript into the target input box",
     "输入框或会话已变化，请返回目标会话后重录": "Input box or conversation changed. Return to the target conversation and record again",
     "输入框旁照片": "Image beside composer",
@@ -3037,6 +3193,7 @@
     "运行时指标": "Runtime Metrics",
     "运行电脑操控时不弹出画中画监控浮窗。": "Suppress the picture-in-picture monitor overlay while Computer Use is running.",
     "运行，以后不再询问": "Run and don't ask again",
+    "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。": "The upstream recently rejected WebSocket; currently in a 30-minute HTTP fallback window.",
     "返回": "Back",
     "返回供应商列表": "Back to providers",
     "返回拓展列表": "Back to extensions",
@@ -3133,6 +3290,8 @@
     "配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。": "Scan the code with your phone and confirm the device name within 5 minutes.",
     "配置": "Config",
     "配置不完整": "Incomplete configuration",
+    "配置已生效": "Config active",
+    "配置已禁用": "Disabled in config",
     "配置必须是 JSON 对象": "Config must be a JSON object",
     "配置文件": "Config file",
     "配置无法读取": "Config unreadable",
@@ -3146,6 +3305,7 @@
     "配置项缺失": "Configuration field missing",
     "采集运行时性能指标。": "Collect runtime performance metrics.",
     "重启 Codex": "Restart Codex",
+    "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "Prefer the same member after a restart. Expires 24 hours after the last answer. Temporary failover lasts up to 10 minutes. The local record contains a hashed session ID, group and member details, and no keys.",
     "重命名": "Rename",
     "重命名主题": "Rename theme",
     "重录": "Record again",
@@ -3206,7 +3366,10 @@
     "页面脚本": "Page scripts",
     "顶层必须是 JSON 对象": "The top level must be a JSON object",
     "顶替的内置拓展": "Replaced built-in extensions",
+    "顶部工具栏": "Top toolbar",
+    "顶部工具栏使用精简模式，当前位置不可用时回到侧栏。": "The toolbar uses compact mode. Falls back to the sidebar if unavailable.",
     "项目": "Project",
+    "项目分组": "Project groups",
     "项目列表": "Project list",
     "项目前缀": "Project prefix",
     "项目按钮文字": "Project button text",
@@ -3214,6 +3377,8 @@
     "预览图": "Screenshots",
     "额度优先": "Most quota first",
     "额度优先：订阅账号里剩余额度最多的先试；没有额度数据的排在后面，额度用完的排最后。": "Most quota first: the subscription with the most quota left goes first; ones without quota data come after, used-up ones last.",
+    "额度位置": "Usage position",
+    "额度刷新间隔": "Usage refresh interval",
     "额度历史": "Quota History",
     "额度待刷新": "Usage awaiting refresh",
     "额度耗尽": "Quota exhausted",
@@ -3362,6 +3527,7 @@
     "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "{2} from {0} ({1}) is installed; a community extension with the same id cannot replace it.",
     "权重 {0}": "Weight {0}",
     "来自 GitHub 社区，未经 Codex++ 审核": "From the GitHub community, not reviewed by Codex++",
+    "来自 {0}": "From {0}",
     "模型「{0}」不能路由到当前供应商自身。": "Model “{0}” cannot route to the current provider itself.",
     "模型「{0}」不能路由到聚合供应商。": "Model “{0}” cannot route to an aggregate provider.",
     "模型「{0}」存在重复路由。": "Model “{0}” has duplicate routes.",
@@ -4020,6 +4186,3376 @@
     [/^回复读到一半断开：(.+)$/, "The reply stream broke mid-way: $1"],
     [/^上游的回复无法解析：(.+)$/, "The upstream reply could not be parsed: $1"],
   ];
+  // GENERATED FILE — do not edit by hand.
+  // Source: assets/inject/renderer-inject/i18n-zh-tw.json + apps/codex-plus-manager/src/i18n-zh-tw.ts
+  // Regenerate: node scripts/assemble-inject-i18n-tw.mjs && node scripts/assemble-renderer-inject.mjs
+  const codexPlusInjectTwDict = {
+    "! 命令": "! 命令",
+    "! 命令只支持本机会话": "! 命令只支援本機會話",
+    "$ {0}\n\n以 ! 开头的消息会在当前会话的工作目录里直接运行：不经沙箱，以你的身份拥有完整权限。命令和输出会加入会话上下文。": "$ {0}\n\n以 ! 開頭的訊息會在當前會話的工作目錄裡直接執行：不經沙箱，以你的身份擁有完整權限。命令和輸出會加入會話上下文。",
+    "+ 新建": "+ 新建",
+    "+ 添加模型": "+ 新增模型",
+    "+ 添加规则": "+ 新增規則",
+    "- 剩下的步骤，按顺序。": "- 剩下的步驟，按順序。",
+    "- 新建、修改、删除过的每个文件：路径 + 一句话说明改了什么；": "- 新建、修改、刪除過的每個檔案：路徑 + 一句話說明改了什麼；",
+    "- 有用的命令（构建、测试、启动）和它们最近一次的结果；": "- 有用的命令（構建、測試、啟動）和它們最近一次的結果；",
+    "- 用户的目标和约束；": "- 使用者的目標和約束；",
+    "- 还没解决的报错，原样摘录；": "- 還沒解決的報錯，原樣摘錄；",
+    ".codex-plus-dictation-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-inline:6px;font-size:12px;max-width:100%}\n        .codex-plus-dictation-controls button{border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 20%,transparent));border-radius:8px;padding:5px 8px;background:transparent;color:inherit;cursor:pointer;white-space:nowrap}\n        .codex-plus-dictation-controls button:disabled{opacity:.5;cursor:default}.codex-plus-dictation-controls button:focus-visible{outline:2px solid var(--codex-plus-focus,currentColor);outline-offset:2px}\n        /* 颜色取主文字色而不是继承 footer 的弱化文字：图标按钮没有边框和标签，\n           再叠一层弱化会被误读成禁用态。 */\n        .codex-plus-dictation-controls .codex-plus-dictation-mic{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--color-token-text-primary,currentColor);opacity:.9;cursor:pointer}\n        .codex-plus-dictation-controls .codex-plus-dictation-mic:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent));opacity:1}\n        .codex-plus-dictation-controls .codex-plus-dictation-mic:disabled{opacity:.4;cursor:default;background:transparent}\n        #codex-plus-dictation-recovery{position:fixed;bottom:24px;right:24px;z-index:var(--codex-plus-z-modal,2147483646);padding:12px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#252525));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 4px 24px rgba(0,0,0,.35));max-width:480px}\n        #codex-plus-dictation-recovery textarea{width:100%;min-height:80px;color:inherit;background:transparent}": ".codex-plus-dictation-controls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-inline:6px;font-size:12px;max-width:100%}\n        .codex-plus-dictation-controls button{border:1px solid var(--codex-plus-control-border,color-mix(in srgb,currentColor 20%,transparent));border-radius:8px;padding:5px 8px;background:transparent;color:inherit;cursor:pointer;white-space:nowrap}\n        .codex-plus-dictation-controls button:disabled{opacity:.5;cursor:default}.codex-plus-dictation-controls button:focus-visible{outline:2px solid var(--codex-plus-focus,currentColor);outline-offset:2px}\n        /* 顏色取主文字色而不是繼承 footer 的弱化文字：圖示按鈕沒有邊框和標籤，\n           再疊一層弱化會被誤讀成停用態。 */\n        .codex-plus-dictation-controls .codex-plus-dictation-mic{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--color-token-text-primary,currentColor);opacity:.9;cursor:pointer}\n        .codex-plus-dictation-controls .codex-plus-dictation-mic:hover{background:var(--color-token-list-hover-background,color-mix(in srgb,currentColor 12%,transparent));opacity:1}\n        .codex-plus-dictation-controls .codex-plus-dictation-mic:disabled{opacity:.4;cursor:default;background:transparent}\n        #codex-plus-dictation-recovery{position:fixed;bottom:24px;right:24px;z-index:var(--codex-plus-z-modal,2147483646);padding:12px;border-radius:12px;border:1px solid var(--codex-plus-border,color-mix(in srgb,currentColor 14%,transparent));background:var(--color-surface-elevated-secondary,var(--codex-plus-bg-elevated,#252525));color:var(--color-token-text-primary,var(--codex-plus-text,#eee));box-shadow:var(--shadow-dropdown-overlay,0 4px 24px rgba(0,0,0,.35));max-width:480px}\n        #codex-plus-dictation-recovery textarea{width:100%;min-height:80px;color:inherit;background:transparent}",
+    "/{0} 现在不可用": "/{0} 現在不可用",
+    "1 分钟": "1 分鐘",
+    "1. 目标：用户要完成什么，验收标准是什么。": "1. 目標：使用者要完成什麼，驗收標準是什麼。",
+    "10 分钟": "10 分鐘",
+    "14 天": "14 天",
+    "2. 已做的决定和理由，包括否掉的方案及原因。": "2. 已做的決定和理由，包括否掉的方案及原因。",
+    "3. 当前进度：已完成的、正在做的。": "3. 當前進度：已完成的、正在做的。",
+    "30 天": "30 天",
+    "4. 待办：按顺序列出下一步，标出卡住的地方。": "4. 待辦：按順序列出下一步，標出卡住的地方。",
+    "5 分钟": "5 分鐘",
+    "5 小时": "5 小時",
+    "5. 关键事实：文件路径、命令、报错原文、版本号、用户明确提出的要求和偏好。": "5. 關鍵事實：檔案路徑、命令、報錯原文、版本號、使用者明確提出的要求和偏好。",
+    "64 MiB 至 64 GiB，默认 4 GiB。空间不足时优先淘汰可重建的归档回放缓存，再回收最早日期的明细。保留 Token 日汇总、供应商证明及当天记录，必要时可超出容量；不删除原会话。": "64 MiB 至 64 GiB，預設 4 GiB。空間不足時優先淘汰可重建的歸檔回放快取，再回收最早日期的明細。保留 Token 日彙總、供應商證明及當天記錄，必要時可超出容量；不刪除原會話。",
+    "7 天": "7 天",
+    "90 天": "90 天",
+    "AI 已报告操作回滚完成，会话已回退到选中轮之前。\n选中轮、后续轮次和回滚请求已移出原会话。恢复记录保存在本机，可导出查看。": "AI 已報告操作回滾完成，會話已回退到選中輪之前。\n選中輪、後續輪次和回滾請求已移出原會話。恢復記錄儲存在本機，可匯出檢視。",
+    "AI 没有返回唯一的回滚结果，已保留会话记录。": "AI 沒有返回唯一的回滾結果，已保留會話記錄。",
+    "API Key 模式发现模型": "API Key 模式發現模型",
+    "API Key 环境变量": "API Key 環境變數",
+    "API Key 环境变量名只能包含字母、数字和下划线，且不能以数字开头。": "API Key 環境變數名只能包含字母、數字和下劃線，且不能以數字開頭。",
+    "Base URL 需要是不带账号、查询参数和锚点的 http(s) 地址。": "Base URL 需要是不帶帳號、查詢引數和錨點的 http(s) 地址。",
+    "Bedrock 配置向导": "Bedrock 組態嚮導",
+    "Browser（内置浏览器操控 + 网页批注）": "Browser（內建瀏覽器操控 + 網頁批註）",
+    "CLI 侧 Statsig 开关": "CLI 側 Statsig 開關",
+    "CLI 恢复会话校验账号": "CLI 恢復會話校驗帳號",
+    "CLI 恢复历史会话前检查当前登录账号是否一致。": "CLI 恢復歷史會話前檢查當前登入帳號是否一致。",
+    "ChatGPT 侧的连接器（Gmail、Drive 等）。": "ChatGPT 側的聯結器（Gmail、Drive 等）。",
+    "ChatGPT 剩余额度 · 点击刷新": "ChatGPT 剩餘額度 · 點選重新整理",
+    "Chrome（操控本机 Chrome 浏览器）": "Chrome（操控本機 Chrome 瀏覽器）",
+    "Code mode MCP 结果去重": "Code mode MCP 結果去重",
+    "Code mode 严格约束第三方工具": "Code mode 嚴格約束第三方工具",
+    "Code mode 工具检索": "Code mode 工具檢索",
+    "Code mode 支持中断": "Code mode 支援中斷",
+    "Code mode 暴露全部工具 Schema": "Code mode 暴露全部工具 Schema",
+    "Code mode 独立宿主": "Code mode 獨立宿主",
+    "Code mode 缓冲执行": "Code mode 緩衝執行",
+    "Code mode 输出截断保护": "Code mode 輸出截斷保護",
+    "Code mode 预热": "Code mode 預熱",
+    "Code mode（仅此模式）": "Code mode（僅此模式）",
+    "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。": "Codex 26.1212+ 模型選擇器已改由 Statsig 開關 1186680773 與「可用推理強度檔位」控制是否顯示 Ultra 檔位。",
+    "Codex App Tools（跨会话操控 MCP）": "Codex App Tools（跨會話操控 MCP）",
+    "Codex Desktop 安装包内已经自带全套官方本地插件（": "Codex Desktop 安裝包內已經自帶全套官方本機外掛（",
+    "Codex app-server 暴露的全部实验开关。改动写入 config.toml 的": "Codex app-server 暴露的全部實驗開關。改動寫入 config.toml 的",
+    "Codex setting-storage 接口不可用 ({0})": "Codex setting-storage 介面不可用 ({0})",
+    "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "Codex 與 Codex++ 之間已開啟 WebSocket 長連線。已在執行中的 Codex 工作階段需要重啟或重新載入後才會切到 WebSocket。",
+    "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex 與 Codex++ 之間改用 WebSocket 長連線，延遲更低。只建議上游是 ChatGPT 官方帳號或 OpenAI API 時開啟；第三方中轉常不保留連線內的上下文，會導致工具呼叫後丟上下文。關著時走 HTTP，與 2.6 一致。新連線生效。",
+    "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex 會恢復接入本機服務之前的設定，下面是要改回的內容。",
+    "Codex 会话身份": "Codex 會話身份",
+    "Codex 全局状态拒绝写入 electron-persisted-atom-state": "Codex 全域性狀態拒絕寫入 electron-persisted-atom-state",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "Codex 原生「設定 → 一般」中的推理檔位選單受 Statsig 開關 3693343337 控制，API Key 模式下可直接在這裡設定。",
+    "Codex 启动参数": "Codex 啟動引數",
+    "Codex 启动参数：{0}": "Codex 啟動引數：{0}",
+    "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex 啟動時會按遠端開關推送預設值，沒寫過時以推送為準；在這裡寫入後以 config.toml 為準。",
+    "Codex 启动时总是把它推成关闭；要开必须在这里写入（写进 config.toml 的值优先）。": "Codex 啟動時總是把它推成關閉；要開必須在這裡寫入（寫進 config.toml 的值優先）。",
+    "Codex 和工作使用额度已用完": "Codex 和工作使用額度已用完",
+    "Codex 在工作目录里能做什么。": "Codex 在工作目錄裡能做什麼。",
+    "Codex 增强总开关已关闭，皮肤不会生效；先在上面的「增强」里打开。": "Codex 增強總開關已關閉，主題不會生效；先在上面的「增強」裡開啟。",
+    "Codex 实验开关": "Codex 實驗開關",
+    "Codex 宿主服务不可用 ({0})": "Codex 宿主服務不可用 ({0})",
+    "Codex 宿主服务不支持状态方法 {0}": "Codex 宿主服務不支援狀態方法 {0}",
+    "Codex 对话": "Codex 對話",
+    "Codex 将看到 {0} 个 cpx- 前缀模型；还没指定默认成员，不带前缀的请求会报错。": "Codex 將看到 {0} 個 cpx- 字首模型；還沒指定預設成員，不帶字首的請求會報錯。",
+    "Codex 将看到 {0} 个裸名模型（来自 {1}）+ {2} 个 cpx- 前缀模型。": "Codex 將看到 {0} 個裸名模型（來自 {1}）+ {2} 個 cpx- 字首模型。",
+    "Codex 将看到 {0} 的官方模型目录（裸名）+ {1} 个 cpx- 前缀模型。": "Codex 將看到 {0} 的官方模型目錄（裸名）+ {1} 個 cpx- 字首模型。",
+    "Codex 已经经共享供应商接入。": "Codex 已經經共享供應商接入。",
+    "Codex 开始用「{0}」。": "Codex 開始用「{0}」。",
+    "Codex 当前进程尚未加载此模型的上下文配置。请重启 Codex 后再应用或发送": "Codex 當前程序尚未載入此模型的上下文組態。請重啟 Codex 後再應用或傳送",
+    "Codex 插件市场列表格式错误": "Codex 外掛市場列表格式錯誤",
+    "Codex 插件市场暂时不可用": "Codex 外掛市場暫時不可用",
+    "Codex 插件市场目前仅支持本机安装，请切换到本机。": "Codex 外掛市場目前僅支援本機安裝，請切換到本機。",
+    "Codex 插件市场请求失败": "Codex 外掛市場請求失敗",
+    "Codex 没有返回授权地址": "Codex 沒有返回授權地址",
+    "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
+    "Codex 现在经本地服务聚合。点任一家「使用」就直接切过去（自动断开本地服务）。": "Codex 現在經本機服務聚合。點任一家「使用」就直接切過去（自動斷開本機服務）。",
+    "Codex 界面与内置插件的可用性大多由 Statsig 远程开关决定。这里可逐项覆盖，只改本机界面与本地插件能力，服务端能力（云端任务、真实配额）不变。选择保存在 Codex++ 设置里，": "Codex 介面與內建外掛的可用性大多由 Statsig 遠端開關決定。這裡可逐項覆蓋，只改本機介面與本機外掛能力，服務端能力（雲端任務、真實配額）不變。選擇儲存在 Codex++ 設定裡，",
+    "Codex 界面语言": "Codex 介面語言",
+    "Codex 界面还没准备好，稍后再试": "Codex 介面還沒準備好，稍後再試",
+    "Codex 登录身份": "Codex 登入身份",
+    "Codex 的实时配置被改过": "Codex 的即時組態被改過",
+    "Codex 的连接方式": "Codex 的連線方式",
+    "Codex 直接连一家，关掉 Codex++ 也能用（需协议转换的除外）；换一家点「使用」。": "Codex 直接連一家，關掉 Codex++ 也能用（需協議轉換的除外）；換一家點「使用」。",
+    "Codex 自带、但设置里没有入口的几项。保存后新会话立即生效，已打开的会话保持原样；同时写进 Codex++ 通用配置，切换供应商不会丢。": "Codex 自帶、但設定裡沒有入口的幾項。儲存後新會話立即生效，已開啟的會話保持原樣；同時寫進 Codex++ 全域組態，切換供應商不會丟。",
+    "Codex 请求使用 macOS / Windows 的系统代理设置。": "Codex 請求使用 macOS / Windows 的系統代理設定。",
+    "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
+    "Codex 跑任务时让电脑不进入睡眠。": "Codex 跑任務時讓電腦不進入睡眠。",
+    "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效",
+    "Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。": "Codex 組態裡新增了「Codex++ 擴充套件鉤子」，請在 Codex 的 Hooks 設定裡信任一次，新開對話生效。",
+    "Codex 钩子": "Codex 鉤子",
+    "Codex 钩子 {0}（匹配 {1}）：可拦截或改写工具调用": "Codex 鉤子 {0}（匹配 {1}）：可攔截或改寫工具呼叫",
+    "Codex 钩子 {0}：可拦截或改写工具调用": "Codex 鉤子 {0}：可攔截或改寫工具呼叫",
+    "Codex 钩子配置未能同步：{0}": "Codex 鉤子組態未能同步：{0}",
+    "Codex 页面尚未连接": "Codex 頁面尚未連線",
+    "Codex 页面尚未连接，请稍后重试": "Codex 頁面尚未連線，請稍後重試",
+    "Codex 首页会根据项目文件和已连接应用生成「下一步做什么」的建议，会在后台持续调用模型、消耗 token。中转模式下 Codex 设置页隐藏了这个开关，可以在这里关闭。": "Codex 首頁會根據專案檔案和已連線應用程式生成「下一步做什麼」的建議，會在後臺持續呼叫模型、消耗 token。中轉模式下 Codex 設定頁隱藏了這個開關，可以在這裡關閉。",
+    "Codex 默认模型": "Codex 預設模型",
+    "Codex++ 一键安装：": "Codex++ 一鍵安裝：",
+    "Codex++ 后端没有响应": "Codex++ 後端沒有響應",
+    "Codex++ 后端还没就绪": "Codex++ 後端還沒就緒",
+    "Codex++ 多开 · {0}": "Codex++ 多重啟動 · {0}",
+    "Codex++ 官方拓展": "Codex++ 官方擴充套件",
+    "Codex++ 官方拓展，安装的是审核过的版本。": "Codex++ 官方擴充套件，安裝的是稽核過的版本。",
+    "Codex++ 拓展中间件超时": "Codex++ 擴充套件中介軟體超時",
+    "Codex++ 是通过外部 launcher 注入的增强菜单，不修改 Codex App 原始安装文件。": "Codex++ 是通過外部 launcher 注入的增強選單，不修改 Codex App 原始安裝檔案。",
+    "Codex++ 用户层 hooks.json 里有 {0} 条 hook，但当前 app-server 一条都看不到。": "Codex++ 使用者層 hooks.json 裡有 {0} 條 hook，但當前 app-server 一條都看不到。",
+    "Codex++ 用户层 hooks.json 里有 {0} 条 hook，但当前 app-server 一条都看不到（app-server 没有读到这份用户层文件）。": "Codex++ 使用者層 hooks.json 裡有 {0} 條 hook，但當前 app-server 一條都看不到（app-server 沒有讀到這份使用者層檔案）。",
+    "Codex++ 设置分组": "Codex++ 設定分組",
+    "Codex++ 设置还没就绪": "Codex++ 設定還沒就緒",
+    "Codex++ 里快捷键在拓展里改": "Codex++ 裡快捷鍵在擴充套件裡改",
+    "Codex「替我审批」的请求（codex-auto-review）只发给这个成员，模型取它的「自动审批模型」，没填用它的默认模型。默认成员是官方登录时，指定一个 API 成员可避免审批消耗官方额度。": "Codex「替我審批」的請求（codex-auto-review）只發給這個成員，模型取它的「自動審批模型」，沒填用它的預設模型。預設成員是官方登入時，指定一個 API 成員可避免審批消耗官方額度。",
+    "Computer History / Chronicle（电脑活动历史）": "Computer History / Chronicle（電腦活動歷史）",
+    "Computer Use（原生桌面操控）": "Computer Use（原生桌面操控）",
+    "Custom（默认）": "Custom（預設）",
+    "Deep Research（多轮深度研究报告）": "Deep Research（多輪深度研究報告）",
+    "Discord 社区": "Discord 社群",
+    "Dream Skin 副本": "Dream Skin 副本",
+    "DreamSkin 社区": "DreamSkin 社群",
+    "Fast 模式": "Fast 模式",
+    "GCP 配置向导": "GCP 組態嚮導",
+    "Gateway 配置向导": "Gateway 組態嚮導",
+    "GitHub CLI 未登录或凭据已失效，请在终端运行 gh auth login": "GitHub CLI 未登入或憑證已失效，請在終端執行 gh auth login",
+    "GitHub 仍在处理。关闭窗口不会取消发布，请勿重复提交。": "GitHub 仍在處理。關閉視窗不會取消釋出，請勿重複提交。",
+    "GitHub 仓库": "GitHub 倉庫",
+    "GitHub 操作仍在进行中。": "GitHub 操作仍在進行中。",
+    "GitHub 星数": "GitHub 星數",
+    "GitHub 登录账号已变更，请重新检查后发布": "GitHub 登入帳號已變更，請重新檢查後釋出",
+    "GitHub 账号 {0} 发布的拓展": "GitHub 帳號 {0} 釋出的擴充套件",
+    "Hooks 编辑器": "Hooks 編輯器",
+    "JSON 决定：{0}{1}": "JSON 決定：{0}{1}",
+    "JSON 格式不对": "JSON 格式不對",
+    "JSON 格式，失焦后保存。": "JSON 格式，失焦後儲存。",
+    "JSON 给了 deny，但没有 permissionDecisionReason：Codex 要求 deny 必须带原因。": "JSON 給了 deny，但沒有 permissionDecisionReason：Codex 要求 deny 必須帶原因。",
+    "Key 不限额度": "Key 不限額度",
+    "Key 分配": "Key 分配",
+    "Key 只显示首尾几位；多个 Key 会自动轮换。": "Key 只顯示首尾幾位；多個 Key 會自動輪換。",
+    "Key 已删除。": "Key 已刪除。",
+    "Key 已失效": "Key 已失效",
+    "Key 已替换。": "Key 已替換。",
+    "Key 已添加。": "Key 已新增。",
+    "Key 无效": "Key 無效",
+    "Key 都已停用": "Key 都已停用",
+    "Key 额度剩余 {0}": "Key 額度剩餘 {0}",
+    "Key 额度剩余 {0} / {1}": "Key 額度剩餘 {0} / {1}",
+    "LaTeX 编辑时自动编译": "LaTeX 編輯時自動編譯",
+    "LaTeX、阅读与内置浏览器": "LaTeX、閱讀與內建瀏覽器",
+    "LaTeX（内置 Tectonic 编译）": "LaTeX（內建 Tectonic 編譯）",
+    "Linux 上改用 bubblewrap 做沙箱。": "Linux 上改用 bubblewrap 做沙箱。",
+    "Linux 用 bwrap 沙箱": "Linux 用 bwrap 沙箱",
+    "MCP JSON 已复制": "MCP JSON 已複製",
+    "MCP OAuth 刷新协调": "MCP OAuth 重新整理協調",
+    "MCP 共享 REPL 工作目录": "MCP 共享 REPL 工作目錄",
+    "MCP 工具一律延迟暴露": "MCP 工具一律延遲暴露",
+    "MCP 工具不预先注入，始终走检索。": "MCP 工具不預先注入，始終走檢索。",
+    "MCP 工具可在调用中向你追问。": "MCP 工具可在呼叫中向你追問。",
+    "MCP 懒启动": "MCP 懶啟動",
+    "MCP 服务动态增删工具时即时刷新工具清单。": "MCP 服務動態增刪工具時即時重新整理工具清單。",
+    "MCP 服务器": "MCP 伺服器",
+    "MCP 服务器 {0}：写进 Codex 配置，由 Codex 在本机启动它指定的命令": "MCP 伺服器 {0}：寫進 Codex 組態，由 Codex 在本機啟動它指定的命令",
+    "Markdown 导出": "Markdown 匯出",
+    "Messages（macOS 信息集成）": "Messages（macOS 資訊整合）",
+    "Mini / 刘海浮窗控制": "Mini / 劉海浮窗控制",
+    "Mini 控制栏显示智能伙伴": "Mini 控制欄顯示智慧夥伴",
+    "Mini 浮窗与画中画": "Mini 浮窗與畫中畫",
+    "Mini 浮窗可见时，全局快捷键截屏自动附着到 Mini 会话。": "Mini 浮窗可見時，全域性快捷鍵截圖自動附著到 Mini 會話。",
+    "Mini 浮窗常驻策略": "Mini 浮窗常駐策略",
+    "OpenAI 会话身份": "OpenAI 會話身份",
+    "OpenAI 会话身份仅支持 Responses API；Chat Completions 不支持 ChatGPT Remote 的远程压缩。请切换协议或改回 Custom。": "OpenAI 會話身份僅支援 Responses API；Chat Completions 不支援 ChatGPT Remote 的遠端壓縮。請切換協議或改回 Custom。",
+    "OpenAI 兼容": "OpenAI 相容",
+    "OpenAI插件1(Codex++)": "OpenAI外掛1(Codex++)",
+    "OpenAI插件2(Codex++)": "OpenAI外掛2(Codex++)",
+    "OpenAI插件3(Codex++)": "OpenAI外掛3(Codex++)",
+    "OpenAI插件4(Codex++)": "OpenAI外掛4(Codex++)",
+    "OpenAI插件5(Codex++)": "OpenAI外掛5(Codex++)",
+    "OpenAI（兼容 ChatGPT Remote）": "OpenAI（相容 ChatGPT Remote）",
+    "PR 合并或触发彩蛋时在窗口内播放彩带炮动效。": "PR 合併或觸發彩蛋時在視窗內播放綵帶炮動效。",
+    "Plan 等协作模式。": "Plan 等協作模式。",
+    "Plan（官方规划技能）": "Plan（官方規劃技能）",
+    "README 太长，只显示了前 512 KB。": "README 太長，只顯示了前 512 KB。",
+    "README 读取失败": "README 讀取失敗",
+    "Record & Replay（录屏生成 Skill）": "Record & Replay（錄屏生成 Skill）",
+    "SenseVoiceSmall 在本机 CPU 上运行，音频不会离开本机。": "SenseVoiceSmall 在本機 CPU 上執行，音訊不會離開本機。",
+    "Skills": "Skills",
+    "Skills：{0}（同步进 Codex 的技能目录）": "Skills：{0}（同步進 Codex 的技能目錄）",
+    "Statsig 开关": "Statsig 開關",
+    "Statsig 没有远程数据，已补开「替我审批」入口": "Statsig 沒有遠端資料，已補開「替我審批」入口",
+    "Statsig 界面增强": "Statsig 介面增強",
+    "Statsig 界面增强总开关": "Statsig 介面增強總開關",
+    "Stop hook 的 stdout 必须是 JSON 或留空，否则 Codex 报 invalid stop hook JSON output。": "Stop hook 的 stdout 必須是 JSON 或留空，否則 Codex 報 invalid stop hook JSON output。",
+    "Stop hook 的输出必须是 JSON 或留空；不要用退出码 2，否则 agent 会一直继续。": "Stop hook 的輸出必須是 JSON 或留空；不要用退出碼 2，否則 agent 會一直繼續。",
+    "TUI 多后端切换": "TUI 多後端切換",
+    "TUI 工作区模式": "TUI 工作區模式",
+    "TUI 自定义状态栏": "TUI 自訂狀態列",
+    "Telegram 频道": "Telegram 頻道",
+    "Toys 与界面体验": "Toys 與介面體驗",
+    "UI 配置刷新{0}{1}": "UI 組態重新整理{0}{1}",
+    "UI 配置刷新失败：{0}": "UI 組態重新整理失敗：{0}",
+    "UI 配置已刷新，enable_i18n=false": "UI 組態已重新整理，enable_i18n=false",
+    "UI 配置已刷新，enable_i18n=true": "UI 組態已重新整理，enable_i18n=true",
+    "Ultrafast 模式": "Ultrafast 模式",
+    "Visualize（交互式图表与 3D 可视化）": "Visualize（互動式圖表與 3D 視覺化）",
+    "Windows 上的沙箱服务。": "Windows 上的沙箱服務。",
+    "Windows 上精准探测 PowerShell 版本以适配命令语法。": "Windows 上精準探測 PowerShell 版本以適配命令語法。",
+    "Windows 侧 CODEX_HOME": "Windows 側 CODEX_HOME",
+    "Windows 命令": "Windows 命令",
+    "Windows 沙箱服务": "Windows 沙箱服務",
+    "Zstd 请求体压缩": "Zstd 請求體壓縮",
+    "agent/request-error 经网关决定失败重试": "agent/request-error 經閘道器決定失敗重試",
+    "app-server 帧压缩": "app-server 幀壓縮",
+    "app-server 没有返回 feature。": "app-server 沒有返回 feature。",
+    "app-server 的 WebSocket 帧压缩。": "app-server 的 WebSocket 幀壓縮。",
+    "async（当前版本仍会同步执行）": "async（當前版本仍會同步執行）",
+    "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（请求不经过页面），请改用 codex/request": "codex/exchange 在 Codex 26.1201 及更新版本上不再生效（請求不經過頁面），請改用 codex/request",
+    "codex/request 中间件必须同步返回，本次请求已原样发出": "codex/request 中介軟體必須同步返回，本次請求已原樣發出",
+    "config.toml 里也定义了 hooks。同一层两种写法并存时 Codex 会提示只用一种，建议把它们挪进 hooks.json。": "config.toml 裡也定義了 hooks。同一層兩種寫法並存時 Codex 會提示只用一種，建議把它們挪進 hooks.json。",
+    "config.toml、插件或托管配置里定义的 hook，这里不能改内容。": "config.toml、外掛或託管組態裡定義的 hook，這裡不能改內容。",
+    "dsh 前端插件 require 了 {0}，Codex++ 只提供 React 与 ReactDOM": "dsh 前端外掛 require 了 {0}，Codex++ 只提供 React 與 ReactDOM",
+    "dsh 插件": "dsh 外掛",
+    "dsh 插件 MCP 未接入 Codex": "dsh 外掛 MCP 未接入 Codex",
+    "dsh 插件 {0}：插件代码在本机常驻进程里运行": "dsh 外掛 {0}：外掛程式碼在本機常駐程序裡執行",
+    "dsh 插件市场索引地址（格式 1 的 JSON），列出后可逐个导入": "dsh 外掛市場索引地址（格式 1 的 JSON），列出後可逐個匯入",
+    "echo \"当前 git 分支：$(git branch --show-current 2>/dev/null || echo 无)\"": "echo \"當前 git 分支：$(git branch --show-current 2>/dev/null || echo 無)\"",
+    "effect 需要一个函数": "effect 需要一個函式",
+    "factory {0} 的 inject 出错：{1}": "factory {0} 的 inject 出錯：{1}",
+    "feature 名称不合法": "feature 名稱不合法",
+    "features.{0} 已写入，但当前版本不接受这个开关（仍为{1}）。": "features.{0} 已寫入，但當前版本不接受這個開關（仍為{1}）。",
+    "findstr /R /C:\"rm -rf /\" /C:\"push --force\" >nul && (echo 已拦截危险命令 1>&2 & exit /b 2) || exit /b 0": "findstr /R /C:\"rm -rf /\" /C:\"push --force\" >nul && (echo 已攔截危險命令 1>&2 & exit /b 2) || exit /b 0",
+    "hook 命令在沙箱外以你的身份运行（$SHELL -c），只放你看得懂的命令。项目层 hooks.json 只有在 Codex 里信任了该项目才会加载。": "hook 命令在沙箱外以你的身份執行（$SHELL -c），只放你看得懂的命令。專案層 hooks.json 只有在 Codex 裡信任了該專案才會載入。",
+    "hooks 必须是对象（事件名 → 分组数组）": "hooks 必須是物件（事件名 → 分組陣列）",
+    "hooks.json 原文": "hooks.json 原文",
+    "hooks.{0} 必须是数组": "hooks.{0} 必須是陣列",
+    "if grep -Eq 'rm -rf /|git push (-f|--force)'; then echo \"已拦截危险命令\" >&2; exit 2; fi": "if grep -Eq 'rm -rf /|git push (-f|--force)'; then echo \"已攔截危險命令\" >&2; exit 2; fi",
+    "inject 需要 apply(ctx) 函数": "inject 需要 apply(ctx) 函式",
+    "inputmode=\"numeric\" placeholder=\"留空用模型默认值\"": "inputmode=\"numeric\" placeholder=\"留空用模型預設值\"",
+    "inputmode=\"numeric\" placeholder=\"留空用默认值\"": "inputmode=\"numeric\" placeholder=\"留空用預設值\"",
+    "listen 的目标必须支持 addEventListener": "listen 的目標必須支援 addEventListener",
+    "matcher 不是合法的正则：{0}": "matcher 不是合法的正則：{0}",
+    "matcher 匹配工具名": "matcher 匹配工具名",
+    "matcher 匹配工具名（如 ^Bash$）；退出码 2 或 JSON deny 可拦截": "matcher 匹配工具名（如 ^Bash$）；退出碼 2 或 JSON deny 可攔截",
+    "matcher 留空匹配所有工具。": "matcher 留空匹配所有工具。",
+    "notify-send Codex \"这一轮跑完了\"": "notify-send Codex \"這一輪跑完了\"",
+    "npm 包名（如 @scope/dsh-tool-x，可加 #registry:地址）、git 地址（可加 #分支&path:子目录）或本地目录绝对路径": "npm 包名（如 @scope/dsh-tool-x，可加 #registry:地址）、git 地址（可加 #分支&path:子目錄）或本機目錄絕對路徑",
+    "observeAll 需要 handler(event, { sessionId })": "observeAll 需要 handler(event, { sessionId })",
+    "observeSession 需要 handler(event)": "observeSession 需要 handler(event)",
+    "onConfigUpdate 需要一个函数": "onConfigUpdate 需要一個函式",
+    "onScan 需要一个函数": "onScan 需要一個函式",
+    "osascript -e 'display notification \"这一轮跑完了\" with title \"Codex\"'": "osascript -e 'display notification \"這一輪跑完了\" with title \"Codex\"'",
+    "placeholder=\"例如 主力聚合池\"": "placeholder=\"例如 主力聚合池\"",
+    "placeholder=\"跟随图片配色\"": "placeholder=\"跟隨圖片配色\"",
+    "project 需要 apply(state, event)": "project 需要 apply(state, event)",
+    "ready 监听器出错：{0}": "ready 監聽器出錯：{0}",
+    "rename 需要新名字": "rename 需要新名字",
+    "rollout 预算": "rollout 預算",
+    "rpc 上下文改写超时，已原样发出本轮消息": "rpc 上下文改寫超時，已原樣發出本輪訊息",
+    "rpc 回包处理失败，已原样转发：{0}": "rpc 回包處理失敗，已原樣轉發：{0}",
+    "rpc 回包投递失败：{0}": "rpc 回包投遞失敗：{0}",
+    "rpc 帧发送失败：{0}": "rpc 幀傳送失敗：{0}",
+    "rpc 拓展中间件持续超时，接下来 {0} 秒跳过拓展拦截、原样放行": "rpc 擴充套件中介軟體持續超時，接下來 {0} 秒跳過擴充套件攔截、原樣放行",
+    "rpc 拓展中间件超时，已跳过它的改写": "rpc 擴充套件中介軟體超時，已跳過它的改寫",
+    "rpc 拦截失败，已原样发出：{0}": "rpc 攔截失敗，已原樣發出：{0}",
+    "rpc 改写后的帧发送失败，已改发原帧：{0}": "rpc 改寫後的幀傳送失敗，已改發原幀：{0}",
+    "setLocale({0}) 不生效：界面语言跟随 Codex 的设置": "setLocale({0}) 不生效：介面語言跟隨 Codex 的設定",
+    "shell 命令，事件 JSON 从 stdin 读": "shell 命令，事件 JSON 從 stdin 讀",
+    "shell 工具": "shell 工具",
+    "shell 快照": "shell 快照",
+    "shell 快照 v2": "shell 快照 v2",
+    "sleep 工具": "sleep 工具",
+    "startTurn 需要输入文字": "startTurn 需要輸入文字",
+    "stdio 型 MCP 按需启动，不占启动时间。": "stdio 型 MCP 按需啟動，不佔啟動時間。",
+    "stdout 会作为上下文加入对话": "stdout 會作為上下文加入對話",
+    "stdout 会作为上下文加入对话。": "stdout 會作為上下文加入對話。",
+    "stdout 会作为上下文加入新会话。": "stdout 會作為上下文加入新會話。",
+    "stdout 必须是 JSON 或留空；退出码 2 会让 agent 继续，容易死循环": "stdout 必須是 JSON 或留空；退出碼 2 會讓 agent 繼續，容易死迴圈",
+    "steer 需要输入文字": "steer 需要輸入文字",
+    "title=\"该供应商已停用，点击将重新启用\"": "title=\"該供應商已停用，點選將重新啟用\"",
+    "token 预算": "token 預算",
+    "trigger 是一个符号开头的短前缀，例如 \"#\"、\"%\"、\"#issue\"": "trigger 是一個符號開頭的短字首，例如 \"#\"、\"%\"、\"#issue\"",
+    "zsh fork 优化": "zsh fork 最佳化",
+    "{0}\n适用于使用此供应商模型的会话。留空恢复供应商或模型的默认窗口。": "{0}\n適用於使用此供應商模型的會話。留空恢復供應商或模型的預設視窗。",
+    "{0} / {1} 项": "{0} / {1} 項",
+    "{0} · 作者未发布版本，将安装默认分支的提交 {1}": "{0} · 作者未釋出版本，將安裝預設分支的提交 {1}",
+    "{0} · 版本 {1}，锁定提交 {2}": "{0} · 版本 {1}，鎖定提交 {2}",
+    "{0} · 退出码 {1} · {2} ms{3}": "{0} · 退出碼 {1} · {2} ms{3}",
+    "{0} 个": "{0} 個",
+    "{0} 个 Codex 对话": "{0} 個 Codex 對話",
+    "{0} 个 Codex 对话正在跑": "{0} 個 Codex 對話正在跑",
+    "{0} 个 Key": "{0} 個 Key",
+    "{0} 个 Key · {1} 个冷却中": "{0} 個 Key · {1} 個冷卻中",
+    "{0} 个 Key · {1} 个已停用": "{0} 個 Key · {1} 個已停用",
+    "{0} 个 Key · {1} 个已停用 · {2} 个冷却中": "{0} 個 Key · {1} 個已停用 · {2} 個冷卻中",
+    "{0} 个 skill": "{0} 個 skill",
+    "{0} 个{1}": "{0} 個{1}",
+    "{0} 个原生连接端点未通过检测": "{0} 個原生連線端點未通過檢測",
+    "{0} 个工具": "{0} 個工具",
+    "{0} 个成员": "{0} 個成員",
+    "{0} 个文件": "{0} 個檔案",
+    "{0} 个模型": "{0} 個模型",
+    "{0} 个账号": "{0} 個帳號",
+    "{0} 依赖 {1}，Codex 里没有这些前端服务，不加载": "{0} 依賴 {1}，Codex 裡沒有這些前端服務，不載入",
+    "{0} 分钟": "{0} 分鐘",
+    "{0} 分钟前": "{0} 分鐘前",
+    "{0} 刚用过": "{0} 剛用過",
+    "{0} 剩余 {1}": "{0} 剩餘 {1}",
+    "{0} 小时": "{0} 小時",
+    "{0} 小时前": "{0} 小時前",
+    "{0} 已安装并启用": "{0} 已安裝並啟用",
+    "{0} 已安装，尚未启用": "{0} 已安裝，尚未啟用",
+    "{0} 已打开的对话下一条请求就用新的共享供应商。": "{0} 已開啟的對話下一條請求就用新的共享供應商。",
+    "{0} 已用 {1}%，达到 {2}% 上限": "{0} 已用 {1}%，達到 {2}% 上限",
+    "{0} 开关": "{0} 開關",
+    "{0} 排在第一个。": "{0} 排在第一個。",
+    "{0} 新对话立即生效，已打开的对话在下一次发送时切换。": "{0} 新對話立即生效，已開啟的對話在下一次傳送時切換。",
+    "{0} 有未保存的修改。": "{0} 有未儲存的修改。",
+    "{0} 机器人签名密钥": "{0} 機器人簽名金鑰",
+    "{0} 条": "{0} 條",
+    "{0} 次下载": "{0} 次下載",
+    "{0} 没有导出 apply": "{0} 沒有匯出 apply",
+    "{0} 浏览器可用": "{0} 瀏覽器可用",
+    "{0} 的 Key {1} {2}{3}，换下一个。": "{0} 的 Key {1} {2}{3}，換下一個。",
+    "{0} 的 Key {1} {2}{3}，错误交回给 {4}。": "{0} 的 Key {1} {2}{3}，錯誤交回給 {4}。",
+    "{0} 的 apply 出错：{1}": "{0} 的 apply 出錯：{1}",
+    "{0} 的设置": "{0} 的設定",
+    "{0} 秒": "{0} 秒",
+    "{0} 覆盖方式": "{0} 覆蓋方式",
+    "{0} 请求 {1}，交给模型组「{2}」：{3}": "{0} 請求 {1}，交給模型組「{2}」：{3}",
+    "{0} 请求 {1}，转发到 {2}": "{0} 請求 {1}，轉發到 {2}",
+    "{0} 调用失败": "{0} 呼叫失敗",
+    "{0} 项不兼容": "{0} 項不相容",
+    "{0}.{1} 调用失败": "{0}.{1} 呼叫失敗",
+    "{0}。已恢复原值。": "{0}。已恢復原值。",
+    "{0}分组": "{0}分組",
+    "{0}并启用": "{0}並啟用",
+    "{0}确定要强制打开吗？": "{0}確定要強制開啟嗎？",
+    "{0}（{1}）回答，用时 {2}。": "{0}（{1}）回答，用時 {2}。",
+    "{0}（不是成员）": "{0}（不是成員）",
+    "{0}（暂不启用）": "{0}（暫不啟用）",
+    "{0}（请先在共享供应商里添加可用的供应商，或在 Codex++「Agent 接入」里调整默认模型）": "{0}（請先在共享供應商裡新增可用的供應商，或在 Codex++「Agent 接入」裡調整預設模型）",
+    "{0}，但有更高优先级的配置覆盖了它。": "{0}，但有更高優先順序的組態覆蓋了它。",
+    "{0}：{1}\n删除后点「保存」才写入文件。": "{0}：{1}\n刪除後點「儲存」才寫入檔案。",
+    "{10}进入": "{10}進入",
+    "{1} 家仅支持{2}模式": "{1} 家僅支援{2}模式",
+    "{1} 的设置": "{1} 的設定",
+    "{20}创建": "{20}建立",
+    "{2} 预览图": "{2} 預覽圖",
+    "{2}，发送后自动跟进状态": "{2}，傳送後自動跟進狀態",
+    "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。": "~/.codex/config.toml 的 [model_providers.custom] 中明確設定了 supports_websockets = false，Codex 會繼續走 HTTP POST（保留使用者選擇）。",
+    "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。": "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的歷史工作階段或非登入模式會繼續走 HTTP POST。",
+    "· {0} 秒后": "· {0} 秒後",
+    "· 使用中": "· 使用中",
+    "· 已停用": "· 已停用",
+    "· 已接管原生倒计时": "· 已接管原生倒計時",
+    "· 已移除，写入后不一定生效": "· 已移除，寫入後不一定生效",
+    "· 有未保存的修改": "· 有未儲存的修改",
+    "· 短暂等待 {0} · 需核查 {1}": "· 短暫等待 {0} · 需核查 {1}",
+    "· 输出已截断": "· 輸出已截斷",
+    "…（只显示最后一段）": "…（只顯示最後一段）",
+    "› 项目分组": "› 專案分組",
+    "⌄ 项目分组": "⌄ 專案分組",
+    "◉  选择项目": "◉  選擇專案",
+    "● 录音 {0}:{1}": "● 錄音 {0}:{1}",
+    "⚠ 未经 Codex++ 审核，作者可以在新版本里加入任意代码。只安装你信任的作者的拓展。": "⚠ 未經 Codex++ 稽核，作者可以在新版本里加入任意程式碼。只安裝你信任的作者的擴充套件。",
+    "、": "、",
+    "「{0}」在 config.toml / auth.json 里的地址或 Key 和保存的不一致，可能是你或别的工具手动改过。要怎么处理？": "「{0}」在 config.toml / auth.json 裡的地址或 Key 和儲存的不一致，可能是你或別的工具手動改過。要怎麼處理？",
+    "「{1}」里没有任务": "「{1}」裡沒有任務",
+    "「{2}」的权重": "「{2}」的權重",
+    "【Codex 回退执行请求 {0}】": "【Codex 回退執行請求 {0}】",
+    "【新增】": "【新增】",
+    "一次任务扇出到多个代理。": "一次任務扇出到多個代理。",
+    "一直用排在前面的，用完才换下一个；前面的恢复后再回来": "一直用排在前面的，用完才換下一個；前面的恢復後再回來",
+    "一行一个": "一行一個",
+    "一行一个模型名。": "一行一個模型名。",
+    "一行一个，多个 Key 自动轮换": "一行一個，多個 Key 自動輪換",
+    "一轮结束时上下文用量超过模型窗口的这个比例，就先压缩再等下一条消息，避免下一轮做到一半才压缩。和供应商里的「自动压缩阈值」（回合中途触发）是两个机制。": "一輪結束時上下文用量超過模型視窗的這個比例，就先壓縮再等下一條訊息，避免下一輪做到一半才壓縮。和供應商裡的「自動壓縮閾值」（回合中途觸發）是兩個機制。",
+    "一键安装链接已复制": "一鍵安裝連結已複製",
+    "一键解锁全部套件": "一鍵解鎖全部套件",
+    "一键解锁内置插件套件": "一鍵解鎖內建外掛套件",
+    "万物皆拓展": "萬物皆擴充套件",
+    "上一张": "上一張",
+    "上下文与压缩": "上下文與壓縮",
+    "上下文微调": "上下文微調",
+    "上下文感知建议保存失败：{0}": "上下文感知建議儲存失敗：{0}",
+    "上下文感知建议（Context-aware suggestions）": "上下文感知建議（Context-aware suggestions）",
+    "上下文窗口": "上下文視窗",
+    "上下文窗口必须为 8K 至 2M 之间的整数 token 数": "上下文視窗必須為 8K 至 2M 之間的整數 token 數",
+    "上下文窗口格式不对，例如 200000、200k 或 1M": "上下文視窗格式不對，例如 200000、200k 或 1M",
+    "上下文管理": "上下文管理",
+    "上游出错": "上游出錯",
+    "上游拒绝请求": "上游拒絕請求",
+    "上游暂时冷却": "上游暫時冷卻",
+    "上游有 {0} 个模型：{1}{2}": "上游有 {0} 個模型：{1}{2}",
+    "上游服务异常": "上游服務異常",
+    "上游请求失败": "上游請求失敗",
+    "上游连接失败": "上游連線失敗",
+    "上行请求体压缩，弱网下更省带宽。": "上行請求體壓縮，弱網下更省頻寬。",
+    "下一张": "下一張",
+    "下一条消息开启新会话，原历史保留。": "下一條訊息開啟新會話，原歷史保留。",
+    "下一步建议": "下一步建議",
+    "下一步建议 API Key": "下一步建議 API Key",
+    "下一步建议服务": "下一步建議服務",
+    "下发技能清单时不带描述，省 token。": "下發技能清單時不帶描述，省 token。",
+    "下架": "下架",
+    "下架只是去掉标签，仓库保留；删除仓库不可恢复。": "下架只是去掉標籤，倉庫保留；刪除倉庫不可恢復。",
+    "下载本地模型": "下載本機模型",
+    "下面是按清单生成的通用设置。": "下面是按清單生成的全域設定。",
+    "不修改": "不修改",
+    "不做了，记录保留": "不做了，記錄保留",
+    "不兼容": "不相容",
+    "不写 API 文件": "不寫 API 檔案",
+    "不加": "不加",
+    "不单独指定": "不單獨指定",
+    "不发送{0}": "不傳送{0}",
+    "不可信内容隔离为工具输出": "不可信內容隔離為工具輸出",
+    "不可用": "不可用",
+    "不固定": "不固定",
+    "不在同一网络时": "不在同一網路時",
+    "不带 cpx- 前缀的请求（旧会话、自动压缩带的模型名等）会原样交给它；带 cpx- 前缀但解析不出来的 ID 一律报错，不回落。": "不帶 cpx- 字首的請求（舊會話、自動壓縮帶的模型名等）會原樣交給它；帶 cpx- 字首但解析不出來的 ID 一律報錯，不回落。",
+    "不带 cpx- 前缀的请求（旧会话、自动压缩带的模型名）会原样交给它": "不帶 cpx- 字首的請求（舊會話、自動壓縮帶的模型名）會原樣交給它",
+    "不强行给 MCP 工具名加服务器前缀，工具调用更简洁。": "不強行給 MCP 工具名加伺服器字首，工具呼叫更簡潔。",
+    "不归属项目": "不歸屬專案",
+    "不扫描宿主机全局技能目录，加快启动或隔离环境。": "不掃描宿主機全域性技能目錄，加快啟動或隔離環境。",
+    "不指定": "不指定",
+    "不支持的会话操作": "不支援的會話操作",
+    "不支持的定时任务操作：{0}": "不支援的定時任務操作：{0}",
+    "不支持的远控操作": "不支援的遠控操作",
+    "不是本机可操作的会话": "不是本機可操作的會話",
+    "不登录": "不登入",
+    "不能大于 {0}": "不能大於 {0}",
+    "不能小于 {0}": "不能小於 {0}",
+    "不覆盖": "不覆蓋",
+    "不覆盖（用原值）": "不覆蓋（用原值）",
+    "不设置（关闭）": "不設定（關閉）",
+    "不附带（never）": "不附帶（never）",
+    "与本地服务配置一致": "與本機服務組態一致",
+    "与本地服务配置不符": "與本機服務組態不符",
+    "两台设备可加入同一个 Tailscale 网络，或在 Codex++ 管理器的「远程控制」中选择手机 App 或浏览器跨网连接。": "兩臺裝置可加入同一個 Tailscale 網路，或在 Codex++ 管理器的「遠端控制」中選擇手機 App 或瀏覽器跨網連線。",
+    "严格推理兼容": "嚴格推理相容",
+    "个人微信连接": "個人微信連線",
+    "中": "中",
+    "中断": "中斷",
+    "中断指令不排队，立刻打断正在进行的回合。": "中斷指令不排隊，立刻打斷正在進行的回合。",
+    "中等": "中等",
+    "中间件必须是函数": "中介軟體必須是函式",
+    "中间件链名不能为空": "中介軟體鏈名不能為空",
+    "中风险": "中風險",
+    "临时会话不能修改上下文窗口": "臨時會話不能修改上下文視窗",
+    "临时会话不能应用自定义上下文窗口，请先恢复默认": "臨時會話不能應用程式自訂上下文視窗，請先恢復預設",
+    "为「{0}」填入新的 Key，替换掉打码显示的这一把。": "為「{0}」填入新的 Key，替換掉打碼顯示的這一把。",
+    "为代理分配独立身份上下文以便追踪权限与来源。": "為代理分配獨立身份上下文以便追蹤權限與來源。",
+    "为会话创建独立 git worktree。": "為會話建立獨立 git worktree。",
+    "为助手长回复提供逐段聚焦的阅读引导。": "為助手長回覆提供逐段聚焦的閱讀引導。",
+    "主会话可以派生子代理并行干活。": "主會話可以派生子代理並行幹活。",
+    "主机与本地服务配置不符": "主機與本機服務組態不符",
+    "主版本号 +1": "主版本號 +1",
+    "主页": "主頁",
+    "主题 id 只能是字母、数字、_、-": "主題 id 只能是字母、數字、_、-",
+    "主题 {0} 需要 variables 或 css": "主題 {0} 需要 variables 或 css",
+    "主题名称": "主題名稱",
+    "主题市场": "主題市場",
+    "主题库是空的。": "主題庫是空的。",
+    "主题来源": "主題來源",
+    "主题标语": "主題標語",
+    "主题配色": "主題配色",
+    "之前打开的本机访问页面会立刻失效，需要用新链接重新打开；已配对的手机不受影响。": "之前開啟的本機存取頁面會立刻失效，需要用新連結重新開啟；已配對的手機不受影響。",
+    "之前打开的本机页面会立刻失效；已配对的手机不受影响。": "之前開啟的本機頁面會立刻失效；已配對的手機不受影響。",
+    "了解更多{6}": "瞭解更多{6}",
+    "事件": "事件",
+    "事件名不能为空": "事件名不能為空",
+    "事件处理器必须是函数": "事件處理器必須是函式",
+    "事件转成 Codex 钩子 {0}": "事件轉成 Codex 鉤子 {0}",
+    "二维码已过期，请重新扫码登录。": "二維碼已過期，請重新掃碼登入。",
+    "交接摘要：决定与待办": "交接摘要：決定與待辦",
+    "交接摘要：文件与命令": "交接摘要：檔案與命令",
+    "亮暗模式直接控制 Codex 外观。": "亮暗模式直接控制 Codex 外觀。",
+    "亮色": "亮色",
+    "人格": "人格",
+    "仅供这台电脑使用。链接含访问令牌，请勿分享。": "僅供這臺電腦使用。連結含存取令牌，請勿分享。",
+    "仅可查看会话和输出，不能发送消息。": "僅可檢視會話和輸出，不能傳送訊息。",
+    "仅在界面运行脚本或样式，不启动后台或改写网关流量": "僅在介面執行指令碼或樣式，不啟動後臺或改寫閘道器流量",
+    "仅支持 PNG、JPEG、WebP 或 GIF 图片": "僅支援 PNG、JPEG、WebP 或 GIF 圖片",
+    "仅支持另一种模式的供应商": "僅支援另一種模式的供應商",
+    "仅新标签页（new-tab）": "僅新標籤頁（new-tab）",
+    "仅显示最近 1,000 个会话": "僅顯示最近 1,000 個會話",
+    "仅直连": "僅直連",
+    "仅聚合": "僅聚合",
+    "仅通知": "僅通知",
+    "介绍": "介紹",
+    "仍然开启": "仍然開啟",
+    "仍然打开": "仍然開啟",
+    "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。": "從 GitHub 下載並驗證舊版人物桌布。安裝不會自動開啟佈景主題，已啟用的預設主題會使用這張桌布。",
+    "从「{0}」删除这把 Key？": "從「{0}」刪除這把 Key？",
+    "从「{0}」移除账号「{1}」。": "從「{0}」移除帳號「{1}」。",
+    "从上游获取模型": "從上游獲取模型",
+    "从共享供应商删除": "從共享供應商刪除",
+    "从共享供应商删除供应商": "從共享供應商刪除供應商",
+    "从图片或视频新建": "從圖片或影片新建",
+    "从插件市场索引导入": "從外掛市場索引匯入",
+    "从未": "從未",
+    "从模板开始…": "從模板開始…",
+    "从远端目录加载插件。": "從遠端目錄載入外掛。",
+    "仓库信息": "倉庫資訊",
+    "仓库名": "倉庫名",
+    "仓库名只能包含字母、数字、- _ .": "倉庫名只能包含字母、數字、- _ .",
+    "仓库名只能包含字母、数字、-、_ 和 .": "倉庫名只能包含字母、數字、-、_ 和 .",
+    "代理可在回合之外主动给用户发消息。": "代理可在回合之外主動給使用者發訊息。",
+    "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）": "代理地址要寫成 http://主機:埠（也支援 https:// 與 socks5://）",
+    "代理收到消息时唤醒休眠中的会话。": "代理收到訊息時喚醒休眠中的會話。",
+    "代理留言板": "代理留言板",
+    "代理留言板（MCP）": "代理留言板（MCP）",
+    "代理运行实例": "代理執行例項",
+    "代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。{0}": "程式碼審查、影像、資料庫等入口已解鎖，模型仍走所選供應商。{0}",
+    "代码导航与 Worktree": "程式碼導航與 Worktree",
+    "以下推荐来自支持 Codex++ 继续维护的合作方。": "以下推薦來自支援 Codex++ 繼續維護的合作方。",
+    "价格、代理、限速、模型组": "價格、代理、限速、模型組",
+    "价格（每百万 token）：输入 ${0} · 输出 ${1}（models.dev）": "價格（每百萬 token）：輸入 ${0} · 輸出 ${1}（models.dev）",
+    "任务": "任務",
+    "任务分类": "任務分類",
+    "任务列表": "任務列表",
+    "任务完成、出错或等待审批时，向选定的群发送状态和会话短编号。启用局域网访问后，可从通知打开会话处理审批。{0}": "任務完成、出錯或等待審批時，向選定的群傳送狀態和會話短編號。啟用區域網存取後，可從通知開啟會話處理審批。{0}",
+    "任务文件会被删掉，编号不会再用。不想做了可以改成「已取消」，记录会保留。": "任務檔案會被刪掉，編號不會再用。不想做了可以改成「已取消」，記錄會保留。",
+    "任务详情": "任務詳情",
+    "任务通知": "任務通知",
+    "任务面板": "任務面板",
+    "任务面板操作失败": "任務面板操作失敗",
+    "优先级": "優先順序",
+    "优先速度的模型与服务档位。": "優先速度的模型與服務檔位。",
+    "会话": "會話",
+    "会话 ID 标识": "會話 ID 標識",
+    "会话 ID 角标": "會話 ID 角標",
+    "会话 {0}": "會話 {0}",
+    "会话主机已变化，请重新打开会话": "會話主機已變化，請重新開啟會話",
+    "会话仍被占用，无法重新连接本地服务，请稍后重新发送": "會話仍被佔用，無法重新連線本機服務，請稍後重新發送",
+    "会话供应商与当前本地服务不一致，请开启供应商同步后重试": "會話供應商與當前本機服務不一致，請開啟供應商同步後重試",
+    "会话供应商准备失败": "會話供應商準備失敗",
+    "会话准备已取消": "會話準備已取消",
+    "会话准备超时，请重试": "會話準備超時，請重試",
+    "会话删除": "會話刪除",
+    "会话历史已变化，请重新打开会话": "會話歷史已變化，請重新開啟會話",
+    "会话启动阶段提前发现连接器暴露的资源清单。": "會話啟動階段提前發現聯結器暴露的資源清單。",
+    "会话在哪里运行": "會話在哪裡執行",
+    "会话在这里执行": "會話在這裡執行",
+    "会话完成时也会更新。": "會話完成時也會更新。",
+    "会话尚未保存首轮记录，请在第一条回复结束后再修改上下文": "會話尚未儲存首輪記錄，請在第一條回覆結束後再修改上下文",
+    "会话尚未切换到目标供应商，请重试": "會話尚未切換到目標供應商，請重試",
+    "会话已切换，请重新打开上下文设置": "會話已切換，請重新開啟上下文設定",
+    "会话已删除，请点击新聊天继续": "會話已刪除，請點選新聊天繼續",
+    "会话已变化，请重新选择后删除": "會話已變化，請重新選擇後刪除",
+    "会话已开始其他回复，请等待结束后重新发送": "會話已開始其他回覆，請等待結束後重新發送",
+    "会话开始": "會話開始",
+    "会话开始前给 shell 环境拍快照，加速后续命令。": "會話開始前給 shell 環境拍快照，加速後續命令。",
+    "会话开始时注入分支信息": "會話開始時注入分支資訊",
+    "会话或供应商已变化，请重新确认。": "會話或供應商已變化，請重新確認。",
+    "会话或模型已切换，请重新打开上下文设置": "會話或模型已切換，請重新開啟上下文設定",
+    "会话服务没有方法 {0}": "會話服務沒有方法 {0}",
+    "会话未采用受管连接配置": "會話未採用受管連線組態",
+    "会话条目带稳定 id，便于撤销、去重与前端定位。": "會話條目帶穩定 id，便於撤銷、去重與前端定位。",
+    "会话标题中间件": "會話標題中介軟體",
+    "会话没有在运行": "會話沒有在執行",
+    "会话目标": "會話目標",
+    "会话结束": "會話結束",
+    "会话维护": "會話維護",
+    "会话记录 v2": "會話記錄 v2",
+    "会话设置已变化，请重新打开会话": "會話設定已變化，請重新開啟會話",
+    "会话运行中改方向，不打断当前回合。": "會話執行中改方向，不打斷當前回合。",
+    "会话里没有正在进行的一轮": "會話裡沒有正在進行的一輪",
+    "会话镜像（钩子 → dsh 会话日志）": "會話映象（鉤子 → dsh 會話日誌）",
+    "低": "低",
+    "低风险": "低風險",
+    "余量不超过 10% 时提醒": "餘量不超過 10% 時提醒",
+    "余额 {0}": "餘額 {0}",
+    "余额查询失败": "餘額查詢失敗",
+    "作者": "作者",
+    "你在为同一任务的下一段工作写交接摘要。读者是接手的模型，它看不到之前的对话。": "你在為同一任務的下一段工作寫交接摘要。讀者是接手的模型，它看不到之前的對話。",
+    "你在本机编写并发布的拓展，在「本地」里管理": "你在本機編寫併發布的擴充套件，在「本機」裡管理",
+    "使用": "使用",
+    "使用中": "使用中",
+    "使用加签的机器人请填写密钥。更换 Webhook 时同时填写新机器人的密钥。": "使用加簽的機器人請填寫金鑰。更換 Webhook 時同時填寫新機器人的金鑰。",
+    "使用已登录的 ChatGPT 账号凭据": "使用已登入的 ChatGPT 帳號憑證",
+    "使用当前供应商继续？": "使用當前供應商繼續？",
+    "使用更严格隔离的图片解码管线处理用户与工具图片。": "使用更嚴格隔離的圖片解碼管線處理使用者與工具圖片。",
+    "使用系统选择器": "使用系統選擇器",
+    "使用要求": "使用要求",
+    "使用说明": "使用說明",
+    "使用量": "使用量",
+    "使用随应用自带的 codex-code-mode-host 独立进程运行 Code mode。": "使用隨應用程式自帶的 codex-code-mode-host 獨立程序執行 Code mode。",
+    "例如 deepseek-*": "例如 deepseek-*",
+    "例如 gpt-5.4-mini": "例如 gpt-5.4-mini",
+    "例如 zh 或 en": "例如 zh 或 en",
+    "供": "供",
+    "供应商": "供應商",
+    "供应商 {0}": "供應商 {0}",
+    "供应商「{0}」是聚合配置「{1}」的最后成员，请先调整聚合配置后再删除。": "供應商「{0}」是聚合組態「{1}」的最後成員，請先調整聚合組態後再刪除。",
+    "供应商「{0}」是聚合配置「{1}」的默认成员，请先调整聚合配置后再删除。": "供應商「{0}」是聚合組態「{1}」的預設成員，請先調整聚合組態後再刪除。",
+    "供应商「{0}」缺少独立 config.toml，已停止切换，避免继续显示上一套配置文件。请先在该供应商详情里保存 config.toml。": "供應商「{0}」缺少獨立 config.toml，已停止切換，避免繼續顯示上一套組態檔案。請先在該供應商詳情裡儲存 config.toml。",
+    "供应商「{0}」配置有误：{1}": "供應商「{0}」組態有誤：{1}",
+    "供应商上下文窗口": "供應商上下文視窗",
+    "供应商不存在": "供應商不存在",
+    "供应商已保存": "供應商已儲存",
+    "供应商已切换": "供應商已切換",
+    "供应商操作": "供應商操作",
+    "供应商配置已变化，请重新打开会话": "供應商組態已變化，請重新開啟會話",
+    "供应商配置已在别处被修改，已重新读取，请再改一次。": "供應商組態已在別處被修改，已重新讀取，請再改一次。",
+    "供应商配置总开关已关闭：可以编辑，但不会写入 Codex。": "供應商組態總開關已關閉：可以編輯，但不會寫入 Codex。",
+    "依次": "依次",
+    "依次：按成员顺序，前一个答不了才换下一个，每个成员再按自己的 Key 轮换。": "依次：按成員順序，前一個答不了才換下一個，每個成員再按自己的 Key 輪換。",
+    "侧栏、主区和输入框的底色透出多少壁纸（0% 不透，100% 全透）。「跟随主题」用主题配色自带的透明度，没写的透出 30%。只存在本机设置里，不写进主题包。": "側欄、主區和輸入框的底色透出多少桌布（0% 不透，100% 全透）。「跟隨主題」用主題配色自帶的透明度，沒寫的透出 30%。只存在本機設定裡，不寫進主題包。",
+    "侧栏底部": "側欄底部",
+    "侧栏显示项目": "側欄顯示專案",
+    "侧聊保存": "側聊儲存",
+    "侧边栏音频频谱动效": "側邊欄音訊頻譜動效",
+    "保存": "儲存",
+    "保存中": "儲存中",
+    "保存中…": "儲存中…",
+    "保存为普通会话": "儲存為普通會話",
+    "保存全局热键失败": "儲存全域性熱鍵失敗",
+    "保存分组": "儲存分組",
+    "保存后信任我新建或改过的 hook": "儲存後信任我新建或改過的 hook",
+    "保存在 {1}": "儲存在 {1}",
+    "保存壁纸调节失败": "儲存桌布調節失敗",
+    "保存壁纸透出失败": "儲存桌布透出失敗",
+    "保存失败": "儲存失敗",
+    "保存失败，原旁支已保留": "儲存失敗，原旁支已保留",
+    "保存失败：{0}": "儲存失敗：{0}",
+    "保存并应用": "儲存並應用",
+    "保存并重新分析": "儲存並重新分析",
+    "保存用量设置失败：{0}": "儲存用量設定失敗：{0}",
+    "保存登录身份失败": "儲存登入身份失敗",
+    "保存目录": "儲存目錄",
+    "保存目录失败": "儲存目錄失敗",
+    "保存设置失败，请重试": "儲存設定失敗，請重試",
+    "保留 10 个": "保留 10 個",
+    "保留 20 个": "保留 20 個",
+    "保留 5 个": "保留 5 個",
+    "保留 50 个": "保留 50 個",
+    "保留历史继续": "保留歷史繼續",
+    "保留客户端工具输出": "保留客戶端工具輸出",
+    "保留开发者消息": "保留開發者訊息",
+    "保留开发者角色消息不被裁剪。": "保留開發者角色訊息不被裁剪。",
+    "保留最近 Worktree 数量": "保留最近 Worktree 數量",
+    "保留现有 LICENSE": "保留現有 LICENSE",
+    "保留登录 shell 的工具": "保留登入 shell 的工具",
+    "信任": "信任",
+    "修复会话索引": "修復會話索引",
+    "修复会话索引失败": "修復會話索引失敗",
+    "修复历史会话与移动会话目录": "修復歷史會話與移動會話目錄",
+    "修复已中止": "修復已中止",
+    "修复警告": "修復警告",
+    "做完了，等你确认": "做完了，等你確認",
+    "停止": "停止",
+    "停止回退": "停止回退",
+    "停止并发送": "停止併發送",
+    "停止并插入": "停止並插入",
+    "停止记录": "停止記錄",
+    "停用": "停用",
+    "停用后 Codex 里不再提供这个插件的工具": "停用後 Codex 裡不再提供這個外掛的工具",
+    "停用此行": "停用此行",
+    "允许 Codex 启动语言服务器提供符号跳转、诊断、引用与代码导航。": "允許 Codex 啟動語言伺服器提供符號跳轉、診斷、引用與程式碼導航。",
+    "允许 MCP 服务提供内嵌交互式 App 界面。": "允許 MCP 服務提供內嵌互動式 App 介面。",
+    "允许 TUI 同时连接并切换多个后端实例。": "允許 TUI 同時連線並切換多個後端例項。",
+    "允许修改工作目录": "允許修改工作目錄",
+    "允许向指定微信用户回传工作区文件": "允許向指定微信使用者回傳工作區檔案",
+    "允许向指定微信用户回传工作区文件。": "允許向指定微信使用者回傳工作區檔案。",
+    "允许在 Code mode 脚本执行中途即时打断。": "允許在 Code mode 指令碼執行中途即時打斷。",
+    "允许局域网访问": "允許區域網存取",
+    "允许微信专注操作桌面会话": "允許微信專注操作桌面會話",
+    "允许按不同运行环境分别挂载与路由 MCP 服务。": "允許按不同執行環境分別掛載與路由 MCP 服務。",
+    "允许按会话覆盖默认推理强度。": "允許按會話覆蓋預設推理強度。",
+    "允许模型主动发起网页搜索请求。": "允許模型主動發起網頁搜尋請求。",
+    "允许模型主动等待一小段时间再继续。": "允許模型主動等待一小段時間再繼續。",
+    "允许模型补充理由让审批助手重新评估被拒操作。": "允許模型補充理由讓審批助手重新評估被拒操作。",
+    "允许的微信用户 ID": "允許的微信使用者 ID",
+    "允许走完整 CDP 协议控制浏览器。": "允許走完整 CDP 協議控制瀏覽器。",
+    "先保存或放弃修改，再切换开关": "先儲存或放棄修改，再切換開關",
+    "先发一条普通消息开始会话，再用 ! 运行命令": "先發一條普通訊息開始會話，再用 ! 執行命令",
+    "先启用远程控制": "先啟用遠端控制",
+    "先在 Codex++「连接与供应商」的「更多设置」里打开供应商配置切换": "先在 Codex++「連線與供應商」的「更多設定」裡開啟供應商組態切換",
+    "先填允许的微信用户 ID（不能是 *）并填好工作目录，才能打开。": "先填允許的微信使用者 ID（不能是 *）並填好工作目錄，才能開啟。",
+    "先添加至少 1 个可用的 API 供应商或官方登录账号，再把它加为成员。": "先新增至少 1 個可用的 API 供應商或官方登入帳號，再把它加為成員。",
+    "免 Key 转发": "免 Key 轉發",
+    "免费": "免費",
+    "全局听写热键": "全域性聽寫熱鍵",
+    "全局截图优先发给 Mini": "全域性截圖優先發給 Mini",
+    "全局指令": "全域性指令",
+    "全局指令：追加到 Codex 的系统指令": "全域性指令：追加到 Codex 的系統指令",
+    "全局热键": "全域性熱鍵",
+    "全平台": "全平臺",
+    "全部填入": "全部填入",
+    "全部展开": "全部展開",
+    "全部折叠": "全部摺疊",
+    "全部阶段": "全部階段",
+    "全部风险": "全部風險",
+    "共享 MCP 连接": "共享 MCP 連線",
+    "共享供应商{1}{2}": "共享供應商{1}{2}",
+    "共享供应商已更新": "共享供應商已更新",
+    "共享供应商是空的，先在「共享供应商」里添加供应商": "共享供應商是空的，先在「共享供應商」裡新增供應商",
+    "共享供应商里没有这个模型": "共享供應商裡沒有這個模型",
+    "关": "關",
+    "关于 Codex++": "關於 Codex++",
+    "关掉内置网关环节 {0}：由它接管": "關掉內建閘道器環節 {0}：由它接管",
+    "关掉内置网关环节 {0}：由它接管，其中鉴权头会把供应商 Key 交给它": "關掉內建閘道器環節 {0}：由它接管，其中鑑權頭會把供應商 Key 交給它",
+    "关掉的内置网关环节": "關掉的內建閘道器環節",
+    "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。": "關掉主題並清掉當前窗口裡的主題，主題庫不受影響。",
+    "关键路径计时": "關鍵路徑計時",
+    "关闭": "關閉",
+    "关闭命令结果": "關閉命令結果",
+    "关闭待创建会话失败：{0}": "關閉待建立會話失敗：{0}",
+    "关闭提示": "關閉提示",
+    "关闭（0 天）": "關閉（0 天）",
+    "其他": "其他",
+    "其他供应商": "其他供應商",
+    "其他来源（只读，可启停）": "其他來源（只讀，可啟停）",
+    "其它拓展": "其它擴充套件",
+    "兼容服务文件已准备，等待原生工作进程加载": "相容服務檔案已準備，等待原生工作程序載入",
+    "兼容补丁文件检查或恢复受阻，已保留文件": "相容補丁檔案檢查或恢復受阻，已保留檔案",
+    "兼容选项未启用": "相容選項未啟用",
+    "内容已改，待重新信任": "內容已改，待重新信任",
+    "内容条目区分更多类型，前端可按类型渲染。": "內容條目區分更多型別，前端可按型別渲染。",
+    "内置": "內建",
+    "内置 LSP 代码导航": "內建 LSP 程式碼導航",
+    "内置 shell 命令工具。": "內建 shell 命令工具。",
+    "内置插件套件": "內建外掛套件",
+    "内置浏览器书签栏显示": "內建瀏覽器書籤欄顯示",
+    "内置浏览器固定扩展按钮": "內建瀏覽器固定擴充套件按鈕",
+    "内置浏览器新标签页显示设备栏": "內建瀏覽器新標籤頁顯示裝置欄",
+    "内置浏览器面板。": "內建瀏覽器面板。",
+    "内置读取图片的工具。": "內建讀取圖片的工具。",
+    "再开一个 Codex 对话": "再開一個 Codex 對話",
+    "再登录一个账号加进这一家，轮着用各个账号的额度。会打开浏览器登录。": "再登入一個帳號加進這一家，輪著用各個帳號的額度。會開啟瀏覽器登入。",
+    "写 stdin 需审批": "寫 stdin 需審批",
+    "写入 Codex 配置": "寫入 Codex 組態",
+    "写入兼容账号推理偏好失败": "寫入相容帳號推理偏好失敗",
+    "写入后读到的值不一致：{0}": "寫入後讀到的值不一致：{0}",
+    "写入失败：{0}": "寫入失敗：{0}",
+    "决定将网页批注发给模型时何时自动附带对应区域截图。": "決定將網頁批註發給模型時何時自動附帶對應區域截圖。",
+    "决定点击其他应用时，Mini 浮窗是始终保持可见还是按需自动隐身。": "決定點選其他應用程式時，Mini 浮窗是始終保持可見還是按需自動隱身。",
+    "冷却中": "冷卻中",
+    "准备中": "準備中",
+    "准备安装 {0} 失败：{1}": "準備安裝 {0} 失敗：{1}",
+    "凭据已由系统安全存储加密保存": "憑證已由系統安全儲存加密儲存",
+    "凭据打码": "憑證打碼",
+    "出错": "出錯",
+    "分支已创建，请从最近聊天打开。": "分支已建立，請從最近聊天開啟。",
+    "分配方式": "分配方式",
+    "切换中…": "切換中…",
+    "切换为列表视图": "切換為列表檢視",
+    "切换为图标视图": "切換為圖示檢視",
+    "切换供应商时同步会话归属": "切換供應商時同步會話歸屬",
+    "切换容量单位（MiB / GiB）": "切換容量單位（MiB / GiB）",
+    "切换对话保留位置": "切換對話保留位置",
+    "切换模型后旧会话跟随新默认": "切換模型後舊會話跟隨新預設",
+    "切换模型时不再在会话中插入模型变更公告。": "切換模型時不再在會話中插入模型變更公告。",
+    "列出当前 gh 账号名下带 codexpp-extension 标签的仓库，以及从本机发布、已下架的仓库。下架只是去掉标签，仓库保留；删除仓库不可恢复。": "列出當前 gh 帳號名下帶 codexpp-extension 標籤的倉庫，以及從本機發布、已下架的倉庫。下架只是去掉標籤，倉庫保留；刪除倉庫不可恢復。",
+    "刚刚": "剛剛",
+    "刚刚更新": "剛剛更新",
+    "刚记下，还没决定要不要做": "剛記下，還沒決定要不要做",
+    "创建 release": "建立 release",
+    "创建一份独立的本地草稿，不会覆盖原拓展。": "建立一份獨立的本機草稿，不會覆蓋原擴充套件。",
+    "创建二创草稿": "建立二創草稿",
+    "创建仓库": "建立倉庫",
+    "初始化工作副本": "初始化工作副本",
+    "删除": "刪除",
+    "删除 GitHub 仓库": "刪除 GitHub 倉庫",
+    "删除 Key": "刪除 Key",
+    "删除 {0}「{1}」？": "刪除 {0}「{1}」？",
+    "删除“{0}”？{1}": "刪除“{0}”？{1}",
+    "删除主题": "刪除主題",
+    "删除主题「{0}」？此操作无法撤销。": "刪除主題「{0}」？此操作無法撤銷。",
+    "删除任务": "刪除任務",
+    "删除会话": "刪除會話",
+    "删除会话时不再确认": "刪除會話時不再確認",
+    "删除供应商": "刪除供應商",
+    "删除失败": "刪除失敗",
+    "删除成功": "刪除成功",
+    "删除本地拓展": "刪除本機擴充套件",
+    "删除本机上的「{0}」？此操作不会删除 GitHub 仓库。": "刪除本機上的「{0}」？此操作不會刪除 GitHub 倉庫。",
+    "删除结果与请求会话不一致，未更新界面": "刪除結果與請求會話不一致，未更新介面",
+    "删除规则": "刪除規則",
+    "删除这个供应商": "刪除這個供應商",
+    "删除这把 Key": "刪除這把 Key",
+    "删除这条 hook？": "刪除這條 hook？",
+    "刷新": "重新整理",
+    "刷新 UI 配置": "重新整理 UI 組態",
+    "刷新中…": "重新整理中…",
+    "刷新拓展": "重新整理擴充套件",
+    "刷新本地项目": "重新整理本機專案",
+    "刷新状态": "重新整理狀態",
+    "前往配对": "前往配對",
+    "前端请求路由": "前端請求路由",
+    "剩余": "剩餘",
+    "功能": "功能",
+    "功能已关闭": "功能已關閉",
+    "加入 Discord 获取更新消息、反馈问题或交流使用体验。": "加入 Discord 獲取更新訊息、反饋問題或交流使用體驗。",
+    "加入 Telegram 获取更新消息和交流使用体验。": "加入 Telegram 獲取更新訊息和交流使用體驗。",
+    "加加": "加加",
+    "加加需要先打开远程控制；没开时消息先按直连处理。": "加加需要先開啟遠端控制；沒開時訊息先按直連處理。",
+    "加载 {0} 失败：{1}": "載入 {0} 失敗：{1}",
+    "加载中": "載入中",
+    "加载失败": "載入失敗",
+    "动态探测当前运行环境支持的工具与能力。": "動態探測當前執行環境支援的工具與能力。",
+    "助手消息": "助手訊息",
+    "包里有 MCP 配置，复制后可在 MCP 设置里用 JSON 导入。": "包裡有 MCP 組態，複製後可在 MCP 設定裡用 JSON 匯入。",
+    "匹配": "匹配",
+    "协作模式": "協作模式",
+    "协作模式说明": "協作模式說明",
+    "协议": "協議",
+    "协议池受限": "協定池受限",
+    "协议转换": "協議轉換",
+    "单位像素。": "單位畫素。",
+    "单文件脚本没有 README，说明见上方简介。": "單檔案指令碼沒有 README，說明見上方簡介。",
+    "单模型协议转换需要填写模型名称和目标供应商。": "單模型協議轉換需要填寫模型名稱和目標供應商。",
+    "卡住": "卡住",
+    "危险操作": "危險操作",
+    "卸载": "解除安裝",
+    "卸载中…": "正在解除安裝…",
+    "卸载后保留个人主题和素材。": "解除安裝後保留個人主題和素材。",
+    "卸载旧版示例壁纸": "解除安裝舊版範例桌布",
+    "卸载皮肤拓展": "解除安裝主題擴充套件",
+    "历史游标与当前会话不匹配": "歷史游標與當前會話不匹配",
+    "历史轮次补全": "歷史輪次補全",
+    "历史轮次补载": "歷史輪次補載",
+    "历史轮次补载（实验）": "歷史輪次補載（實驗）",
+    "压缩": "壓縮",
+    "压缩前": "壓縮前",
+    "压缩后": "壓縮後",
+    "压缩提示词": "壓縮提示詞",
+    "压缩提示词后置": "壓縮提示詞後置",
+    "压缩放到服务端做的新版实现。": "壓縮放到服務端做的新版實現。",
+    "压缩时保留图片预算": "壓縮時保留圖片預算",
+    "压缩时给图片留出额度，避免图片被清空。": "壓縮時給圖片留出額度，避免圖片被清空。",
+    "压缩本地会话存储，长期使用后体积不至于失控。": "壓縮本機會話儲存，長期使用後體積不至於失控。",
+    "压缩（自动或 /compact）时让模型按这段要求写摘要，摘要会替换掉之前的对话。想让第三方模型用中文摘要、或者保住决定和待办时用得上。": "壓縮（自動或 /compact）時讓模型按這段要求寫摘要，摘要會替換掉之前的對話。想讓第三方模型用中文摘要、或者保住決定和待辦時用得上。",
+    "原值：{0} · 现在：{1} · 默认：{2}{3}": "原值：{0} · 現在：{1} · 預設：{2}{3}",
+    "原生 Edge / Chrome 请求标识兼容": "原生 Edge / Chrome 請求標識相容",
+    "原生 Edge / Chrome 请求标识兼容（实验）": "原生 Edge / Chrome 請求標識相容（實驗）",
+    "原生 Fast 强制解锁": "原生 Fast 強制解鎖",
+    "原生会话归属暂不可读": "原生會話歸屬暫不可讀",
+    "原生会话目录暂不可用": "原生會話目錄暫不可用",
+    "原生插件接口请求失败": "原生外掛介面請求失敗",
+    "原生浏览器状态": "原生瀏覽器狀態",
+    "原生状态暂不可读": "原生狀態暫不可讀",
+    "原生线程归属暂不可读": "原生執行緒歸屬暫不可讀",
+    "原生菜单已变化，请关闭菜单后重新打开再试。": "原生選單已變化，請關閉選單後重新開啟再試。",
+    "原生输入预测": "原生輸入預測",
+    "原生输入预测（实验）": "原生輸入預測（實驗）",
+    "发布": "釋出",
+    "发布到 GitHub": "釋出到 GitHub",
+    "发布前检查": "釋出前檢查",
+    "发布成功": "釋出成功",
+    "发布新版本": "釋出新版本",
+    "发布时生成": "釋出時生成",
+    "发布期间本地清单已变更，未覆盖本地修改": "釋出期間本機清單已變更，未覆蓋本機修改",
+    "发布版本": "釋出版本",
+    "发布版本号不是有效的语义化版本（x.y.z）": "釋出版本號不是有效的語義化版本（x.y.z）",
+    "发布记录": "釋出記錄",
+    "发送失败：{0}": "傳送失敗：{0}",
+    "取回仓库": "取回倉庫",
+    "取消": "取消",
+    "取消保存": "取消儲存",
+    "取消即中断": "取消即中斷",
+    "取消归档": "取消歸檔",
+    "取消本轮结束后的自动保存": "取消本輪結束後的自動儲存",
+    "取消标记": "取消標記",
+    "取消登录": "取消登入",
+    "取消请求直接触发中断，不再等当前步骤跑完。": "取消請求直接觸發中斷，不再等當前步驟跑完。",
+    "取消选中（Esc）": "取消選中（Esc）",
+    "取许可证文本": "取許可證文本",
+    "受控标签页的目标网站可收到包含会话标识的 x-browser-agent 请求头。原生扩展会保留开启状态；关闭此兼容选项或恢复服务文件不会关闭扩展已保存的标识设置。\n\n此选项不代替站点授权、企业策略或浏览器操作审批。仅适配指定 Windows 原生运行时的 Edge / Chrome 稳定版扩展。\n\n保存后需由你关闭并重新启动 Codex / Codex++ 才能完成验收，不会自动重启。": "受控標籤頁的目標網站可收到包含會話標識的 x-browser-agent 請求頭。原生擴充套件會保留開啟狀態；關閉此相容選項或恢復服務檔案不會關閉擴充套件已儲存的標識設定。\n\n此選項不代替站點授權、企業策略或瀏覽器操作審批。僅適配指定 Windows 原生執行時的 Edge / Chrome 穩定版擴充套件。\n\n儲存後需由你關閉並重新啟動 Codex / Codex++ 才能完成驗收，不會自動重啟。",
+    "受管理": "受管理",
+    "受管理的 hook 不能在这里切换": "受管理的 hook 不能在這裡切換",
+    "只保留 code mode，不再暴露逐个工具调用。需先开 code_mode。": "只保留 code mode，不再暴露逐個工具呼叫。需先開 code_mode。",
+    "只写接手需要的信息，不要寒暄，不要复述工具输出全文。": "只寫接手需要的資訊，不要寒暄，不要複述工具輸出全文。",
+    "只安装你信任的作者的拓展；安装前会列出它要的权限。": "只安裝你信任的作者的擴充套件；安裝前會列出它要的權限。",
+    "只有根会话做异步压缩，子会话不单独压。": "只有根會話做非同步壓縮，子會話不單獨壓。",
+    "只看常用": "只看常用",
+    "只给 {0}": "只給 {0}",
+    "只能查看": "只能檢視",
+    "只读": "只讀",
+    "可发消息": "可發訊息",
+    "可在 WSL 中把 ~/.codex 软链到共享目录（例如 /mnt/<盘>/Codex），或在此工作位置单独配置 hooks。": "可在 WSL 中把 ~/.codex 軟鏈到共享目錄（例如 /mnt/<盤>/Codex），或在此工作位置單獨組態 hooks。",
+    "可安装": "可安裝",
+    "可更新": "可更新",
+    "可查看、新建会话、发消息和停止任务，不能审批命令。": "可檢視、新建會話、發訊息和停止任務，不能審批命令。",
+    "可用推理强度档位": "可用推理強度檔位",
+    "可用额度不足": "可用額度不足",
+    "可疑": "可疑",
+    "可调用的数据路由": "可呼叫的資料路由",
+    "可选": "可選",
+    "可选 API 供应商或已完成 ChatGPT 登录的官方账号；聚合供应商不会作为成员。": "可選 API 供應商或已完成 ChatGPT 登入的官方帳號；聚合供應商不會作為成員。",
+    "可选：Windows 上改用这条命令": "可選：Windows 上改用這條命令",
+    "可选：运行时界面上显示的文字": "可選：執行時介面上顯示的文字",
+    "右侧": "右側",
+    "吉": "吉",
+    "同一 Wi-Fi 或同一 Tailscale 网络里的设备经 HTTPS 访问，只有配对过的设备能用。": "同一 Wi-Fi 或同一 Tailscale 網路裡的裝置經 HTTPS 存取，只有配對過的裝置能用。",
+    "同一会话 10 分钟内继续先试上次回答的成员，保住上游的提示词缓存；空闲超过 10 分钟再按模式重新排。": "同一會話 10 分鐘內繼續先試上次回答的成員，保住上游的提示詞快取；空閒超過 10 分鐘再按模式重新排。",
+    "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。": "同一會話一直先試上次回答的成員，它答不了才換，最省快取。",
+    "同一回合里按步骤切换模型。": "同一回合裡按步驟切換模型。",
+    "同一对话保持一个成员，不同对话依次分配。": "同一對話保持一個成員，不同對話依次分配。",
+    "同步官方登录": "同步官方登入",
+    "同步本地拓展": "同步本機擴充套件",
+    "名称": "名稱",
+    "名称（可选）": "名稱（可選）",
+    "后台事件处理器必须是函数": "後臺事件處理器必須是函式",
+    "后台分页迁移会话记录": "後臺分頁遷移會話記錄",
+    "后台处理本机 HTTP 请求：本机其它程序可以调用它": "後臺處理本機 HTTP 請求：本機其它程式可以呼叫它",
+    "后台已截断会话，但界面同步失败。请重新打开此聊天；恢复记录仍保留。": "後臺已截斷會話，但介面同步失敗。請重新開啟此聊天；恢復記錄仍保留。",
+    "后台已截断会话，正在刷新当前窗口。": "後臺已截斷會話，正在重新整理當前視窗。",
+    "后台脚本": "後臺指令碼",
+    "后台脚本（处理 HTTP 请求）": "後臺指令碼（處理 HTTP 請求）",
+    "后台进程": "後臺程序",
+    "后端可达，桥接降级，正在自动修复": "後端可達，橋接降級，正在自動修復",
+    "后端已连接": "後端已連線",
+    "后端检查超时": "後端檢查超時",
+    "后端返回的设置项清单格式不正确": "後端返回的設定項清單格式不正確",
+    "后端连接": "後端連線",
+    "后退": "後退",
+    "向模型暴露操控 Codex 桌面端自身的工具（新建/分叉/交接/删除/移动会话、发消息、改定时任务）。": "向模型暴露操控 Codex 桌面端自身的工具（新建/分叉/交接/刪除/移動會話、發訊息、改定時任務）。",
+    "向运行中的进程写输入需要审批。": "向執行中的程序寫輸入需要審批。",
+    "启动": "啟動",
+    "启动前修复会话索引": "啟動前修復會話索引",
+    "启动前后": "啟動前後",
+    "启动前脚本": "啟動前指令碼",
+    "启动前脚本 {0}：每次启动 Codex 前在本机运行，可读写本机文件、访问网络": "啟動前指令碼 {0}：每次啟動 Codex 前在本機執行，可讀寫本機檔案、存取網路",
+    "启动参数 {0}": "啟動引數 {0}",
+    "启动脚本": "啟動指令碼",
+    "启用": "啟用",
+    "启用 AWS Bedrock 供应商原生接入向导。": "啟用 AWS Bedrock 供應商原生接入嚮導。",
+    "启用 Google Cloud / Vertex AI 原生接入向导。": "啟用 Google Cloud / Vertex AI 原生接入嚮導。",
+    "启用 MCP Apps": "啟用 MCP Apps",
+    "启用 {3}": "啟用 {3}",
+    "启用代理独立身份": "啟用代理獨立身份",
+    "启用内置拓展": "啟用內建擴充套件",
+    "启用原生 Edge / Chrome 请求标识兼容？": "啟用原生 Edge / Chrome 請求標識相容？",
+    "启用后，同一 Wi-Fi 或 Tailscale 网络里的手机才能配对访问。": "啟用後，同一 Wi-Fi 或 Tailscale 網路裡的手機才能配對存取。",
+    "启用插件 {14}": "啟用外掛 {14}",
+    "启用此行": "啟用此行",
+    "启用消息书签": "啟用訊息書籤",
+    "启用皮肤": "啟用主題",
+    "启用自定义网关 OAuth 原生接入向导。": "啟用自訂閘道器 OAuth 原生接入嚮導。",
+    "启用这个拓展后，这里会显示它自己的设置界面。": "啟用這個擴充套件後，這裡會顯示它自己的設定介面。",
+    "启用这条 hook": "啟用這條 hook",
+    "启用远程控制": "啟用遠端控制",
+    "呼出原生悬浮小窗（默认全局快捷键": "撥出原生懸浮小窗（預設全域性快捷鍵",
+    "命令": "命令",
+    "命令 /{0} 必须提供 run(args, context)": "命令 /{0} 必須提供 run(args, context)",
+    "命令 /{0} 注册失败：{1}": "命令 /{0} 註冊失敗：{1}",
+    "命令不能为空": "命令不能為空",
+    "命令名只能是字母、数字、_、-，最长 32 个字符": "命令名只能是字母、數字、_、-，最長 32 個字元",
+    "命令和输出已加入会话上下文，下一条消息模型就能看到。": "命令和輸出已加入會話上下文，下一條訊息模型就能看到。",
+    "命令审批、模型提问会同时出现在这里和手机上，任一端处理即可。": "命令審批、模型提問會同時出現在這裡和手機上，任一端處理即可。",
+    "命令执行前先走权限审批流程。": "命令執行前先走權限審批流程。",
+    "命令执行走审批": "命令執行走審批",
+    "命令输出、读文件等单次工具结果进上下文前截到多少 token。调小更省上下文，但模型可能看不到完整输出。": "命令輸出、讀檔案等單次工具結果進上下文前截到多少 token。調小更省上下文，但模型可能看不到完整輸出。",
+    "命名": "命名",
+    "命名成员": "命名成員",
+    "品牌副标题": "品牌副標題",
+    "响应 MCP 工具列表变更": "響應 MCP 工具列表變更",
+    "响应流 {0} 个": "響應流 {0} 個",
+    "回包处理超时": "回包處理超時",
+    "回合结束": "回合結束",
+    "回合结束后压缩": "回合結束後壓縮",
+    "回合结束时提醒": "回合結束時提醒",
+    "回复划词解释": "回覆劃詞解釋",
+    "回复流 → 网关": "回覆流 → 閘道器",
+    "回复流经网关交给插件（llm/stream、agent/assistant-stream）": "回覆流經閘道器交給外掛（llm/stream、agent/assistant-stream）",
+    "回滚期间会话发生了其他变化，为避免删除新消息，原对话保留。": "回滾期間會話發生了其他變化，為避免刪除新訊息，原對話保留。",
+    "回滚未正常完成，原对话保留。": "回滾未正常完成，原對話保留。",
+    "回滚等待超时，原对话保留。": "回滾等待超時，原對話保留。",
+    "回滚结果格式不完整，已保留会话记录。": "回滾結果格式不完整，已保留會話記錄。",
+    "回答大纲": "回答大綱",
+    "回车保存；⌘/Ctrl+回车保存并打开详情": "回車儲存；⌘/Ctrl+回車儲存並開啟詳情",
+    "回退到本轮之前 · Codex++": "回退到本輪之前 · Codex++",
+    "回退响应的会话不匹配。": "回退響應的會話不匹配。",
+    "回退完成": "回退完成",
+    "回退已停止。已经撤销的操作不会自动重做，原对话保留。": "回退已停止。已經撤銷的操作不會自動重做，原對話保留。",
+    "回退已停止，原对话保留。": "回退已停止，原對話保留。",
+    "回退旧的 Landlock 沙箱实现。": "回退舊的 Landlock 沙箱實現。",
+    "回退未完成": "回退未完成",
+    "固定按键输入的监听器出错：{0}": "固定按鍵輸入的監聽器出錯：{0}",
+    "图片共用一份额度。": "圖片共用一份額度。",
+    "图片加载失败": "圖片載入失敗",
+    "图片或视频": "圖片或影片",
+    "图片生成动画": "圖片生成動畫",
+    "图片缩放提示": "圖片縮放提示",
+    "图片被缩放时告知模型。": "圖片被縮放時告知模型。",
+    "图片过大，请选择 180 KB 以内的图片": "圖片過大，請選擇 180 KB 以內的圖片",
+    "在 /analytics 里看五小时与每周额度历史。": "在 /analytics 裡看五小時與每週額度歷史。",
+    "在 Code mode 中向模型下发完整工具参数 Schema。": "在 Code mode 中向模型下發完整工具引數 Schema。",
+    "在 Codex 中开始": "在 Codex 中開始",
+    "在 Codex 的回合事件上挂命令：会话开始、工具调用前后、回合结束等。改的是 hooks.json，开关和信任与原生「Hooks」页共用；保存后新会话立即生效，已打开的会话下一轮生效。": "在 Codex 的回合事件上掛命令：會話開始、工具呼叫前後、回合結束等。改的是 hooks.json，開關和信任與原生「Hooks」頁共用；儲存後新會話立即生效，已開啟的會話下一輪生效。",
+    "在 Codex 页面里运行脚本：{0}": "在 Codex 頁面裡執行指令碼：{0}",
+    "在 Codex++ 中打开": "在 Codex++ 中開啟",
+    "在 Codex++ 中添加": "在 Codex++ 中新增",
+    "在 Mini 浮窗控制条上方展示原生智能伙伴形象。": "在 Mini 浮窗控制條上方展示原生智慧夥伴形象。",
+    "在 TUI 中启用完整工作区视图与项目导航。": "在 TUI 中啟用完整工作區檢視與專案導航。",
+    "在 TUI 中支持 /statusline 自定义底部状态栏（Beta，需重启 TUI）。": "在 TUI 中支援 /statusline 自訂底部狀態列（Beta，需重啟 TUI）。",
+    "在 app-server / CLI 侧读取 Statsig 开关评估。": "在 app-server / CLI 側讀取 Statsig 開關評估。",
+    "在「{0}」里新开对话": "在「{0}」裡新開對話",
+    "在上下文里注入当前时间提示，避免模型日期漂移。": "在上下文裡注入當前時間提示，避免模型日期漂移。",
+    "在上方成员行点「设为默认」。不带 cpx- 前缀的请求会原样交给它，没设就报错。": "在上方成員行點「設為預設」。不帶 cpx- 字首的請求會原樣交給它，沒設就報錯。",
+    "在内置浏览器工具栏固定拼图扩展入口图标。": "在內建瀏覽器工具欄固定拼圖擴充套件入口圖示。",
+    "在内置浏览器打开新标签页时默认展示移动端/响应式设备模拟栏。": "在內建瀏覽器開啟新標籤頁時預設展示移動端/響應式裝置模擬欄。",
+    "在内置浏览器页面上展示已保存的圈选批注锚点。": "在內建瀏覽器頁面上展示已儲存的圈選批註錨點。",
+    "在助手回复里启用阅读辅助与学习模式排版。": "在助手回覆裡啟用閱讀輔助與學習模式排版。",
+    "在助手回复里选中文本时，弹出快速解释浮钮。": "在助手回覆裡選中文本時，彈出快速解釋浮鈕。",
+    "在同一 Wi-Fi 或 Tailscale 网络中，用手机扫描配对码。": "在同一 Wi-Fi 或 Tailscale 網路中，用手機掃描配對碼。",
+    "在后台分批迁移旧格式 rollout，避免启动卡顿。": "在後臺分批遷移舊格式 rollout，避免啟動卡頓。",
+    "在多个运行环境之间复制文件。": "在多個執行環境之間複製檔案。",
+    "在对话内直接生成可交互图表（折线/柱状/热力/桑基/火焰图/瀑布图）、地图、3D 模型与 UI 预览。": "在對話內直接生成可互動圖表（折線/柱狀/熱力/桑基/火焰圖/瀑布圖）、地圖、3D 模型與 UI 預覽。",
+    "在工具结果中附带执行耗时与来源元数据。": "在工具結果中附帶執行耗時與來源後設資料。",
+    "在工具调用、会话开始结束等节点挂脚本。": "在工具呼叫、會話開始結束等節點掛指令碼。",
+    "在左边列表里点一个任务，或用 ↑ ↓ 切换。": "在左邊列表裡點一個任務，或用 ↑ ↓ 切換。",
+    "在手机上用": "在手機上用",
+    "在本地实时语音/视觉会话中推送本地画面帧。": "在本機即時語音/視覺會話中推送本機畫面幀。",
+    "在本机按计划起会话。": "在本機按計劃起會話。",
+    "在本机运行这条命令？": "在本機執行這條命令？",
+    "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
+    "在浏览器打开": "在瀏覽器開啟",
+    "在消息操作栏点击书签即可收藏。": "在訊息操作欄點選書籤即可收藏。",
+    "在界面里推荐插件。": "在介面裡推薦外掛。",
+    "在空白的新任务中开启计划模式，可在输入框里随时切换。": "在空白的新任務中開啟計劃模式，可在輸入框裡隨時切換。",
+    "在管理工具中打开": "在管理工具中開啟",
+    "在系统提示中注入已安装连接器的使用指引。": "在系統提示中注入已安裝聯結器的使用指引。",
+    "在群里添加自定义机器人，复制它的 Webhook 地址。如果启用关键词校验，请添加 Codex++。": "在群裡新增自訂機器人，複製它的 Webhook 地址。如果啟用關鍵詞校驗，請新增 Codex++。",
+    "在输入框模型推理滑块里露出 Ultra 档位选项。": "在輸入框模型推理滑塊裡露出 Ultra 檔位選項。",
+    "在页面上圈选批注并回传给模型。": "在頁面上圈選批註並回傳給模型。",
+    "地址已改变": "地址已改變",
+    "地址格式无效": "地址格式無效",
+    "地址缺失": "地址缺失",
+    "地址要以 http:// 或 https:// 开头": "地址要以 http:// 或 https:// 開頭",
+    "垂直偏移": "垂直偏移",
+    "基本": "基本",
+    "基本信息": "基本資訊",
+    "填的仓库名不一致，没有删除。": "填的倉庫名不一致，沒有刪除。",
+    "增强总开关、供应商、本地服务与会话维护在管理工具里设置。": "增強總開關、供應商、本機服務與會話維護在管理工具裡設定。",
+    "增量 exec 工具": "增量 exec 工具",
+    "增量工具流": "增量工具流",
+    "壁纸模糊": "桌布模糊",
+    "壁纸缩放": "桌布縮放",
+    "壁纸透出": "桌布透出",
+    "复制": "複製",
+    "复制 AI 改造提示词": "複製 AI 改造提示詞",
+    "复制 MCP JSON": "複製 MCP JSON",
+    "复制一键安装链接": "複製一鍵安裝連結",
+    "复制发帖介绍": "複製發帖介紹",
+    "复制失败": "複製失敗",
+    "复制失败，请选中识别结果手动复制": "複製失敗，請選中識別結果手動複製",
+    "复制失败：{0}": "複製失敗：{0}",
+    "复制拓展广场链接": "複製擴充套件廣場連結",
+    "复制文字": "複製文字",
+    "复制输出": "複製輸出",
+    "复制链接": "複製連結",
+    "外观": "外觀",
+    "外观与阅读": "外觀與閱讀",
+    "外观模式": "外觀模式",
+    "外部抓取或不可信文本按工具输出边界封装，降低提示注入风险。": "外部抓取或不可信文本按工具輸出邊界封裝，降低提示注入風險。",
+    "外部浏览器": "外部瀏覽器",
+    "多个代理之间通过留言板交换消息。": "多個代理之間通過留言板交換訊息。",
+    "多个会话共用同一条 MCP 连接。": "多個會話共用同一條 MCP 連線。",
+    "多个供应商组成请求池，支持失败切换、会话轮转、请求轮转和权重。": "多個供應商組成請求池，支援失敗切換、會話輪轉、請求輪轉和權重。",
+    "多代理": "多代理",
+    "多代理 v2": "多代理 v2",
+    "多代理 v2 动态工具": "多代理 v2 動態工具",
+    "多代理 v2 支持按子任务动态装配工具集。": "多代理 v2 支援按子任務動態裝配工具集。",
+    "多代理模式": "多代理模式",
+    "多代理的回合模式切换。": "多代理的回合模式切換。",
+    "多实例共享同一份压缩后的会话库。": "多例項共享同一份壓縮後的會話庫。",
+    "多开身份提示": "多重啟動身份提示",
+    "多段推理摘要并行生成。": "多段推理摘要並行生成。",
+    "多环境 MCP 支持": "多環境 MCP 支援",
+    "多进程协调 MCP 的 OAuth 刷新，避免互相顶掉。": "多程序協調 MCP 的 OAuth 重新整理，避免互相頂掉。",
+    "大图压缩": "大圖壓縮",
+    "天": "天",
+    "太长了（最多 {0} 字）": "太長了（最多 {0} 字）",
+    "失败": "失敗",
+    "失败切换": "失敗切換",
+    "失败切换会保留成员顺序，优先使用第一个可用供应商。": "失敗切換會保留成員順序，優先使用第一個可用供應商。",
+    "失败重试 {0} 个": "失敗重試 {0} 個",
+    "失败重试 → 网关": "失敗重試 → 閘道器",
+    "套用模板：": "套用模板：",
+    "始终可见（always-visible）": "始終可見（always-visible）",
+    "始终显示（always）": "始終顯示（always）",
+    "始终附带（always）": "始終附帶（always）",
+    "始终隐藏电脑操控画中画": "始終隱藏電腦操控畫中畫",
+    "子 Agent": "子 Agent",
+    "子 agent 开始": "子 agent 開始",
+    "子 agent 结束": "子 agent 結束",
+    "子代理独立环境": "子代理獨立環境",
+    "子代理邮箱消息不立刻打断正在进行的步骤。": "子代理郵箱訊息不立刻打斷正在進行的步驟。",
+    "子代理默认上下文上限": "子代理預設上下文上限",
+    "子任务触发审批时携带外层调用链上下文。": "子任務觸發審批時攜帶外層呼叫鏈上下文。",
+    "它会获得这些能力：": "它會獲得這些能力：",
+    "它的 Key 和模型配置会一起删掉；只想暂时不用可以点右上角「停用」。": "它的 Key 和模型組態會一起刪掉；只想暫時不用可以點右上角「停用」。",
+    "它的 Key 和配置快照会一起删掉。": "它的 Key 和組態快照會一起刪掉。",
+    "守护进程自动更新": "守護程序自動更新",
+    "安全体检 · {0}": "安全體檢 · {0}",
+    "安全图片解码器": "安全圖片解碼器",
+    "安装": "安裝",
+    "安装 {0}": "安裝 {0}",
+    "安装 {0} 失败：{1}": "安裝 {0} 失敗：{1}",
+    "安装 {2}": "安裝 {2}",
+    "安装 {3}": "安裝 {3}",
+    "安装中…": "安裝中…",
+    "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。": "安裝後仍會保留 Codex 原始外觀。你可以再選擇啟用主題，人物桌布需另外安裝。",
+    "安装失败": "安裝失敗",
+    "安装失败，请检查 GitHub 连接及示例文件。": "安裝失敗，請檢查 GitHub 連線及範例檔案。",
+    "安装旧版示例壁纸": "安裝舊版範例桌布",
+    "安装皮肤拓展": "安裝主題擴充套件",
+    "完全兼容": "完全相容",
+    "完全控制": "完全控制",
+    "完全访问": "完全存取",
+    "完成": "完成",
+    "完成后发送": "完成後傳送",
+    "完整切换并断开": "完整切換並斷開",
+    "官方": "官方",
+    "官方 + API": "官方 + API",
+    "官方未返回时间窗口": "官方未返回時間視窗",
+    "官方混合 API 不应在 auth.json 中保存 OPENAI_API_KEY。请清理此供应商的 auth.json 后再切换。": "官方混合 API 不應在 auth.json 中儲存 OPENAI_API_KEY。請清理此供應商的 auth.json 後再切換。",
+    "官方登录": "官方登入",
+    "官方登录 + API": "官方登入 + API",
+    "官方订阅": "官方訂閱",
+    "官方订阅额度受限，请等待重置或刷新额度": "官方訂閱額度受限，請等待重置或重新整理額度",
+    "官方额度待刷新，请先刷新额度": "官方額度待重新整理，請先重新整理額度",
+    "官方额度未知，请刷新额度": "官方額度未知，請重新整理額度",
+    "官方额度解锁": "官方額度解鎖",
+    "定时任务": "定時任務",
+    "定时任务 {0} 条：按时调用它的后台": "定時任務 {0} 條：按時呼叫它的後臺",
+    "实时语音对话": "即時語音對話",
+    "实验": "實驗",
+    "实验中的审批助手第三代实现。": "實驗中的審批助手第三代實現。",
+    "实验中的权限策略包。": "實驗中的權限策略包。",
+    "实验开关: {0}{1}": "實驗開關: {0}{1}",
+    "审批": "審批",
+    "审批与提问": "審批與提問",
+    "审批信任编排器连接器": "審批信任編排器聯結器",
+    "审批决策对比": "審批決策對比",
+    "审批助手 v2": "審批助手 v2",
+    "审批助手 v3": "審批助手 v3",
+    "审批助手可按需查阅历史工具调用记录辅助判断。": "審批助手可按需查閱歷史工具呼叫記錄輔助判斷。",
+    "审批助手可查对话历史": "審批助手可查對話歷史",
+    "审批助手可直接读取原生多代理子会话上下文。": "審批助手可直接讀取原生多代理子會話上下文。",
+    "审批助手复用父会话的压缩结果，省 token。": "審批助手複用父會話的壓縮結果，省 token。",
+    "审批助手放行来自受信任编排器的内置连接器调用。": "審批助手放行來自受信任編排器的內建聯結器呼叫。",
+    "审批助手能看到更多会话上下文再作判断。": "審批助手能看到更多會話上下文再作判斷。",
+    "审批复用父会话压缩": "審批覆用父會話壓縮",
+    "审批成员": "審批成員",
+    "审批拒绝后可复议": "審批拒絕後可複議",
+    "审批时附带更多上下文": "審批時附帶更多上下文",
+    "审批读取多代理历史": "審批讀取多代理歷史",
+    "审批附带根任务交接上下文": "審批附帶根任務交接上下文",
+    "客户端工具的输出保留在上下文里。": "客戶端工具的輸出保留在上下文裡。",
+    "客户端未确认文件保存结果，请重试。": "客戶端未確認檔案儲存結果，請重試。",
+    "客户端隐藏设置": "客戶端隱藏設定",
+    "容量不足自动重试": "容量不足自動重試",
+    "容量错误自动重试": "容量錯誤自動重試",
+    "密钥库存储": "金鑰庫儲存",
+    "密钥改存系统密钥库，而不是明文配置文件。": "金鑰改存系統金鑰庫，而不是明文組態檔案。",
+    "对 Code mode 中重复的 MCP 工具返回做去重，省 token。": "對 Code mode 中重複的 MCP 工具返回做去重，省 token。",
+    "对 Code mode 内的命令输出做缓冲批处理。": "對 Code mode 內的命令輸出做緩衝批處理。",
+    "对已开放网络的沙箱会话施加代理限制。": "對已開放網路的沙箱會話施加代理限制。",
+    "对比新旧审批助手的判断，用于调优。": "對比新舊審批助手的判斷，用於調優。",
+    "对话": "對話",
+    "对话宽度": "對話寬度",
+    "对话居中宽度": "對話居中寬度",
+    "对话最大宽度（像素）": "對話最大寬度（畫素）",
+    "导入": "匯入",
+    "导入 dsh 插件": "匯入 dsh 外掛",
+    "导入 dsh（deepseek-harness）插件：工具插件经 Codex++ 托管的 MCP 在 Codex 里调用，skill 导入 Codex Skills，MCP 配置可一键复制导入；系统提示词与工具前后、回合前后的事件经自动生成的配套拓展转成网关 instructions 与 Codex 钩子。依赖 dsh agent 循环、会话或模型服务的插件无法在 Codex 里运行，会逐项说明原因。": "匯入 dsh（deepseek-harness）外掛：工具外掛經 Codex++ 託管的 MCP 在 Codex 裡呼叫，skill 匯入 Codex Skills，MCP 組態可一鍵複製匯入；系統提示詞與工具前後、回合前後的事件經自動生成的配套擴充套件轉成閘道器 instructions 與 Codex 鉤子。依賴 dsh agent 迴圈、會話或模型服務的外掛無法在 Codex 裡執行，會逐項說明原因。",
+    "导入 skill": "匯入 skill",
+    "导入为新供应商": "匯入為新供應商",
+    "导入主题包": "匯入主題包",
+    "导入外部 Agent 的记忆": "匯入外部 Agent 的記憶",
+    "导入插件": "匯入外掛",
+    "导入时会在本机运行插件代码来列出它的工具，插件以你的用户权限运行、没有沙箱。只导入你信任的插件。继续吗？": "匯入時會在本機執行外掛程式碼來列出它的工具，外掛以你的使用者權限執行、沒有沙箱。只匯入你信任的外掛。繼續嗎？",
+    "导出": "匯出",
+    "导出失败": "匯出失敗",
+    "导出失败：{0}\n恢复记录未删除，可以重试。": "匯出失敗：{0}\n恢復記錄未刪除，可以重試。",
+    "导出失败：未找到归档会话 ID": "匯出失敗：未找到歸檔會話 ID",
+    "导出已取消": "匯出已取消",
+    "导出恢复记录": "匯出恢復記錄",
+    "导出成功": "匯出成功",
+    "导出结果不完整": "匯出結果不完整",
+    "封面图": "封面圖",
+    "将修改": "將修改",
+    "将创建": "將建立",
+    "将创建公开的 GitHub 仓库，并发布到社区拓展市场。": "將建立公開的 GitHub 倉庫，併發布到社群擴充套件市場。",
+    "将更新当前来源仓库，并在 GitHub 发布新版本。": "將更新當前來源倉庫，並在 GitHub 釋出新版本。",
+    "将永久删除这个 GitHub 仓库（含所有提交、release 和 star），无法恢复；本机的拓展包不会被删除。\n\n确认请把仓库名填到下面：\n{0}": "將永久刪除這個 GitHub 倉庫（含所有提交、release 和 star），無法恢復；本機的擴充套件包不會被刪除。\n\n確認請把倉庫名填到下面：\n{0}",
+    "将消息位置和简短摘录保存在本机。": "將訊息位置和簡短摘錄儲存在本機。",
+    "将移除": "將移除",
+    "專案": "專案",
+    "小米 MiMo": "小米 MiMo",
+    "尚未指定": "尚未指定",
+    "尚未配置机器人": "尚未組態機器人",
+    "就绪": "就緒",
+    "局域网": "區域網",
+    "局域网监听未启动，请关闭后重新开启。": "區域網監聽未啟動，請關閉後重新開啟。",
+    "屏蔽模型切换提示": "遮蔽模型切換提示",
+    "嵌套审批上下文": "巢狀審批上下文",
+    "工作位置为 WSL 时 app-server 使用 WSL 内的 ~/.codex，与 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。": "工作位置為 WSL 時 app-server 使用 WSL 內的 ~/.codex，與 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。",
+    "工作区仍指向已停用的虚拟账号服务，请重新接入后重启 Codex": "工作區仍指向已停用的虛擬帳號服務，請重新接入後重啟 Codex",
+    "工作区依赖": "工作區依賴",
+    "工作区用量提醒": "工作區用量提醒",
+    "工作区附件回传": "工作區附件回傳",
+    "工作目录": "工作目錄",
+    "工作目录、shell、日期等，约 900 字": "工作目錄、shell、日期等，約 900 字",
+    "工具与关于": "工具與關於",
+    "工具产出的音频通过本地临时文件传递而非内联 base64。": "工具產出的音訊通過本機臨時檔案傳遞而非內聯 base64。",
+    "工具多时先检索再调用，压缩提示词里的工具清单。": "工具多時先檢索再呼叫，壓縮提示詞裡的工具清單。",
+    "工具建议": "工具建議",
+    "工具插件需要先把 dsh 插件 MCP 接入 Codex（只写入 Codex++ 托管的一条 MCP 配置）。": "工具外掛需要先把 dsh 外掛 MCP 接入 Codex（只寫入 Codex++ 託管的一條 MCP 組態）。",
+    "工具数量超过阈值时改为按需检索，而不是全部塞进上下文。": "工具數量超過閾值時改為按需檢索，而不是全部塞進上下文。",
+    "工具检索": "工具檢索",
+    "工具清单与结果按增量下发，减少整包重传。": "工具清單與結果按增量下發，減少整包重傳。",
+    "工具调用前": "工具呼叫前",
+    "工具调用后": "工具呼叫後",
+    "工具调用管线": "工具呼叫管線",
+    "工具调用管线 {0} 个：可改参数、拦截、代为执行工具调用或改写结果": "工具呼叫管線 {0} 個：可改引數、攔截、代為執行工具呼叫或改寫結果",
+    "工具调用视图需要 render({ container, call })": "工具呼叫檢視需要 render({ container, call })",
+    "工具调用触发追问": "工具呼叫觸發追問",
+    "工具输出上限": "工具輸出上限",
+    "左侧": "左側",
+    "已{0} {1}，重启 Codex 后生效。": "已{0} {1}，重啟 Codex 後生效。",
+    "已{0}总开关，重新加载 Codex 页面后完整生效。": "已{0}總開關，重新載入 Codex 頁面後完整生效。",
+    "已上架": "已上架",
+    "已下架": "已下架",
+    "已中断": "已中斷",
+    "已保存": "已儲存",
+    "已保存 {0}{1}{2}。": "已儲存 {0}{1}{2}。",
+    "已保存。": "已儲存。",
+    "已保存。新会话立即生效，已打开的会话保持原样。": "已儲存。新會話立即生效，已開啟的會話保持原樣。",
+    "已保存「{0}」。": "已儲存「{0}」。",
+    "已保存「{0}」。总开关还关着，打开后才生效。": "已儲存「{0}」。總開關還關著，開啟後才生效。",
+    "已保存「{0}」：{1}。点「重新加载 Codex 页面」后生效。": "已儲存「{0}」：{1}。點「重新載入 Codex 頁面」後生效。",
+    "已保存为普通会话{0}{1}": "已儲存為普通會話{0}{1}",
+    "已保存分配方式。": "已儲存分配方式。",
+    "已保存到：{0}": "已儲存到：{0}",
+    "已保存机器人": "已儲存機器人",
+    "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "已儲存的 Key 只顯示首尾幾位；選中哪一把，儲存後 Codex 就用哪一把。",
+    "已保存，新建本地项目会使用此目录。": "已儲存，新建本機專案會使用此目錄。",
+    "已保存，留空保留": "已儲存，留空保留",
+    "已保存，重启 Codex 后生效。": "已儲存，重新啟動 Codex 後生效。",
+    "已信任": "已信任",
+    "已修改": "已修改",
+    "已停止": "已停止",
+    "已停用": "已停用",
+    "已关闭 Mini 浮窗。": "已關閉 Mini 浮窗。",
+    "已关闭未创建成功的会话": "已關閉未建立成功的會話",
+    "已关闭：下面的选择会保存，但打开总开关前都不生效（原值照常显示）。": "已關閉：下面的選擇會儲存，但開啟總開關前都不生效（原值照常顯示）。",
+    "已写入前置开关并通知主进程刷新；如插件仍未出现，请点「重新加载 Codex 页面」（含新实验开关时需重启 Codex）。": "已寫入前置開關並通知主程序重新整理；如外掛仍未出現，請點「重新載入 Codex 頁面」（含新實驗開關時需重啟 Codex）。",
+    "已切到官方直连，重启 Codex 后生效": "已切到官方直連，重啟 Codex 後生效",
+    "已切换": "已切換",
+    "已切换 Mini 浮窗显示状态。": "已切換 Mini 浮窗顯示狀態。",
+    "已切换到「{0}」。": "已切換到「{0}」。",
+    "已切换到「{0}」（官方直连），重启 Codex 后生效。": "已切換到「{0}」（官方直連），重啟 Codex 後生效。",
+    "已创建草稿「{0}」": "已建立草稿「{0}」",
+    "已删除「{0}」。": "已刪除「{0}」。",
+    "已删除仓库 {0}": "已刪除倉庫 {0}",
+    "已加载": "已載入",
+    "已包含": "已包含",
+    "已发送重载指令，正在刷新状态…": "已傳送過載指令，正在重新整理狀態…",
+    "已取消": "已取消",
+    "已取消切换，未改动任何文件。": "已取消切換，未改動任何檔案。",
+    "已取消导出，恢复记录仍保留在本机。": "已取消匯出，恢復記錄仍保留在本機。",
+    "已取消自动保存，原旁支未改动": "已取消自動儲存，原分支未變更",
+    "已启用": "已啟用",
+    "已启用「{0}」。": "已啟用「{0}」。",
+    "已启用的拓展注册的开关与操作。": "已啟用的擴充套件註冊的開關與操作。",
+    "已回退 HTTP": "已回退 HTTP",
+    "已在浏览器打开登录页，登录完成后回到这里。": "已在瀏覽器開啟登入頁，登入完成後回到這裡。",
+    "已处理消息": "已處理訊息",
+    "已复制": "已複製",
+    "已复制为「{0}」。": "已複製為「{0}」。",
+    "已复制识别结果": "已複製識別結果",
+    "已复制输出": "已複製輸出",
+    "已安装": "已安裝",
+    "已安装人物壁纸，可单独卸载。": "已安裝人物桌布，可單獨解除安裝。",
+    "已安装内置插件 {0}。": "已安裝內建外掛 {0}。",
+    "已安装（停用）": "已安裝（停用）",
+    "已对 Codex 生效，但没能同步进 Codex++ 通用配置（{0}）：切换供应商后可能丢失。": "已對 Codex 生效，但沒能同步進 Codex++ 全域組態（{0}）：切換供應商後可能丟失。",
+    "已导入": "已匯入",
+    "已导入 Skills：{0}": "已匯入 Skills：{0}",
+    "已将「{0}」恢复默认。": "已將「{0}」恢復預設。",
+    "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已將虛擬帳號「可用推理強度檔位」還原為預設值並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
+    "已开启 {0} 项开关并打开总开关，点「重新加载 Codex 页面」后完整生效。": "已開啟 {0} 項開關並開啟總開關，點「重新載入 Codex 頁面」後完整生效。",
+    "已弃用": "已棄用",
+    "已归档": "已歸檔",
+    "已打开": "已開啟",
+    "已打开：下面的覆盖在页面重新加载后生效。": "已開啟：下面的覆蓋在頁面重新載入後生效。",
+    "已扫码，请在手机上确认": "已掃碼，請在手機上確認",
+    "已按 prompt 展开参数，按回车发送": "已按 prompt 展開引數，按回車傳送",
+    "已接入 Codex · {0} 个工具": "已接入 Codex · {0} 個工具",
+    "已接管 Statsig 开关覆盖": "已接管 Statsig 開關覆蓋",
+    "已收藏（在 Codex++ 里收藏的模型）": "已收藏（在 Codex++ 裡收藏的模型）",
+    "已断开本地服务，Codex 改回直连。": "已斷開本機服務，Codex 改回直連。",
+    "已更新「{0}」（已同步到 Codex 窗口）。": "已更新「{0}」（已同步到 Codex 視窗）。",
+    "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。": "已更新虛擬帳號「可用推理強度檔位」並重新讀取（若目前視窗的新對話未立即生效，可重新載入 Codex 頁面）。",
+    "已添加「{0}」。": "已新增「{0}」。",
+    "已添加消息书签": "已新增訊息書籤",
+    "已添加的项目目录": "已新增的專案目錄",
+    "已生效": "已生效",
+    "已生效：当前 Codex 版本已适配。": "已生效：當前 Codex 版本已適配。",
+    "已知开关": "已知開關",
+    "已知限制": "已知限制",
+    "已确认完成": "已確認完成",
+    "已禁用": "已停用",
+    "已移除": "已移除",
+    "已移除书签": "已移除書籤",
+    "已结束。": "已結束。",
+    "已自定义": "已自訂",
+    "已被 {0} 顶替": "已被 {0} 頂替",
+    "已被拓展拦截": "已被擴充套件攔截",
+    "已记录 {0} 个开关查询，其中 {1} 个不在清单里": "已記錄 {0} 個開關查詢，其中 {1} 個不在清單裡",
+    "已跑完": "已跑完",
+    "已选账号不可用": "已選帳號不可用",
+    "已通知 Codex 重读开关": "已通知 Codex 重讀開關",
+    "已配对": "已配對",
+    "已配对设备": "已配對裝置",
+    "已配对设备（{0}）": "已配對裝置（{0}）",
+    "已配对：{0}": "已配對：{0}",
+    "已配置（留空不改）": "已組態（留空不改）",
+    "已重新上架 {0}，社区列表刷新后可见": "已重新上架 {0}，社群列表重新整理後可見",
+    "已重置「{0}」的 Key 状态。": "已重置「{0}」的 Key 狀態。",
+    "已隐藏 Mini 浮窗。": "已隱藏 Mini 浮窗。",
+    "市场": "市場",
+    "市场里没有可安装的拓展。": "市場裡沒有可安裝的擴充套件。",
+    "帮我看看这个仓库": "幫我看看這個倉庫",
+    "常用": "常用",
+    "常规": "一般",
+    "常驻后台": "常駐後臺",
+    "常驻后台进程 {0}：可读写本机文件、访问网络": "常駐後臺程序 {0}：可讀寫本機檔案、存取網路",
+    "并发推理摘要": "併發推理摘要",
+    "应用": "應用",
+    "应用代码补丁时边执行边推送流式进度事件。": "應用程式程式碼補丁時邊執行邊推送流式進度事件。",
+    "应用内听写": "應用程式內聽寫",
+    "应用内对话": "應用程式內對話",
+    "应用内嵌的对话视图。": "應用程式內嵌的對話檢視。",
+    "应用内更新": "應用程式內更新",
+    "应用内检查并安装更新。": "應用程式內檢查並安裝更新。",
+    "应用内浏览器": "應用程式內瀏覽器",
+    "应用内语音": "應用程式內語音",
+    "应用失败：{0}": "應用程式失敗：{0}",
+    "应用（连接器）使用说明": "應用程式（聯結器）使用說明",
+    "延迟工具的世界状态": "延遲工具的世界狀態",
+    "延迟执行器": "延遲執行器",
+    "延迟执行的工具按同一份环境快照运行。": "延遲執行的工具按同一份環境快照執行。",
+    "延迟生图工具暴露": "延遲生圖工具暴露",
+    "延迟邮箱抢占": "延遲郵箱搶佔",
+    "建议直接发送": "建議直接傳送",
+    "开": "開",
+    "开关 {0} 不在已知清单里，作用不明，可能让界面出现半成品功能或报错。确定要强制打开吗？": "開關 {0} 不在已知清單裡，作用不明，可能讓介面出現半成品功能或報錯。確定要強制開啟嗎？",
+    "开发中": "開發中",
+    "开发中 / 已弃用的 feature 可能让会话异常或丢失数据；已移除的写入后不一定生效，面板会回读并如实提示。中文说明由 Codex++ 补充，服务端带了说明时以服务端为准。服务端校验的能力（云端任务、真实配额）不受这里影响。": "開發中 / 已棄用的 feature 可能讓會話異常或丟失資料；已移除的寫入後不一定生效，面板會回讀並如實提示。中文說明由 Codex++ 補充，服務端帶了說明時以服務端為準。服務端校驗的能力（雲端任務、真實配額）不受這裡影響。",
+    "开启": "開啟",
+    "开启「{0}」？": "開啟「{0}」？",
+    "开启后切换到本聚合时，会把默认成员的 ChatGPT 凭据一并写进 Codex（代理 Key 保留），账号在 Codex 里就是登录态。": "開啟後切換到本聚合時，會把預設成員的 ChatGPT 憑證一併寫進 Codex（代理 Key 保留），帳號在 Codex 裡就是登入態。",
+    "开启远程控制会中断正在独立后台运行的微信专注轮次。": "開啟遠端控制會中斷正在獨立後臺執行的微信專注輪次。",
+    "开始记录": "開始記錄",
+    "开始记录后在 Codex 里切几个页面（设置、会话、命令面板），这里会列出页面实际查询过、但不在上面清单里的开关和它们的原值。作用不明，覆盖前请自行确认。": "開始記錄後在 Codex 裡切幾個頁面（設定、會話、命令面板），這裡會列出頁面實際查詢過、但不在上面清單裡的開關和它們的原值。作用不明，覆蓋前請自行確認。",
+    "异常": "異常",
+    "异步压缩": "非同步壓縮",
+    "异步压缩仅根会话": "非同步壓縮僅根會話",
+    "异步给用户发消息": "非同步給使用者發訊息",
+    "引导模型在输出中使用更清晰的终端排版与可视化结构。": "引導模型在輸出中使用更清晰的終端排版與視覺化結構。",
+    "引用文字": "引用文字",
+    "弱化文字色": "弱化文字色",
+    "强制关闭": "強制關閉",
+    "强制打开": "強制開啟",
+    "强制打开「{0}」？": "強制開啟「{0}」？",
+    "强调色": "強調色",
+    "当作普通消息发送": "當作普通訊息傳送",
+    "当前 Codex 构建没有可用的 Statsig 刷新接口": "當前 Codex 構建沒有可用的 Statsig 重新整理介面",
+    "当前 Codex 桌面未开启本地定时任务服务": "當前 Codex 桌面未開啟本機定時任務服務",
+    "当前 Codex 版本无法登记项目归属，原旁支已保留": "當前 Codex 版本無法登記專案歸屬，原旁支已保留",
+    "当前 Codex 版本无法读取项目归属，原旁支已保留": "當前 Codex 版本無法讀取專案歸屬，原旁支已保留",
+    "当前 Codex 版本暂未适配，Fast 开关不会出现{0}。请把 codex-plus.log 里 bridge.native_module_patch_prepared 那一行反馈给我们。": "當前 Codex 版本暫未適配，Fast 開關不會出現{0}。請把 codex-plus.log 裡 bridge.native_module_patch_prepared 那一行反饋給我們。",
+    "当前 Codex 版本的旁支接口尚未就绪": "當前 Codex 版本的旁支介面尚未就緒",
+    "当前 Codex 版本读不到这项设置{0}。": "當前 Codex 版本讀不到這項設定{0}。",
+    "当前 Codex++ 多开身份：{0}": "當前 Codex++ 多重啟動身份：{0}",
+    "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。": "目前為虛擬帳號模式，但無法讀取相容帳號偏好；請前往 Codex 原生「設定 → 一般 → 持續模式」調整，避免修改無效的本機隱藏設定。",
+    "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。": "目前為虛擬帳號模式：新對話的模型選擇器讀取相容帳號偏好（model_picker_reasoning_effort_visibility），這裡僅讀寫該帳號偏好；若目前視窗未立即生效，可重新載入 Codex 頁面或使用原生「設定 → 一般 → 持續模式」。",
+    "当前主题": "當前主題",
+    "当前主题使用的皮肤引擎不支持调节壁纸透出。": "當前主題使用的主題引擎不支援調節桌布透出。",
+    "当前会话供应商与本地服务不一致，消息将交由原生会话处理，可能仍使用旧连接。": "當前會話供應商與本機服務不一致，訊息將交由原生會話處理，可能仍使用舊連線。",
+    "当前会话可能仍使用旧供应商连接，切换尚未确认；继续操作可能沿用旧连接。": "當前會話可能仍使用舊供應商連線，切換尚未確認；繼續操作可能沿用舊連線。",
+    "当前使用": "當前使用",
+    "当前使用的供应商不能删除，先切换到别的供应商。": "當前使用的供應商不能刪除，先切換到別的供應商。",
+    "当前供应商": "當前供應商",
+    "当前供应商「{0}」没开「使用通用配置」：这里的设置只跟着它走，换到别的供应商不生效。": "當前供應商「{0}」沒開「使用全域組態」：這裡的設定只跟著它走，換到別的供應商不生效。",
+    "当前供应商或模型已改变": "當前供應商或模型已改變",
+    "当前供应商有未保存的修改。": "當前供應商有未儲存的修改。",
+    "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。": "目前供應商池包含非 Responses（Chat Completions / Anthropic）協定，WebSocket 握手會回退 426 走 HTTP。",
+    "当前值": "當前值",
+    "当前值（{0}）": "當前值（{0}）",
+    "当前共享供应商有未保存的修改。": "當前共享供應商有未儲存的修改。",
+    "当前客户端没有可用的原生另存为接口，恢复记录仍保留在本机。": "當前客戶端沒有可用的原生另存為介面，恢復記錄仍保留在本機。",
+    "当前客户端没有可用的文件保存接口，无法导出恢复记录。": "當前客戶端沒有可用的檔案儲存介面，無法匯出恢復記錄。",
+    "当前宿主未启用会话上下文设置": "當前宿主未啟用會話上下文設定",
+    "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。": "目前已登入 ChatGPT 帳號：新對話的模型選擇器採用帳號偏好，而非本機隱藏設定。請前往 Codex 原生「設定 → 一般 → 持續模式」或推理檔位選單調整。",
+    "当前文件": "當前檔案",
+    "当前无法安全还原，请先处理上面的文件问题。": "當前無法安全還原，請先處理上面的檔案問題。",
+    "当前时间提醒": "當前時間提醒",
+    "当前未找到对应主机的原生删除客户端；请使用 Codex 原生删除，未进行本地回退": "當前未找到對應主機的原生刪除客戶端；請使用 Codex 原生刪除，未進行本機回退",
+    "当前权限配置不支持安全恢复连接": "當前權限組態不支援安全恢復連線",
+    "当前模型不支持已选推理强度，请重新选择或继承。": "當前模型不支援已選推理強度，請重新選擇或繼承。",
+    "当前模型已不在可用模型目录中，请重新选择。": "當前模型已不在可用模型目錄中，請重新選擇。",
+    "当前正在使用该供应商，请先切换到其他供应商后再删除。": "當前正在使用該供應商，請先切換到其他供應商後再刪除。",
+    "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。": "當前沒有可用於聚合的供應商。僅支援直連模式的供應商不會經本機服務轉發，切到「直連」後可點「使用」。",
+    "当前没有可用模型，请检查供应商配置。": "當前沒有可用模型，請檢查供應商組態。",
+    "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。": "當前沒有可直接直連的供應商。僅支援聚合模式的供應商需經本機服務轉發或轉換協議，切到「聚合」後即可啟用。",
+    "当前版本不兼容": "當前版本不相容",
+    "当前版本不支持这种类型，Codex 会跳过": "當前版本不支援這種型別，Codex 會跳過",
+    "当前环境不支持麦克风录音": "當前環境不支援麥克風錄音",
+    "当前环境无法转换本地 SenseVoice 音频": "當前環境無法轉換本機 SenseVoice 音訊",
+    "当前纯 API 供应商不可用": "當前純 API 供應商不可用",
+    "当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）": "當前頁面未連線到 Codex 桌面橋接（applicationState / electronBridge 均不可用）",
+    "当前页面未连接到 Codex 桌面桥接（electronBridge 不可用）": "當前頁面未連線到 Codex 桌面橋接（electronBridge 不可用）",
+    "当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）": "目前頁面未連接到 Codex 桌面橋接（settings / applicationState / electronBridge 皆無法使用）",
+    "当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）": "目前頁面未連接到 Codex++ 橋接（無法更新相容帳號推理偏好）",
+    "当前项目已不在项目列表中，请重新选择。": "當前專案已不在專案列表中，請重新選擇。",
+    "当前默认成员不是官方登录账号，无法把登录同步到 Codex；只有「官方登录」类型的成员才有 ChatGPT 凭据。": "當前預設成員不是官方登入帳號，無法把登入同步到 Codex；只有「官方登入」型別的成員才有 ChatGPT 憑證。",
+    "录制你在 Mac 上的鼠标点击、输入和窗口交互（最长 30 分钟），自动提炼成可复用 Skill。纯本地 stdio MCP。": "錄製你在 Mac 上的滑鼠點選、輸入和視窗互動（最長 30 分鐘），自動提煉成可複用 Skill。純本機 stdio MCP。",
+    "录音失败，请检查麦克风后重录": "錄音失敗，請檢查麥克風後重錄",
+    "录音超过 25 MiB，请缩短后重录": "錄音超過 25 MiB，請縮短後重錄",
+    "彩带炮庆祝特效": "綵帶炮慶祝特效",
+    "待刷新": "待重新整理",
+    "待办": "待辦",
+    "待解锁前置": "待解鎖前置",
+    "待重载物化": "待過載物化",
+    "待验收": "待驗收",
+    "待验收 {3}": "待驗收 {3}",
+    "循环思考": "迴圈思考",
+    "微信会话同步": "微信會話同步",
+    "微信扫码登录": "微信掃碼登入",
+    "微信扫码登录成功，正在启动连接。": "微信掃碼登入成功，正在啟動連線。",
+    "微信连接": "微信連線",
+    "微信连接操作失败": "微信連線操作失敗",
+    "微信连接未启动。": "微信連線未啟動。",
+    "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "微信連線由 Codex++ 管理工具託管：Codex 沒開著也能在微信裡發訊息給 Codex。",
+    "微信里的新会话用这个模型；推理强度跟着模型走。": "微信裡的新會話用這個模型；推理強度跟著模型走。",
+    "微信项目的实例归属不唯一": "微信專案的例項歸屬不唯一",
+    "微信项目的桌面归属暂不可确认": "微信專案的桌面歸屬暫不可確認",
+    "微信项目记录无效": "微信專案記錄無效",
+    "微信默认模式": "微信預設模式",
+    "必须包含：": "必須包含：",
+    "快捷键 {0} 只能有一个主键": "快捷鍵 {0} 只能有一個主鍵",
+    "快捷键 {0} 注册失败：{1}": "快捷鍵 {0} 註冊失敗：{1}",
+    "快捷键 {0} 缺少主键": "快捷鍵 {0} 缺少主鍵",
+    "快捷键 {0} 需要带 Mod / Ctrl / Alt（或用 F1~F12），免得吞掉普通输入": "快捷鍵 {0} 需要帶 Mod / Ctrl / Alt（或用 F1~F12），免得吞掉普通輸入",
+    "快捷键命令 {0} 的默认绑定 Codex 里表达不了，没有注册": "快捷鍵命令 {0} 的預設繫結 Codex 裡表達不了，沒有註冊",
+    "快捷键需要 run()": "快捷鍵需要 run()",
+    "总开关：Statsig 界面增强": "總開關：Statsig 介面增強",
+    "恢复": "恢復",
+    "恢复 Codex 原始外观": "恢復 Codex 原始外觀",
+    "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。": "還原 Codex 原始外觀，解除安裝主題擴充套件及已安裝的舊版範例桌布。個人主題和素材會保留。",
+    "恢复全部侧栏项目": "恢復全部側欄專案",
+    "恢复历史会话预热": "恢復歷史會話預熱",
+    "恢复记录保存中断。": "恢復記錄儲存中斷。",
+    "恢复记录保存失败。": "恢復記錄儲存失敗。",
+    "恢复默认": "恢復預設",
+    "恢复默认侧栏": "恢復預設側欄",
+    "悬浮球页签需要 render({ container, close })": "懸浮球頁籤需要 render({ container, close })",
+    "想改成什么样子？（可选）": "想改成什麼樣子？（可選）",
+    "成员": "成員",
+    "成员供应商（{0} / {1}）": "成員供應商（{0} / {1}）",
+    "我们要构建什么": "我們要構建什麼",
+    "我发布的": "我釋出的",
+    "我发布的拓展": "我釋出的擴充套件",
+    "我的主题": "我的主題",
+    "我的组": "我的組",
+    "所有 Key 都在冷却，约 {0} 后恢复。": "所有 Key 都在冷卻，約 {0} 後恢復。",
+    "所有图片按统一规则缩放。": "所有圖片按統一規則縮放。",
+    "扇出": "扇出",
+    "手动": "手動",
+    "手动刷新": "手動重新整理",
+    "手动请求当前 Statsig 客户端重新评估远程配置，并显示 enable_i18n 的结果。": "手動請求當前 Statsig 客戶端重新評估遠端組態，並顯示 enable_i18n 的結果。",
+    "手动：只发给选中的那个成员，它答不了也不换；在成员列表里点一下就换成它。": "手動：只發給選中的那個成員，它答不了也不換；在成員列表裡點一下就換成它。",
+    "手机上的操作都落到这个 Codex 里。没打开的会话，手机发消息时会自动在这里打开。": "手機上的操作都落到這個 Codex 裡。沒開啟的會話，手機發訊息時會自動在這裡開啟。",
+    "手机需能访问所选网络，审批使用已配对设备的完全控制权限。": "手機需能存取所選網路，審批使用已配對裝置的完全控制權限。",
+    "手机页面开着时，需要审批、模型提问或一轮跑完会用标题、振动和系统通知提醒；页面关掉后收不到。": "手機頁面開著時，需要審批、模型提問或一輪跑完會用標題、振動和系統通知提醒；頁面關掉後收不到。",
+    "打开": "開啟",
+    "打开 / 切换": "開啟 / 切換",
+    "打开 Codex++ 管理工具失败": "開啟 Codex++ 管理工具失敗",
+    "打开 DevTools": "開啟 DevTools",
+    "打开 Discord": "開啟 Discord",
+    "打开 GitHub Issues 反馈问题或建议。": "開啟 GitHub Issues 反饋問題或建議。",
+    "打开 MCP 设置": "開啟 MCP 設定",
+    "打开 Telegram": "開啟 Telegram",
+    "打开会话维护": "開啟會話維護",
+    "打开历史会话时提前预热上下文与缓存，降低首轮等待。": "開啟歷史會話時提前預熱上下文與快取，降低首輪等待。",
+    "打开当前 Codex 页面开发者工具，方便查看用户拓展报错。": "開啟當前 Codex 頁面開發者工具，方便檢視使用者擴充套件報錯。",
+    "打开登录链接": "開啟登入連結",
+    "打开的供应商合在一起给 Codex 用，模型都列进模型选择器。需要 Codex++ 在后台运行。": "開啟的供應商合在一起給 Codex 用，模型都列進模型選擇器。需要 Codex++ 在後臺執行。",
+    "打开管理器失败": "開啟管理器失敗",
+    "打开管理工具": "開啟管理工具",
+    "打开管理工具失败": "開啟管理工具失敗",
+    "打开这个对话{1}": "開啟這個對話{1}",
+    "打开远程控制": "開啟遠端控制",
+    "打开远程控制后开始监听任务通知。": "開啟遠端控制後開始監聽任務通知。",
+    "打标签": "打標籤",
+    "托管配置已改变": "託管組態已改變",
+    "执行前 {0} 个": "執行前 {0} 個",
+    "执行器能力探测": "執行器能力探測",
+    "执行器能力探测 v2": "執行器能力探測 v2",
+    "执行类工具的增量下发。": "執行類工具的增量下發。",
+    "扫码登录": "掃碼登入",
+    "找不到这个会话": "找不到這個會話",
+    "找不到这个定时任务": "找不到這個定時任務",
+    "技能声明了 MCP 依赖时自动安装。": "技能聲明瞭 MCP 依賴時自動安裝。",
+    "技能多时按需检索。": "技能多時按需檢索。",
+    "技能检索": "技能檢索",
+    "技能清单按增量下发。": "技能清單按增量下發。",
+    "技能目录增量": "技能目錄增量",
+    "把「{0}」设为成员": "把「{0}」設為成員",
+    "把事件 JSON 追加到 CODEX_HOME 下的 prompt-log.jsonl，不输出任何内容。": "把事件 JSON 追加到 CODEX_HOME 下的 prompt-log.jsonl，不輸出任何內容。",
+    "把任务拖到状态上即可改状态": "把任務拖到狀態上即可改狀態",
+    "把别的 Agent（如 Claude Code）的记忆导进来。": "把別的 Agent（如 Claude Code）的記憶導進來。",
+    "把命令执行收敛到一个工具里。": "把命令執行收斂到一個工具裡。",
+    "把喜欢的画面变成可交互的 Codex 工作台。": "把喜歡的畫面變成可互動的 Codex 工作臺。",
+    "把工具执行推迟到批次末尾统一调度。": "把工具執行推遲到批次末尾統一排程。",
+    "把成员模型合并到 Codex 列表，选择模型后固定发送到对应供应商。": "把成員模型合併到 Codex 列表，選擇模型後固定傳送到對應供應商。",
+    "把插件分享给他人（plugin/share/*）。": "把外掛分享給他人（plugin/share/*）。",
+    "把模型目录随上下文一起下发，模型按目录选型。": "把模型目錄隨上下文一起下發，模型按目錄選型。",
+    "把留言板以 MCP 工具的形式暴露给代理。": "把留言板以 MCP 工具的形式暴露給代理。",
+    "把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务": "把這個 ChatGPT 帳號寫入 Codex 登入態並走官方直連，不經本機服務",
+    "把这段对话总结成交接说明，读者是接手的模型，它看不到之前的对话。": "把這段對話總結成交接說明，讀者是接手的模型，它看不到之前的對話。",
+    "把默认成员的官方登录同步到 Codex": "把預設成員的官方登入同步到 Codex",
+    "拓展": "擴充套件",
+    "拓展 {0} 未在 codexpp.json 声明路由权限：{1}": "擴充套件 {0} 未在 codexpp.json 宣告路由權限：{1}",
+    "拓展分区加载失败": "擴充套件分割槽載入失敗",
+    "拓展加载失败": "擴充套件載入失敗",
+    "拓展已安装并启用。": "擴充套件已安裝並啟用。",
+    "拓展已安装，尚未启用，可在「本地」里启用。": "擴充套件已安裝，尚未啟用，可在「本機」裡啟用。",
+    "拓展市场排序": "擴充套件市場排序",
+    "拓展广场预览与介绍：": "擴充套件廣場預覽與介紹：",
+    "拓展开关没有保存": "擴充套件開關沒有儲存",
+    "拓展必须提供 apply(ctx) 函数": "擴充套件必須提供 apply(ctx) 函式",
+    "拓展总开关已关闭，配套拓展包不会运行。": "擴充套件總開關已關閉，配套擴充套件包不會執行。",
+    "拓展想问你": "擴充套件想問你",
+    "拓展权限": "擴充套件權限",
+    "拓展来源": "擴充套件來源",
+    "拓展来源或发布仓库已变更，请重新检查后发布": "擴充套件來源或釋出倉庫已變更，請重新檢查後釋出",
+    "拓展设置": "擴充套件設定",
+    "拓展详情": "擴充套件詳情",
+    "拓展配置没有保存": "擴充套件組態沒有儲存",
+    "拓展重载失败：{0}，重启 Codex 后生效": "擴充套件過載失敗：{0}，重啟 Codex 後生效",
+    "拓展页面": "擴充套件頁面",
+    "拓展页面加载失败": "擴充套件頁面載入失敗",
+    "拓展项 id 不能为空": "擴充套件項 id 不能為空",
+    "拓展项 id 已被占用：{0}": "擴充套件項 id 已被佔用：{0}",
+    "拓展项 {0} 必须提供 {1} 之一": "擴充套件項 {0} 必須提供 {1} 之一",
+    "拓展项总数已达上限 {0}": "擴充套件項總數已達上限 {0}",
+    "拦截危险命令": "攔截危險命令",
+    "拿不到远程开关时补开「替我审批」": "拿不到遠端開關時補開「替我審批」",
+    "持续": "持續",
+    "持续思考": "持續思考",
+    "指定后，Codex 自动命名、重新命名会话的请求固定发给该成员，普通对话不受影响；若该成员不可用会直接报错，避免静默转给其他成员。": "指定後，Codex 自動命名、重新命名會話的請求固定發給該成員，普通對話不受影響；若該成員不可用會直接報錯，避免靜默轉給其他成員。",
+    "指定后，Codex++ 会在 config.toml 的 [memories] 中管理 extract_model 与 consolidation_model，并固定发给该成员；若该成员不可用会直接报错，避免静默转给其他成员。": "指定後，Codex++ 會在 config.toml 的 [memories] 中管理 extract_model 與 consolidation_model，並固定發給該成員；若該成員不可用會直接報錯，避免靜默轉給其他成員。",
+    "按 skill 导入": "按 skill 匯入",
+    "按一次开始录音，再按一次停止并插入文字。热键冲突会在保存时报告。": "按一次開始錄音，再按一次停止並插入文字。熱鍵衝突會在儲存時報告。",
+    "按上报用量判断压缩": "按上報用量判斷壓縮",
+    "按上报用量判断压缩（实验）": "按上報用量判斷壓縮（實驗）",
+    "按下面的小节输出，没有内容的小节写「无」：": "按下面的小節輸出，沒有內容的小節寫「無」：",
+    "按住说话的语音转文字。": "按住說話的語音轉文字。",
+    "按供应商改写会话归属、把会话移到新的项目目录，在管理工具的「会话」页里操作；移动目录前要先完全退出 Codex。": "按供應商改寫會話歸屬、把會話移到新的專案目錄，在管理工具的「會話」頁裡操作；移動目錄前要先完全退出 Codex。",
+    "按实例管理运行中的代理。": "按例項管理執行中的代理。",
+    "按对话轮转": "按對話輪轉",
+    "按对话轮转会让同一对话尽量保持固定成员，降低上下文漂移。": "按對話輪轉會讓同一對話儘量保持固定成員，降低上下文漂移。",
+    "按工作区解析与安装依赖。": "按工作區解析與安裝依賴。",
+    "按工作目录归类本机外部会话。拖动分组或项目可排序，不改动原目录。": "按工作目錄歸類本機外部會話。拖動分組或專案可排序，不改動原目錄。",
+    "按工作目录相对路径输出 Diff": "按工作目錄相對路徑輸出 Diff",
+    "按应用与网站记录活动，供记忆与技能生成使用（可设排除名单）。": "按應用程式與網站記錄活動，供記憶與技能生成使用（可設排除名單）。",
+    "按当前登录显示 5 小时和每周余量，点击可刷新。": "按當前登入顯示 5 小時和每週餘量，點選可重新整理。",
+    "按成员权重分配请求，权重越高承担越多。": "按成員權重分配請求，權重越高承擔越多。",
+    "按成员顺序请求，失败后切到下一个供应商。": "按成員順序請求，失敗後切到下一個供應商。",
+    "按权重": "按權重",
+    "按权重：按成员权重决定先试谁；成员答不了时换下一个，每个成员再按自己的 Key 轮换。": "按權重：按成員權重決定先試誰；成員答不了時換下一個，每個成員再按自己的 Key 輪換。",
+    "按模型名自动路由到指定成员；仅支持 * 通配符，数字越大越优先，chat/completions 协议不走路由。": "按模型名自動路由到指定成員；僅支援 * 萬用字元，數字越大越優先，chat/completions 協議不走路由。",
+    "按步骤切模型": "按步驟切模型",
+    "按环境隔离上下文": "按環境隔離上下文",
+    "按策略主动整理上下文，而不是只在超限时压缩。": "按策略主動整理上下文，而不是隻在超限時壓縮。",
+    "按请求轮转": "按請求輪轉",
+    "按请求轮转会逐请求切换成员，适合供应商能力接近的场景。": "按請求輪轉會逐請求切換成員，適合供應商能力接近的場景。",
+    "按阶段过滤": "按階段過濾",
+    "按需安装，可自定义壁纸和窗口外观。安装后需手动启用。": "可依需求安裝，自訂桌布和視窗外觀。安裝後需手動啟用。",
+    "按需显示（on-demand）": "按需顯示（on-demand）",
+    "按项目分组时，仍把项目内的会话同步展示在「最近」列表里。": "按專案分組時，仍把專案內的會話同步展示在「最近」列表裡。",
+    "按风险过滤": "按風險過濾",
+    "换个关键词试试，编号写 T-12 或 12 都行。": "換個關鍵詞試試，編號寫 T-12 或 12 都行。",
+    "授权后读取和发送本机 macOS 信息（需要电脑操控前置开关）。": "授權後讀取和傳送本機 macOS 資訊（需要電腦操控前置開關）。",
+    "接入 Codex": "接入 Codex",
+    "接口地址": "介面地址",
+    "接管执行 {0} 个": "接管執行 {0} 個",
+    "接近配额时提示工作区管理员。": "接近配額時提示工作區管理員。",
+    "控制内置浏览器顶部书签栏的显示方式。": "控制內建瀏覽器頂部書籤欄的顯示方式。",
+    "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。": "控制模型選擇器裡開放的推理強度列表（26.1201 新增 ultra 與 persistent 兩檔）。",
+    "推理强度": "推理強度",
+    "推荐内容": "推薦內容",
+    "推荐内容加载中…": "推薦內容載入中…",
+    "推荐插件": "推薦外掛",
+    "推送": "推送",
+    "推送到微信": "推送到微信",
+    "描述": "描述",
+    "提交": "提交",
+    "提交提问": "提交提問",
+    "提供官方内置 Plan 技能，强化复杂任务的拆解与分步验收。": "提供官方內建 Plan 技能，強化複雜任務的拆解與分步驗收。",
+    "提供的服务": "提供的服務",
+    "提出问题": "提出問題",
+    "提前启动 code mode 宿主，减少首次调用的等待。": "提前啟動 code mode 宿主，減少首次呼叫的等待。",
+    "提及 v2": "提及 v2",
+    "提示词": "提示詞",
+    "提示词 → instructions": "提示詞 → instructions",
+    "提示词只对经 Codex++ 本地代理 / 网关发出的请求生效。": "提示詞只對經 Codex++ 本機代理 / 閘道器發出的請求生效。",
+    "提示词增强失败": "提示詞增強失敗",
+    "提示词已增强（可按撤销键恢复原文）": "提示詞已增強（可按撤銷鍵恢復原文）",
+    "提示词组装 → 网关": "提示片語裝 → 閘道器",
+    "提示词：{0}": "提示詞：{0}",
+    "提醒": "提醒",
+    "插件": "外掛",
+    "插件 hooks": "外掛 hooks",
+    "插件分享": "外掛分享",
+    "插件可以挂 hooks。": "外掛可以掛 hooks。",
+    "插件安装未完成，请重试。": "外掛安裝未完成，請重試。",
+    "插件已安装。它的连接器由 ChatGPT 托管，要有 ChatGPT 登录才能连接；Skills 新开聊天后可用。": "外掛已安裝。它的聯結器由 ChatGPT 託管，要有 ChatGPT 登入才能連線；Skills 新開聊天后可用。",
+    "插件已安装。连接器 {0} 要登录后才能使用。": "外掛已安裝。聯結器 {0} 要登入後才能使用。",
+    "插件已安装。连接器 {0} 还没加载：重启 Codex 后，需要登录的话到「设置 → MCP」。": "外掛已安裝。聯結器 {0} 還沒載入：重啟 Codex 後，需要登入的話到「設定 → MCP」。",
+    "插件已安装，新开聊天或重启 Codex 后加载。": "外掛已安裝，新開聊天或重啟 Codex 後加載。",
+    "插件市场回包处理失败，已原样转发：{0}": "外掛市場回包處理失敗，已原樣轉發：{0}",
+    "插件市场回包处理超时": "外掛市場回包處理超時",
+    "插件市场索引地址": "外掛市場索引地址",
+    "插件市场解锁": "外掛市場解鎖",
+    "插件来源": "外掛來源",
+    "插件没有打开这个流": "外掛沒有開啟這個流",
+    "插件没有返回结果": "外掛沒有返回結果",
+    "插件系统。": "外掛系統。",
+    "插件索引缺少安装标识，请刷新目录后重试。": "外掛索引缺少安裝標識，請重新整理目錄後重試。",
+    "插件配置（JSON）": "外掛組態（JSON）",
+    "插槽 {0} 在 Codex 里没有对应位置，也没有别的 dsh 组件渲染它，不会显示": "插槽 {0} 在 Codex 裡沒有對應位置，也沒有別的 dsh 元件渲染它，不會顯示",
+    "插槽 {0} 注册的不是 React 组件": "插槽 {0} 註冊的不是 React 元件",
+    "插槽 {0} 的 inject 出错：{1}": "插槽 {0} 的 inject 出錯：{1}",
+    "插槽 {0} 的 select 出错：{1}": "插槽 {0} 的 select 出錯：{1}",
+    "插槽 {0} 的注册出错：{1}": "插槽 {0} 的註冊出錯：{1}",
+    "搜索": "搜尋",
+    "搜索 Statsig 开关": "搜尋 Statsig 開關",
+    "搜索 feature": "搜尋 feature",
+    "搜索任务": "搜尋任務",
+    "搜索名称或说明": "搜尋名稱或說明",
+    "搜索工具": "搜尋工具",
+    "搜索开关名称、ID 或说明": "搜尋開關名稱、ID 或說明",
+    "搜索引擎结果优先命中缓存，省流量、更快。": "搜尋引擎結果優先命中快取，省流量、更快。",
+    "搜索拓展": "搜尋擴充套件",
+    "搜索模型…": "搜尋模型…",
+    "搜索编号、标题、内容、项目": "搜尋編號、標題、內容、專案",
+    "搜索隐藏设置": "搜尋隱藏設定",
+    "搜索隐藏设置名称或 key": "搜尋隱藏設定名稱或 key",
+    "搜索项目或分组": "搜尋專案或分組",
+    "撤销": "撤銷",
+    "撤销上一步操作。": "撤銷上一步操作。",
+    "撤销完成": "撤銷完成",
+    "撤销本轮及后续轮次的可恢复操作；AI 报告全部完成后截断会话。": "撤銷本輪及後續輪次的可恢復操作；AI 報告全部完成後截斷會話。",
+    "操作失败": "操作失敗",
+    "操作失败：{0}": "操作失敗：{0}",
+    "操控应用内置持久化浏览器标签页，配合网页批注模式直接在页面圈选问题回传模型。": "操控應用程式內建持久化瀏覽器標籤頁，配合網頁批註模式直接在頁面圈選問題回傳模型。",
+    "操控本机已安装的 Chrome 等外部浏览器。": "操控本機已安裝的 Chrome 等外部瀏覽器。",
+    "收藏的模型": "收藏的模型",
+    "收起": "收起",
+    "收集": "收集",
+    "改为启用并同步": "改為啟用並同步",
+    "改了请求头「{0}」的名称，请重新填写它的值": "改了請求頭「{0}」的名稱，請重新填寫它的值",
+    "改动在新开 Codex 对话后生效": "改動在新開 Codex 對話後生效",
+    "改好了。": "改好了。",
+    "改完重启 Codex 后生效。": "改完重啟 Codex 後生效。",
+    "改状态": "改狀態",
+    "放大壁纸显示区域（100%–200%）。": "放大桌布顯示區域（100%–200%）。",
+    "放弃修改": "放棄修改",
+    "放弃修改？": "放棄修改？",
+    "放弃实时改动": "放棄即時改動",
+    "放弃未保存的修改？": "放棄未儲存的修改？",
+    "故障转移": "故障轉移",
+    "整个会话固定": "整個會話固定",
+    "整个会话固定（重启保留）": "整個工作階段固定（重啟保留）",
+    "整理文件": "整理檔案",
+    "文件不存在": "檔案不存在",
+    "文件内容无需修改": "檔案內容無需修改",
+    "文件型工具音频传递": "檔案型工具音訊傳遞",
+    "文件超过 50 MiB。": "檔案超過 50 MiB。",
+    "文字色": "文字色",
+    "斜杠命令": "斜槓命令",
+    "斜杠命令 {0}": "斜槓命令 {0}",
+    "斜杠触发 Skills 快捷条": "斜槓觸發 Skills 快捷條",
+    "断开并还原": "斷開並還原",
+    "断开本地服务并还原": "斷開本機服務並還原",
+    "断开本地服务并还原为直连": "斷開本機服務並還原為直連",
+    "新": "新",
+    "新任务默认 Plan 模式": "新任務預設 Plan 模式",
+    "新会话历史不完整，原旁支已保留": "新會話歷史不完整，原旁支已保留",
+    "新会话图片不完整，原旁支已保留": "新對話圖片不完整，已保留原分支",
+    "新会话在这个目录里工作。": "新會話在這個目錄裡工作。",
+    "新会话归到 Codex 里的哪个项目；点「刷新」读取项目列表。": "新會話歸到 Codex 裡的哪個專案；點「重新整理」讀取專案列表。",
+    "新会话归到 Codex 里的哪个项目；选项目会把工作目录换成它的目录。": "新會話歸到 Codex 裡的哪個專案；選專案會把工作目錄換成它的目錄。",
+    "新会话恢复校验失败，原旁支已保留": "新會話恢復校驗失敗，原旁支已保留",
+    "新会话的项目归属校验失败，原旁支已保留": "新會話的專案歸屬校驗失敗，原旁支已保留",
+    "新会话立即生效，已打开的会话下一轮生效。": "新會話立即生效，已開啟的會話下一輪生效。",
+    "新会话项目": "新會話專案",
+    "新会话默认工作区全视图": "新會話預設工作區全檢視",
+    "新供应商": "新供應商",
+    "新对话总从排在前面的开始，答不了再换下一个": "新對話總從排在前面的開始，答不了再換下一個",
+    "新对话按权重比例分配": "新對話按權重比例分配",
+    "新对话的输入框里会填好任务内容，你确认后发送。对话开始跑，任务进「进行中」；跑完进「待验收」。": "新對話的輸入框裡會填好任務內容，你確認後傳送。對話開始跑，任務進「進行中」；跑完進「待驗收」。",
+    "新对话给剩余额度最多的账号": "新對話給剩餘額度最多的帳號",
+    "新对话轮流分给各个 Key / 账号": "新對話輪流分給各個 Key / 帳號",
+    "新建 hook": "新建 hook",
+    "新建任务": "新建任務",
+    "新建任务到「{2}」，回车保存": "新建任務到「{2}」，回車儲存",
+    "新建任务时默认以工作区完整视图展开。": "新建任務時預設以工作區完整檢視展開。",
+    "新建保留历史的分支，原聊天不变。下次发送时，历史内容可能随请求发给 {0}（{1} · {2}）。": "新建保留歷史的分支，原聊天不變。下次傳送時，歷史內容可能隨請求發給 {0}（{1} · {2}）。",
+    "新建分组": "新建分組",
+    "新建故障转移": "新建故障轉移",
+    "新建模型聚合": "新建模型聚合",
+    "新建项目默认目录": "新建專案預設目錄",
+    "新版 shell 快照实现。": "新版 shell 快照實現。",
+    "新版会话记录格式。": "新版會話記錄格式。",
+    "新版多代理编排。": "新版多代理編排。",
+    "新版审批助手。": "新版審批助手。",
+    "新版执行器能力探测协议。": "新版執行器能力探測協議。",
+    "新聊天": "新聊天",
+    "新设备": "新裝置",
+    "旁支保存": "旁支儲存",
+    "旁支保存功能已关闭": "旁支儲存功能已關閉",
+    "旁支创建后主历史已有变化，无法准确恢复原分叉位置；原旁支未改动": "旁支建立後主歷史已有變化，無法準確恢復原分叉位置；原旁支未改動",
+    "旁支历史尚未完整加载，暂不能保存": "旁支歷史尚未完整載入，暫不能儲存",
+    "旁支还没有可保存的对话": "旁支還沒有可儲存的對話",
+    "无": "無",
+    "无前缀 MCP 工具名": "無字首 MCP 工具名",
+    "无效的会话历史页": "無效的會話歷史頁",
+    "无法从 Codex++ 后端读取设置项清单{0}。确认后端已连接后重试。": "無法從 Codex++ 後端讀取設定項清單{0}。確認後端已連線後重試。",
+    "无法保存书签": "無法儲存書籤",
+    "无法保存回退恢复记录，未开始回滚。": "無法儲存回退恢復記錄，未開始回滾。",
+    "无法唯一识别此消息的聊天和轮次，未执行回退。请重新打开此聊天后重试。": "無法唯一識別此訊息的聊天和輪次，未執行回退。請重新開啟此聊天后重試。",
+    "无法安全确定远端会话归属，未进行本地删除": "無法安全確定遠端會話歸屬，未進行本機刪除",
+    "无法开始录音": "無法開始錄音",
+    "无法找到可编辑的 Codex 输入框": "無法找到可編輯的 Codex 輸入框",
+    "无法按结构编辑：{0}": "無法按結構編輯：{0}",
+    "无法核对服务端会话历史，原对话保留。": "無法核對服務端會話歷史，原對話保留。",
+    "无法确定会话主机归属，未删除": "無法確定會話主機歸屬，未刪除",
+    "无法确定会话主机归属，请使用 Codex 原生会话管理": "無法確定會話主機歸屬，請使用 Codex 原生會話管理",
+    "无法确定默认模型，请先在设置中指定模型": "無法確定預設模型，請先在設定中指定模型",
+    "无法确认示例壁纸文件，已保留原文件。": "無法確認範例桌布檔案，已保留原始檔案。",
+    "无法结束录音，请重录": "無法結束錄音，請重錄",
+    "无法获取此聊天的原生回退接口，未执行回退。请确认通过最新 Codex++ 测试版启动客户端。": "無法獲取此聊天的原生回退介面，未執行回退。請確認通過最新 Codex++ 測試版啟動客戶端。",
+    "无法获取还原预览": "無法獲取還原預覽",
+    "无法解析": "無法解析",
+    "无法读取": "無法讀取",
+    "无法读取 Codex 本地项目，请在桌面版确认工作目录": "無法讀取 Codex 本機專案，請在桌面版確認工作目錄",
+    "无法读取主会话历史": "無法讀取主會話歷史",
+    "无法读取全局热键设置": "無法讀取全域性熱鍵設定",
+    "无法读取兼容补丁状态": "無法讀取相容補丁狀態",
+    "无法读取已加载的会话": "無法讀取已載入的會話",
+    "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。": "無法讀取或解析 ~/.codex/config.toml，請手動檢查 [model_providers.custom] 的 supports_websockets = true。",
+    "无法读取本地模型状态，请重试。": "無法讀取本機模型狀態，請重試。",
+    "无法读取此聊天的完整执行记录，原对话保留。": "無法讀取此聊天的完整執行記錄，原對話保留。",
+    "无法读取目标区间的完整执行记录，未执行回滚。": "無法讀取目標區間的完整執行記錄，未執行回滾。",
+    "无法读取远端会话，请检查 SSH 连接后重试": "無法讀取遠端會話，請檢查 SSH 連線後重試",
+    "无法锁定发布目录，请确认没有其他发布操作正在进行": "無法鎖定釋出目錄，請確認沒有其他釋出操作正在進行",
+    "无退出码": "無退出碼",
+    "无限重连": "無限重連",
+    "日志与界面里的密钥自动打码。": "日誌與介面裡的金鑰自動打碼。",
+    "旧上下文会话尚未卸载，请关闭其他正在使用该会话的窗口后重试": "舊上下文會話尚未解除安裝，請關閉其他正在使用該會話的視窗後重試",
+    "旧供应商会话尚未卸载，请稍后重试": "舊供應商會話尚未解除安裝，請稍後重試",
+    "旧版 Landlock": "舊版 Landlock",
+    "旧版报告未记录时间": "舊版報告未記錄時間",
+    "旧版独立代理": "舊版獨立代理",
+    "旧版示例壁纸": "舊版範例桌布",
+    "时间": "時間",
+    "时间每轮都变，去掉后提示前缀更稳定，更容易命中缓存": "時間每輪都變，去掉後提示字首更穩定，更容易命中快取",
+    "星数": "星數",
+    "星标是默认模型；窗口选「默认」表示沿用 Codex 默认长度。Agent 请求这些模型名时会路由到这个供应商。": "星標是預設模型；視窗選「預設」表示沿用 Codex 預設長度。Agent 請求這些模型名時會路由到這個供應商。",
+    "显示 ChatGPT 剩余额度": "顯示 ChatGPT 剩餘額度",
+    "显示位置": "顯示位置",
+    "显示全部 {0} 个": "顯示全部 {0} 個",
+    "显示其他 Agent 的供应商": "顯示其他 Agent 的供應商",
+    "显示在 Codex 输入框的左侧或右侧；180 KB 以内的 PNG、JPEG、WebP 或 GIF。": "顯示在 Codex 輸入框的左側或右側；180 KB 以內的 PNG、JPEG、WebP 或 GIF。",
+    "显示照片": "顯示照片",
+    "显示社区拓展": "顯示社群擴充套件",
+    "显示网页批注标记": "顯示網頁批註標記",
+    "普通对话模式下模型也可以弹选项卡片向你确认细节。": "普通對話模式下模型也可以彈選項卡片向你確認細節。",
+    "暂无": "暫無",
+    "暂无推荐内容。": "暫無推薦內容。",
+    "暂无描述。": "暫無描述。",
+    "暂无本地会话": "暫無本機會話",
+    "暂无路由规则，未匹配的模型会按聚合策略选择成员。": "暫無路由規則，未匹配的模型會按聚合策略選擇成員。",
+    "暂时无法确认安装结果，请刷新已安装目录查看；后台任务可能仍在运行。": "暫時無法確認安裝結果，請重新整理已安裝目錄檢視；後臺任務可能仍在執行。",
+    "暂时没法继续": "暫時沒法繼續",
+    "暂时获取失败": "暫時獲取失敗",
+    "暗": "暗",
+    "暗色": "暗色",
+    "暴露 Codex Desktop 26.1201 已内置但默认隐藏的客户端配置（写入": "暴露 Codex Desktop 26.1201 已內建但預設隱藏的客戶端組態（寫入",
+    "更多操作": "更多操作",
+    "更多设置": "更多設定",
+    "更多赞助商": "更多贊助商",
+    "更换": "更換",
+    "更换令牌": "更換令牌",
+    "更换本机令牌": "更換本機令牌",
+    "更换本机访问令牌？": "更換本機存取令牌？",
+    "更换照片": "更換照片",
+    "更新": "更新",
+    "更新于 {0}": "更新於 {0}",
+    "更新时间": "更新時間",
+    "更激进的提速档位。": "更激進的提速檔位。",
+    "替我审批": "替我審批",
+    "替换": "替換",
+    "替换 Key": "替換 Key",
+    "替换并安装": "替換並安裝",
+    "最后检查：{0} · 恢复消息 {1} · 已存在 {2}": "最後檢查：{0} · 恢復訊息 {1} · 已存在 {2}",
+    "最多": "最多",
+    "最多建议数": "最多建議數",
+    "最大": "最大",
+    "最大自动重试次数": "最大自動重試次數",
+    "最大输入字符": "最大輸入字元",
+    "最大输出 tokens": "最大輸出 tokens",
+    "最新版本": "最新版本",
+    "最近": "最近",
+    "最近一次检查": "最近一次檢查",
+    "最近会话": "最近會話",
+    "最近使用": "最近使用",
+    "最近列表同时显示项目会话": "最近列表同時顯示專案會話",
+    "最近更新": "最近更新",
+    "最近活动 {0}{1}": "最近活動 {0}{1}",
+    "最近联系人": "最近聯絡人",
+    "有": "有",
+    "有未保存修改": "有未儲存修改",
+    "有消息即唤醒": "有訊息即喚醒",
+    "服务 {0} 已由 {1} 提供": "服務 {0} 已由 {1} 提供",
+    "服务名不合法：{0}": "服務名不合法：{0}",
+    "服务文件已恢复；扩展保留的请求标识不受此操作影响": "服務檔案已恢復；擴充套件保留的請求標識不受此操作影響",
+    "服务端会话历史已变化或仍有任务执行，原对话保留。": "服務端會話歷史已變化或仍有任務執行，原對話保留。",
+    "服务端会话历史已变化，原对话保留。": "服務端會話歷史已變化，原對話保留。",
+    "服务端会话已变化，无法刷新窗口。": "服務端會話已變化，無法重新整理視窗。",
+    "未了结": "未了結",
+    "未了结 {0}": "未了結 {0}",
+    "未保存": "未儲存",
+    "未信任，不会运行": "未信任，不會執行",
+    "未写入配置": "未寫入組態",
+    "未分组": "未分組",
+    "未加载": "未載入",
+    "未加载（项目未受信任）": "未載入（專案未受信任）",
+    "未发现已安装的拓展。": "未發現已安裝的擴充套件。",
+    "未取得用量库存储信息": "未取得用量庫儲存資訊",
+    "未启用": "未啟用",
+    "未命名": "未命名",
+    "未命名主题": "未命名主題",
+    "未命名供应商": "未命名供應商",
+    "未命名项目": "未命名專案",
+    "未填写 URL": "未填寫 URL",
+    "未填写地址": "未填寫地址",
+    "未填写模型": "未填寫模型",
+    "未填写：用 Codex 的官方模型目录": "未填寫：用 Codex 的官方模型目錄",
+    "未声明敏感后台或网关权限": "未宣告敏感後臺或閘道器權限",
+    "未存进主题库": "未存進主題庫",
+    "未安装": "未安裝",
+    "未安装。也可以使用自己的图片或视频。": "未安裝。也可以使用自己的圖片或影片。",
+    "未应用旧版兼容补丁：当前运行时版本不匹配": "未應用程式舊版相容補丁：當前執行時版本不匹配",
+    "未开始": "未開始",
+    "未开放的路由：{0}": "未開放的路由：{0}",
+    "未打开": "未開啟",
+    "未找到 npm：只能导入本地目录，或不需要额外依赖的 git 仓库。": "未找到 npm：只能匯入本機目錄，或不需要額外依賴的 git 倉庫。",
+    "未找到书签对应的消息，请确认原会话仍可用": "未找到書籤對應的訊息，請確認原會話仍可用",
+    "未找到可导出的用户或助手消息": "未找到可匯出的使用者或助手訊息",
+    "未找到已物化的 openai-bundled 清单路径，请先解锁前置开关并重载页面。": "未找到已物化的 openai-bundled 清單路徑，請先解鎖前置開關並重載頁面。",
+    "未找到模型": "未找到模型",
+    "未找到此待创建会话的原生关闭入口，请使用原生会话菜单": "未找到此待建立會話的原生關閉入口，請使用原生會話選單",
+    "未找到目标轮次，未执行回滚。": "未找到目標輪次，未執行回滾。",
+    "未找到麦克风": "未找到麥克風",
+    "未接入": "未接入",
+    "未提供": "未提供",
+    "未登录": "未登入",
+    "未知": "未知",
+    "未知作者": "未知作者",
+    "未知开关": "未知開關",
+    "未知错误": "未知錯誤",
+    "未确认工作目录，请先在 Codex 桌面版添加该项目": "未確認工作目錄，請先在 Codex 桌面版新增該專案",
+    "未能打开分支，请检查最近聊天及当前供应商。": "未能開啟分支，請檢查最近聊天及當前供應商。",
+    "未能打开系统选择器，请将目录拖入源文件夹区域。": "無法開啟系統選擇器，請將目錄拖入來源資料夾區域。",
+    "未能添加文件夹，请将目录拖入源文件夹区域。": "無法新增資料夾，請將目錄拖入來源資料夾區域。",
+    "未能确认发布结果，请先检查 GitHub 仓库。": "未能確認釋出結果，請先檢查 GitHub 倉庫。",
+    "未获取到默认模型": "未獲取到預設模型",
+    "未设置封面或截图，市场卡片将没有预览图": "未設定封面或截圖，市場卡片將沒有預覽圖",
+    "未识别到文字，请重录": "未識別到文字，請重錄",
+    "未读取": "未讀取",
+    "未连接": "未連線",
+    "未配置": "未組態",
+    "本地": "本機",
+    "本地 SenseVoice（离线）": "本機 SenseVoice（離線）",
+    "本地会话库共享压缩": "本機會話庫共享壓縮",
+    "本地会话库压缩": "本機會話庫壓縮",
+    "本地会话管理器尚未连接，请稍后重试。": "本機會話管理器尚未連線，請稍後重試。",
+    "本地会话自动归档天数": "本機會話自動歸檔天數",
+    "本地凭据已改变": "本機憑證已改變",
+    "本地凭据缺失": "本機憑證缺失",
+    "本地守护进程自动启动": "本機守護程序自動啟動",
+    "本地定时任务": "本機定時任務",
+    "本地实时帧采集": "本機即時幀採集",
+    "本地服务": "本機服務",
+    "本地服务不要求认证时可留空。": "本機服務不要求認證時可留空。",
+    "本地服务连接准备超时，请重新发送": "本機服務連線準備超時，請重新發送",
+    "本地服务连接已变化，请重新发送": "本機服務連線已變化，請重新發送",
+    "本地服务连接已变化；活动回复会继续，此时发送可能仍使用旧连接。": "本機服務連線已變化；活動回覆會繼續，此時傳送可能仍使用舊連線。",
+    "本地服务连接检查不可用：{0}": "本機服務連線檢查不可用：{0}",
+    "本地服务连接检查未完成，本次消息将交由原生会话处理，可能仍使用旧连接。": "本機服務連線檢查未完成，本次訊息將交由原生會話處理，可能仍使用舊連線。",
+    "本地模型": "本機模型",
+    "本地模型下载失败，请重试。": "本機模型下載失敗，請重試。",
+    "本地模型尚未下载": "本機模型尚未下載",
+    "本地模型已下载": "本機模型已下載",
+    "本地版本已变更，请重新检查后发布": "本機版本已變更，請重新檢查後釋出",
+    "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。": "本機閘道器與 Codex 組態均已啟用 WebSocket。已在執行中的 Codex 工作階段需要重啟或重新載入後才會切到 WebSocket。",
+    "本地路由 {0}": "本機路由 {0}",
+    "本地项目分组": "本機專案分組",
+    "本地项目暂不可用，请刷新": "本機專案暫不可用，請重新整理",
+    "本月": "本月",
+    "本期": "本期",
+    "本机发布 v{0}": "本機發布 v{0}",
+    "本机已有手动或对话生成的同名拓展 {0}，安装会替换它（旧版本移到备份目录）。": "本機已有手動或對話生成的同名擴充套件 {0}，安裝會替換它（舊版本移到備份目錄）。",
+    "本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。": "本機已有來自 {0} 的同名擴充套件 {1}，安裝會替換它（舊版本移到備份目錄）。",
+    "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "本機已裝 {0} 的{1}版本 {2}，社群裡的同 id 擴充套件不能替換它。",
+    "本机旧链接会立即失效，已配对设备无需重新配对。": "本機舊連結會立即失效，已配對裝置無需重新配對。",
+    "本机源码": "本機原始碼",
+    "本机用量历史": "本機用量歷史",
+    "本机访问链接": "本機存取連結",
+    "本轮结束后将自动保存，请保留旁支标签": "本輪結束後將自動儲存，請保留分支分頁",
+    "本轮结束后自动保存为普通会话": "本輪結束後自動儲存為一般對話",
+    "机器人": "機器人",
+    "机器人 Webhook": "機器人 Webhook",
+    "机器人操作失败": "機器人操作失敗",
+    "机器人签名密钥": "機器人簽名金鑰",
+    "机器人配置": "機器人組態",
+    "权重": "權重",
+    "权重 {0}": "權重 {0}",
+    "权重、只给哪些模型、额度用到多少先不用，在 Codex++ 管理器的「分配方式」里设。": "權重、只給哪些模型、額度用到多少先不用，在 Codex++ 管理器的「分配方式」裡設。",
+    "权重、只给哪些模型，在 Codex++ 管理器的「分配方式」里设。": "權重、只給哪些模型，在 Codex++ 管理器的「分配方式」裡設。",
+    "权重轮转": "權重輪轉",
+    "权重轮转会读取每个成员的权重值，权重越高的成员获得更多请求。": "權重輪轉會讀取每個成員的權重值，權重越高的成員獲得更多請求。",
+    "权限": "權限",
+    "权限申请工具": "權限申請工具",
+    "条目类型细分": "條目型別細分",
+    "来源": "來源",
+    "来自 GitHub 社区，未经 Codex++ 审核": "來自 GitHub 社群，未經 Codex++ 稽核",
+    "来自 {0}": "來自 {0}",
+    "极低": "極低",
+    "极致": "極致",
+    "极高": "極高",
+    "柔和背景壁纸，减少对代码阅读的干扰（0–24px），仅作用于壁纸层不影响文字。": "柔和背景桌布，減少對程式碼閱讀的干擾（0–24px），僅作用於桌布層不影響文字。",
+    "查看 {1}": "檢視 {1}",
+    "查看检查详情": "檢視檢查詳情",
+    "查看直连供应商列表，点任一家「使用」即可直接切换过去": "檢視直連供應商列表，點任一家「使用」即可直接切換過去",
+    "查询 {0} 次": "查詢 {0} 次",
+    "标签": "標籤",
+    "标记": "標記",
+    "标识符": "識別符號",
+    "标题": "標題",
+    "校验或重新下载": "校驗或重新下載",
+    "根据当前任务建议可用的工具。": "根據當前任務建議可用的工具。",
+    "桌宠与活动": "寵物與活動",
+    "桌宠跟随真实鼠标": "寵物跟隨真實滑鼠",
+    "桌宠跟随鼠标": "寵物跟隨滑鼠",
+    "桌面会话不可直接操作": "桌面會話不可直接操作",
+    "桌面会话尚未同步回退后的历史。": "桌面會話尚未同步回退後的歷史。",
+    "桌面会话已更新": "桌面會話已更新",
+    "桌面会话当前无法刷新。": "桌面會話當前無法重新整理。",
+    "桌面会话运行状态已变化，请刷新后重试": "桌面會話執行狀態已變化，請重新整理後重試",
+    "桌面未接受会话设置": "桌面未接受會話設定",
+    "桌面未确认新会话 ID，请刷新会话列表": "桌面未確認新會話 ID，請重新整理會話列表",
+    "桌面未确认新会话的项目归属": "桌面未確認新會話的專案歸屬",
+    "桌面返回的目录与所选值不同": "桌面返回的目錄與所選值不同",
+    "桌面项目列表分页异常": "桌面專案列表分頁異常",
+    "桌面项目列表响应无效": "桌面專案列表響應無效",
+    "桌面默认目录": "桌面預設目錄",
+    "桥接不可用，请重启启动器": "橋接不可用，請重啟啟動器",
+    "桥接降级，自动修复中": "橋接降級，自動修復中",
+    "梦幻皮肤": "夢幻主題",
+    "检查": "檢查",
+    "检查仓库与版本": "檢查倉庫與版本",
+    "检查完成": "檢查完成",
+    "检查运行状态": "檢查執行狀態",
+    "检测 PowerShell 版本": "檢測 PowerShell 版本",
+    "检测中": "檢測中",
+    "模型": "模型",
+    "模型「{0}」不能路由到当前供应商自身。": "模型「{0}」不能路由到當前供應商自身。",
+    "模型「{0}」不能路由到聚合供应商。": "模型「{0}」不能路由到聚合供應商。",
+    "模型「{0}」存在重复路由。": "模型「{0}」存在重複路由。",
+    "模型「{0}」的目标供应商不存在。": "模型「{0}」的目標供應商不存在。",
+    "模型「{0}」的目标供应商必须使用 Responses API。": "模型「{0}」的目標供應商必須使用 Responses API。",
+    "模型「{0}」的目标供应商缺少 Base URL 或 Key。": "模型「{0}」的目標供應商缺少 Base URL 或 Key。",
+    "模型与推理": "模型與推理",
+    "模型与插件": "模型與外掛",
+    "模型供应商": "模型供應商",
+    "模型供应商 {0}：并入供应商池，选用时请求发往它指定的地址": "模型供應商 {0}：併入供應商池，選用時請求發往它指定的地址",
+    "模型分组": "模型分組",
+    "模型列表": "模型列表",
+    "模型匹配": "模型匹配",
+    "模型可主动申请额外权限的工具。": "模型可主動申請額外權限的工具。",
+    "模型名": "模型名",
+    "模型名，例如 deepseek-v4-pro": "模型名，例如 deepseek-v4-pro",
+    "模型固定绑定 · {0} 个成员": "模型固定繫結 · {0} 個成員",
+    "模型容量不足 · 自动重试中": "模型容量不足 · 自動重試中",
+    "模型容量不足 · 自动重试第 {0}/{1} 次{2}{3}": "模型容量不足 · 自動重試第 {0}/{1} 次{2}{3}",
+    "模型工具": "模型工具",
+    "模型滑块显示 Ultra 档位": "模型滑塊顯示 Ultra 檔位",
+    "模型白名单解锁": "模型白名單解鎖",
+    "模型目录进上下文": "模型目錄進上下文",
+    "模型直接出图。": "模型直接出圖。",
+    "模型聚合": "模型聚合",
+    "模型聚合必须指定「默认供应商」：在成员列表里点某一行的「设为默认」。不带 cpx- 前缀的请求会原样交给它，没设就报错。": "模型聚合必須指定「預設供應商」：在成員列表裡點某一行的「設為預設」。不帶 cpx- 字首的請求會原樣交給它，沒設就報錯。",
+    "模型聚合请求仍由本地 Responses 代理转发；OpenAI 身份用于让 ChatGPT Remote 识别会话。": "模型聚合請求仍由本機 Responses 代理轉發；OpenAI 身份用於讓 ChatGPT Remote 識別會話。",
+    "模型请求前": "模型請求前",
+    "模型请求后": "模型請求後",
+    "模型路由": "模型路由",
+    "模型路由、请求头、兼容选项": "模型路由、請求頭、相容選項",
+    "模式": "模式",
+    "模板": "模板",
+    "次": "次",
+    "次版本号 +1": "次版本號 +1",
+    "次级强调色": "次級強調色",
+    "次级面板色": "次級面板色",
+    "正在下载并校验… {0}%": "正在下載並校驗… {0}%",
+    "正在保存…": "正在儲存…",
+    "正在做": "正在做",
+    "正在停止": "正在停止",
+    "正在停止。已经撤销的操作不会自动重做，原对话会保留。": "正在停止。已經撤銷的操作不會自動重做，原對話會保留。",
+    "正在写入 features.{0}…": "正在寫入 features.{0}…",
+    "正在写入 {0}…": "正在寫入 {0}…",
+    "正在写入前置 Statsig 与实验开关…": "正在寫入前置 Statsig 與實驗開關…",
+    "正在准备…": "正在準備…",
+    "正在准备安装…": "正在準備安裝…",
+    "正在切换…": "正在切換…",
+    "正在加载…": "正在載入…",
+    "正在发布…": "正在釋出…",
+    "正在启动": "正在啟動",
+    "正在回答…": "正在回答…",
+    "正在回退": "正在回退",
+    "正在增强提示词…": "正在增強提示詞…",
+    "正在处理 {0}…": "正在處理 {0}…",
+    "正在导入…": "正在匯入…",
+    "正在导出…": "正在匯出…",
+    "正在应用「{0}」…": "正在應用程式「{0}」…",
+    "正在接入…": "正在接入…",
+    "正在撤销选中轮次及后续 {0} 轮的操作。\n可能需要在原聊天中处理权限请求。完成前请勿发送其他消息。": "正在撤銷選中輪次及後續 {0} 輪的操作。\n可能需要在原聊天中處理權限請求。完成前請勿傳送其他訊息。",
+    "正在更新虚拟账号推理档位偏好…": "正在更新虛擬帳號推理檔位偏好…",
+    "正在查询本地内置插件状态…": "正在查詢本機內建外掛狀態…",
+    "正在检查…": "正在檢查…",
+    "正在检查后端": "正在檢查後端",
+    "正在检查后端…": "正在檢查後端…",
+    "正在检查文件与还原差异…": "正在檢查檔案與還原差異…",
+    "正在检查索引…": "正在檢查索引…",
+    "正在检测…": "正在檢測…",
+    "正在检测浏览器连接": "正在檢測瀏覽器連線",
+    "正在测试…": "正在測試…",
+    "正在生成…": "正在生成…",
+    "正在等待插件安装结果": "正在等待外掛安裝結果",
+    "正在记录…在 Codex 里切几个页面试试。": "正在記錄…在 Codex 裡切幾個頁面試試。",
+    "正在请求麦克风…": "正在請求麥克風…",
+    "正在读取": "正在讀取",
+    "正在读取 README…": "正在讀取 README…",
+    "正在读取 dsh 插件…": "正在讀取 dsh 外掛…",
+    "正在读取 feature 列表…": "正在讀取 feature 列表…",
+    "正在读取…": "正在讀取…",
+    "正在读取供应商…": "正在讀取供應商…",
+    "正在读取客户端隐藏设置…": "正在讀取客戶端隱藏設定…",
+    "正在读取拓展…": "正在讀取擴充套件…",
+    "正在读取本地内置插件与开关状态…": "正在讀取本機內建外掛與開關狀態…",
+    "正在读取本地模型状态…": "正在讀取本機模型狀態…",
+    "正在读取用户拓展…": "正在讀取使用者擴充套件…",
+    "正在读取皮肤…": "正在讀取主題…",
+    "正在读取社区拓展…": "正在讀取社群擴充套件…",
+    "正在读取设置项…": "正在讀取設定項…",
+    "正在转写…": "正在轉寫…",
+    "正在还原…": "正在還原…",
+    "正在通知 Codex 主进程…": "正在通知 Codex 主程序…",
+    "正在通知主进程重载内置插件…": "正在通知主程序過載內建外掛…",
+    "正在重启 Codex…": "正在重啟 Codex…",
+    "正在重置…": "正在重置…",
+    "正在重试": "正在重試",
+    "正文里的 - [ ] 清单": "正文裡的 - [ ] 清單",
+    "此 Agent 暂无法验证": "此 Agent 暫無法驗證",
+    "此会话仍使用旧供应商连接，请重新启动 Codex 后重试": "此會話仍使用舊供應商連線，請重新啟動 Codex 後重試",
+    "此会话格式不支持可靠截断，未执行回滚。": "此會話格式不支援可靠截斷，未執行回滾。",
+    "此会话正在检查连接，请稍后重新发送": "此會話正在檢查連線，請稍後重新發送",
+    "此平台不支持浏览器连接检测": "此平臺不支援瀏覽器連線檢測",
+    "此平台未提供 Edge / Chrome 请求标识兼容补丁": "此平臺未提供 Edge / Chrome 請求標識相容補丁",
+    "此按钮目前只支持本地 Codex 聊天。": "此按鈕目前只支援本機 Codex 聊天。",
+    "此聊天尚未加载完成、仍有任务执行，或已有回退任务。请等待结束后再试。": "此聊天尚未載入完成、仍有任務執行，或已有回退任務。請等待結束後再試。",
+    "此聊天已有回退任务。": "此聊天已有回退任務。",
+    "此请求已被处理或不属于该会话": "此請求已被處理或不屬於該會話",
+    "此请求需在电脑上处理": "此請求需在電腦上處理",
+    "此配置暂无法验证": "此組態暫無法驗證",
+    "段落阅读引导线": "段落閱讀引導線",
+    "每 5 秒检查一次 launcher 后端状态。": "每 5 秒檢查一次 launcher 後端狀態。",
+    "每一步的模型请求经网关交给插件（换模型、按步准入、改写工具结果）": "每一步的模型請求經閘道器交給外掛（換模型、按步准入、改寫工具結果）",
+    "每一步的请求 → 网关": "每一步的請求 → 閘道器",
+    "每个子代理拥有自己的运行环境。": "每個子代理擁有自己的執行環境。",
+    "每个微信联系人会映射到独立的 Codex 会话；多个用逗号分隔。": "每個微信聯絡人會對映到獨立的 Codex 會話；多個用逗號分隔。",
+    "每个脚本最多注册 {0} 项": "每個指令碼最多註冊 {0} 項",
+    "每个请求都按模式重新排，会话中途可能换成员，上游的提示词缓存会失效。": "每個請求都按模式重新排，會話中途可能換成員，上游的提示詞快取會失效。",
+    "每个运行环境独立维护自己的环境描述上下文。": "每個執行環境獨立維護自己的環境描述上下文。",
+    "每周": "每週",
+    "每次请求按成员顺序切换，适合均匀摊请求量。": "每次請求按成員順序切換，適合均勻攤請求量。",
+    "每轮代码变更 Diff 按当前工作目录相对路径整理。": "每輪程式碼變更 Diff 按當前工作目錄相對路徑整理。",
+    "每轮都会随请求发出去的说明。官方模型建议保留；第三方模型上下文小、或者不认这些说明时再去掉。": "每輪都會隨請求發出去的說明。官方模型建議保留；第三方模型上下文小、或者不認這些說明時再去掉。",
+    "水平偏移": "水平偏移",
+    "永久删除": "永久刪除",
+    "沙箱与审批说明": "沙箱與審批說明",
+    "沙箱权限": "沙箱權限",
+    "没单独选过的联系人用这个模式；在微信里发 /加加 或 /直连 可单独切换。": "沒單獨選過的聯絡人用這個模式；在微信裡發 /加加 或 /直連 可單獨切換。",
+    "没在对话时，加加的审批卡片和提醒也发到微信；回复数字即可审批。": "沒在對話時，加加的審批卡片和提醒也發到微信；回覆數字即可審批。",
+    "没填 API Key 时从这个环境变量读取。": "沒填 API Key 時從這個環境變數讀取。",
+    "没填项目时，用 Codex 当前选中的项目": "沒填專案時，用 Codex 當前選中的專案",
+    "没填项目，用 Codex 当前选中的项目": "沒填專案，用 Codex 當前選中的專案",
+    "没有主题 {0}": "沒有主題 {0}",
+    "没有会话 ID": "沒有會話 ID",
+    "没有保存：{0}": "沒有儲存：{0}",
+    "没有匹配「{0}」的拓展。": "沒有匹配「{0}」的擴充套件。",
+    "没有匹配的 Statsig 开关。": "沒有匹配的 Statsig 開關。",
+    "没有匹配的 feature": "沒有匹配的 feature",
+    "没有匹配的任务": "沒有匹配的任務",
+    "没有匹配的已安装拓展。": "沒有匹配的已安裝擴充套件。",
+    "没有匹配的拓展。": "沒有匹配的擴充套件。",
+    "没有匹配的插件。": "沒有匹配的外掛。",
+    "没有匹配的隐藏设置": "沒有匹配的隱藏設定",
+    "没有匹配的项目": "沒有匹配的專案",
+    "没有可编辑的 hooks 文件。": "沒有可編輯的 hooks 檔案。",
+    "没有可选项": "沒有可選項",
+    "没有在 Codex 页面里找到 React（Codex 版本不兼容）": "沒有在 Codex 頁面裡找到 React（Codex 版本不相容）",
+    "没有声明任何能力。": "沒有宣告任何能力。",
+    "没有已保存的 Key。": "沒有已儲存的 Key。",
+    "没有找到 Codex 的 app-server 连接（Codex 版本不兼容）": "沒有找到 Codex 的 app-server 連線（Codex 版本不相容）",
+    "没有找到 Node 运行时": "沒有找到 Node 執行時",
+    "没有找到 git": "沒有找到 git",
+    "没有找到可用的网络地址，检查一下是否连着 Wi-Fi。": "沒有找到可用的網路地址，檢查一下是否連著 Wi-Fi。",
+    "没有拿到开关清单（Codex++ 注入配置缺失）。": "沒有拿到開關清單（Codex++ 注入組態缺失）。",
+    "没有选中任务": "沒有選中任務",
+    "没有需要改写的配置文件。": "沒有需要改寫的組態檔案。",
+    "没能运行：{0}": "沒能執行：{0}",
+    "没装连接器时本来就很短": "沒裝聯結器時本來就很短",
+    "沿用主题现在的图片或视频": "沿用主題現在的圖片或影片",
+    "活动进度条右侧布局": "活動進度條右側佈局",
+    "派生研究子代理执行多轮检索与证据核对，交付带引用且经视觉校验的 DOCX 研究报告。": "派生研究子代理執行多輪檢索與證據核對，交付帶引用且經視覺校驗的 DOCX 研究報告。",
+    "浅": "淺",
+    "浅合并到组合包里的配置之上；留空表示清除。": "淺合併到組合包裡的組態之上；留空表示清除。",
+    "测试": "測試",
+    "测试中…": "測試中…",
+    "测试失败": "測試失敗",
+    "测试用模型": "測試用模型",
+    "测试连接": "測試連線",
+    "测试通知": "測試通知",
+    "浏览器完整 CDP 权限": "瀏覽器完整 CDP 權限",
+    "浏览器操控": "瀏覽器操控",
+    "浏览器未连接": "瀏覽器未連線",
+    "浏览器标注 API": "瀏覽器標註 API",
+    "浏览器状态检测失败": "瀏覽器狀態檢測失敗",
+    "浏览拓展": "瀏覽擴充套件",
+    "浏览索引": "瀏覽索引",
+    "消息中的会话链接": "訊息中的會話連結",
+    "消息书签": "訊息書籤",
+    "消息导航条靠右": "訊息導航條靠右",
+    "消息结构超出当前支持的安全识别范围，未执行回退。": "訊息結構超出當前支援的安全識別範圍，未執行回退。",
+    "混入 API Key": "混入 API Key",
+    "添加": "新增",
+    "添加 ChatGPT 账号": "新增 ChatGPT 帳號",
+    "添加 Key": "新增 Key",
+    "添加 topic": "新增 topic",
+    "添加供应商": "新增供應商",
+    "添加或移除消息书签": "新增或移除訊息書籤",
+    "添加设备": "新增裝置",
+    "添加账号": "新增帳號",
+    "添加项目": "新增專案",
+    "添加项目目录（绝对路径）": "新增專案目錄（絕對路徑）",
+    "清单 {0}/{1}": "清單 {0}/{1}",
+    "清单完成 {1} / {2}": "清單完成 {1} / {2}",
+    "清空": "清空",
+    "清空记录": "清空記錄",
+    "清除": "清除",
+    "清除 API Key": "清除 API Key",
+    "清除{0}机器人配置？": "清除{0}機器人組態？",
+    "清除后下一步建议改用环境变量里的 Key（如果设置了）。": "清除後下一步建議改用環境變數裡的 Key（如果設定了）。",
+    "清除后将停止向这个机器人推送。": "清除後將停止向這個機器人推送。",
+    "清除后语音输入改用环境变量里的 Key（如果设置了）。": "清除後語音輸入改用環境變數裡的 Key（如果設定了）。",
+    "清除签名": "清除簽名",
+    "源文件": "原始檔",
+    "源码仓库：": "原始碼倉庫：",
+    "滚动位置恢复": "滾動位置恢復",
+    "点右上角「测试」时用这个模型发一次请求。": "點右上角「測試」時用這個模型發一次請求。",
+    "照片宽度": "照片寬度",
+    "照片宽度 / 水平偏移 / 垂直偏移": "照片寬度 / 水平偏移 / 垂直偏移",
+    "版本": "版本",
+    "版本:": "版本:",
+    "版本升级时自动同步更新本地守护进程。": "版本升級時自動同步更新本機守護程序。",
+    "状态": "狀態",
+    "状态已过期；需启动本版本 Codex++ 后重新检查": "狀態已過期；需啟動本版本 Codex++ 後重新檢查",
+    "状态待确认": "狀態待確認",
+    "状态文字": "狀態文字",
+    "状态文字：{0}": "狀態文字：{0}",
+    "独立模式": "獨立模式",
+    "独立的搜索工具入口（removed 阶段，写入不一定生效，见面板提示）。": "獨立的搜尋工具入口（removed 階段，寫入不一定生效，見面板提示）。",
+    "独立网页搜索": "獨立網頁搜尋",
+    "环境信息": "環境資訊",
+    "环境信息里的当前时间": "環境資訊裡的當前時間",
+    "环境日期提示统一使用 UTC 时区，减少缓存失效。": "環境日期提示統一使用 UTC 時區，減少快取失效。",
+    "环境日期统一用 UTC": "環境日期統一用 UTC",
+    "环境相关工具使用稳定实现。": "環境相關工具使用穩定實現。",
+    "生图工具按需检索加载，不默认塞进工具列表。": "生圖工具按需檢索載入，不預設塞進工具列表。",
+    "生成下一条预测时沿用父会话的工具集。": "生成下一條預測時沿用父會話的工具集。",
+    "生成可预览、可导出的文档 / 表格 / 幻灯片。": "生成可預覽、可匯出的文件 / 表格 / 幻燈片。",
+    "生成图片": "生成圖片",
+    "生成建议与大纲用的模型服务地址，与代码模型的供应商分开。": "生成建議與大綱用的模型服務地址，與程式碼模型的供應商分開。",
+    "生成方式": "生成方式",
+    "生成过程的动态预览。": "生成過程的動態預覽。",
+    "生成配对码": "生成配對碼",
+    "用 AI 改造（Remix）": "用 AI 改造（Remix）",
+    "用 Codex 当前选中的项目": "用 Codex 當前選中的專案",
+    "用 fork 方式起 zsh，减少启动开销。": "用 fork 方式起 zsh，減少啟動開銷。",
+    "用于从头创建本地项目。清空并保存可恢复桌面默认目录。": "用於從頭建立本機專案。清空並儲存可恢復桌面預設目錄。",
+    "用完再换": "用完再換",
+    "用已保存的配置请求一次建议。": "用已儲存的組態請求一次建議。",
+    "用户": "使用者",
+    "用户层 · {0}{1}": "使用者層 · {0}{1}",
+    "用户消息": "使用者訊息",
+    "用手机微信扫码，或在手机微信里打开登录链接完成确认。": "用手機微信掃碼，或在手機微信裡開啟登入連結完成確認。",
+    "用手机相机扫码，在打开的页面里确认设备名称即可。扫不了码时，在手机浏览器打开上面的访问地址，再输入配对码。": "用手機相機掃碼，在開啟的頁面裡確認裝置名稱即可。掃不了碼時，在手機瀏覽器開啟上面的存取地址，再輸入配對碼。",
+    "用示例事件在本机跑一次命令（真的会执行），不经过 Codex，不影响会话。stdin 可以改。": "用示例事件在本機跑一次命令（真的會執行），不經過 Codex，不影響會話。stdin 可以改。",
+    "用量库占用": "用量庫佔用",
+    "用量库容量": "用量庫容量",
+    "用量明细保留天数": "用量明細保留天數",
+    "由本地服务维护": "由本機服務維護",
+    "电脑操控": "電腦操控",
+    "界面与日常操作": "介面與日常操作",
+    "界面服务没有方法 {0}": "介面服務沒有方法 {0}",
+    "留空 = 用 Codex 内置的压缩提示词": "留空 = 用 Codex 內建的壓縮提示詞",
+    "留空则跟随成员默认模型": "留空則跟隨成員預設模型",
+    "留空匹配全部；工具事件填工具名正则，如 ^Bash$": "留空匹配全部；工具事件填工具名正則，如 ^Bash$",
+    "留空时自动从主题图片提取。": "留空時自動從主題圖片提取。",
+    "留空自动识别。": "留空自動識別。",
+    "登录": "登入",
+    "登录 shell 重置 PATH 时仍保留 ripgrep 等内置工具。": "登入 shell 重置 PATH 時仍保留 ripgrep 等內建工具。",
+    "登录、额度和刷新在 Codex++ 管理器里管理。": "登入、額度和重新整理在 Codex++ 管理器裡管理。",
+    "登录凭据、连接参数、Codex CLI 路径": "登入憑證、連線引數、Codex CLI 路徑",
+    "登录凭据和账号扫码后自动填好，一般不用改；要手动改它们、iLink 地址或 Codex CLI 路径，到 Codex++ 管理工具的微信连接页。": "登入憑證和帳號掃碼後自動填好，一般不用改；要手動改它們、iLink 地址或 Codex CLI 路徑，到 Codex++ 管理工具的微信連線頁。",
+    "登录得到的账号（订阅额度、Token 刷新都由本地服务维护）；模型列表在 Codex++ 管理器里改。": "登入得到的帳號（訂閱額度、Token 重新整理都由本機服務維護）；模型列表在 Codex++ 管理器裡改。",
+    "登录身份已保存，重启 Codex 后生效": "登入身份已儲存，重啟 Codex 後生效",
+    "皮肤": "主題",
+    "皮肤主题": "主題",
+    "皮肤已关闭，Codex 显示原始外观。": "主題已關閉，Codex 顯示原始外觀。",
+    "皮肤拓展": "主題擴充套件",
+    "皮肤拓展已卸载。个人主题和素材已保留。": "主題擴充套件已解除安裝。已保留個人主題和素材。",
+    "皮肤拓展已安装。启用后才会改变外观。": "主題擴充套件已安裝。啟用後才會變更外觀。",
+    "皮肤设置已保存，重启 Codex 后完整生效。": "主題設定已儲存，重啟 Codex 後完整生效。",
+    "目前只支持保存本地临时旁支": "目前只支援儲存本機臨時旁支",
+    "目录已被更改，请重新打开设置": "目錄已被更改，請重新開啟設定",
+    "目标仓库已有其他内容，未找到拓展清单，停止发布": "目標倉庫已有其他內容，未找到擴充套件清單，停止釋出",
+    "目标仓库的拓展 id 不一致，停止发布": "目標倉庫的擴充套件 id 不一致，停止釋出",
+    "目标区间含未确定轮次，未执行回滚。": "目標區間含未確定輪次，未執行回滾。",
+    "目标区间过大，暂不自动回滚；原对话保留。": "目標區間過大，暫不自動回滾；原對話保留。",
+    "目标成员": "目標成員",
+    "直接复用本机已登录状态的 Chrome 标签页、Cookie 与扩展执行网页任务。": "直接複用本機已登入狀態的 Chrome 標籤頁、Cookie 與擴充套件執行網頁任務。",
+    "直接打开 Codex 前，先在 Codex++ 首页打开「自动接管官方 App」。": "直接開啟 Codex 前，先在 Codex++ 首頁開啟「自動接管官方 App」。",
+    "直接编辑这个供应商的 config.toml / auth.json 快照；上面的字段会同步回读。": "直接編輯這個供應商的 config.toml / auth.json 快照；上面的欄位會同步回讀。",
+    "直接调用主进程": "直接呼叫主程序",
+    "直连": "直連",
+    "直连：Codex 直接连一家供应商，关掉 Codex++ 也能用（需协议转换的除外）；换供应商点「使用」": "直連：Codex 直接連一家供應商，關掉 Codex++ 也能用（需協議轉換的除外）；換供應商點「使用」",
+    "相比本机已装的版本，这一版新增了 {0} 项能力（上面标了【新增】）。": "相比本機已裝的版本，這一版新增了 {0} 項能力（上面標了【新增】）。",
+    "省略技能描述": "省略技能描述",
+    "看图工具": "看圖工具",
+    "确定": "確定",
+    "确定从共享供应商删除「{0}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。": "確定從共享供應商刪除「{0}」？它的 Key、模型和用量設定一起刪除，模型組和各 Agent 裡對它的引用也會清掉。",
+    "确定删除「{0}」？它的 Key 和配置快照会一起删掉。": "確定刪除「{0}」？它的 Key 和組態快照會一起刪掉。",
+    "确认 Codex 里的皮肤有没有装上、素材有没有加载。": "確認 Codex 裡的主題有沒有裝上、素材有沒有載入。",
+    "确认 GitHub 账号": "確認 GitHub 帳號",
+    "确认 git 身份": "確認 git 身份",
+    "确认后 Codex 会完整切换到直连供应商「{0}」：先备份当前配置、收回借给 Codex 的登录，再写入。": "確認後 Codex 會完整切換到直連供應商「{0}」：先備份當前組態、收回借給 Codex 的登入，再寫入。",
+    "示例事件 JSON（stdin）": "示例事件 JSON（stdin）",
+    "社区": "社群",
+    "社区列表更新于 {0} 分钟前": "社群列表更新於 {0} 分鐘前",
+    "社区市场可能需要最多 10 分钟显示新版本。": "社群市場可能需要最多 10 分鐘顯示新版本。",
+    "社区拓展": "社群擴充套件",
+    "社区拓展已关闭，不会访问 GitHub。": "社群擴充套件已關閉，不會存取 GitHub。",
+    "社区拓展排序": "社群擴充套件排序",
+    "社区拓展未经 Codex++ 审核": "社群擴充套件未經 Codex++ 稽核",
+    "社区拓展未经 Codex++ 审核，安装前会列出它声明的全部权限。": "社群擴充套件未經 Codex++ 稽核，安裝前會列出它宣告的全部權限。",
+    "社区拓展读取失败。": "社群擴充套件讀取失敗。",
+    "私密本地记录近期应用与网页活动，回答「刚才在做什么 / 从哪停下」，并支持从活动记录一键生成 Skill。": "私密本機記錄近期應用程式與網頁活動，回答「剛才在做什麼 / 從哪停下」，並支援從活動記錄一鍵生成 Skill。",
+    "私有": "私有",
+    "秒": "秒",
+    "移动 {0}": "移動 {0}",
+    "移除": "移除",
+    "移除 dsh 插件": "移除 dsh 外掛",
+    "移除 {0}？下载的包会移入 Codex++ 的备份目录。": "移除 {0}？下載的包會移入 Codex++ 的備份目錄。",
+    "移除 {0}？只解除登记，不会删除你的本地目录。": "移除 {0}？只解除登記，不會刪除你的本機目錄。",
+    "移除后这台设备立刻无法访问，要再用需重新配对。": "移除後這臺裝置立刻無法存取，要再用需重新配對。",
+    "移除图片 detail": "移除圖片 detail",
+    "移除旧版人物壁纸，保留自定义主题及图片。": "移除舊版人物桌布，保留自訂主題及圖片。",
+    "移除生图工具": "移除生圖工具",
+    "移除空分组": "移除空分組",
+    "移除账号？": "移除帳號？",
+    "移除这个模型": "移除這個模型",
+    "移除项目目录": "移除專案目錄",
+    "移除项目目录 {0}": "移除專案目錄 {0}",
+    "稳定": "穩定",
+    "稳定的环境工具": "穩定的環境工具",
+    "窗口尺寸变化时终端输出重新折行。": "視窗尺寸變化時終端輸出重新折行。",
+    "窗口：默认": "視窗：預設",
+    "立即中断": "立即中斷",
+    "立即升级以获取更多使用量": "立即升級以獲取更多使用量",
+    "立即检查一次：只恢复有本地原文且能确认位置的消息，不改写会话归属；已打开的会话可能要重新打开才显示。": "立即檢查一次：只恢復有本機原文且能確認位置的訊息，不改寫會話歸屬；已開啟的會話可能要重新開啟才顯示。",
+    "端口 {0}": "埠 {0}",
+    "端口与本地服务配置不符": "埠與本機服務組態不符",
+    "第三方 MCP 工具也必须在 code mode 内调用。": "第三方 MCP 工具也必須在 code mode 內呼叫。",
+    "第三方模型回答完自动折叠过程": "第三方模型回答完自動摺疊過程",
+    "等待下次启动 Codex++；保存设置不会自动重启": "等待下次啟動 Codex++；儲存設定不會自動重啟",
+    "等待会话供应商准备超时，请重试": "等待會話供應商準備超時，請重試",
+    "等待原生插件生成运行时": "等待原生外掛生成執行時",
+    "等待桌面确认超时，定时会话未保存。请在电脑上确认文件夹后重试": "等待桌面確認超時，定時會話未儲存。請在電腦上確認資料夾後重試",
+    "等待请求验证": "等待請求驗證",
+    "简体中文": "簡體中文",
+    "简洁，不要寒暄，不要贴完整的工具输出。": "簡潔，不要寒暄，不要貼完整的工具輸出。",
+    "管理器面板": "管理器面板",
+    "管理工具": "管理工具",
+    "管理工具已打开": "管理工具已開啟",
+    "类型": "型別",
+    "粘贴修复": "貼上修復",
+    "精简文件系统上下文": "精簡檔案系統上下文",
+    "精简系统提示": "精簡系統提示",
+    "精简额度显示": "精簡額度顯示",
+    "精选": "精選",
+    "精选推荐": "精選推薦",
+    "系统": "系統",
+    "系统代理不可用时回退到直连或环境变量。": "系統代理不可用時回退到直連或環境變數。",
+    "系统代理回退": "系統代理回退",
+    "系统提示词追加到每次请求的 instructions": "系統提示詞追加到每次請求的 instructions",
+    "系统提示词（含动态片段）每次请求求值后追加到 instructions": "系統提示詞（含動態片段）每次請求求值後追加到 instructions",
+    "索引里没有能导入的插件。": "索引裡沒有能匯入的外掛。",
+    "繁体中文": "繁體中文",
+    "约 229 MiB，需手动下载；下载并校验完成后才能录音转写。": "約 229 MiB，需手動下載；下載並校驗完成後才能錄音轉寫。",
+    "约 580 字": "約 580 字",
+    "纯 API": "純 API",
+    "纯 API Key 也能从上游拉模型清单。": "純 API Key 也能從上游拉模型清單。",
+    "纯 API 原生生图": "純 API 原生生圖",
+    "纯 API 模式禁用 Work 视图": "純 API 模式停用 Work 檢視",
+    "组件出错：{0}": "元件出錯：{0}",
+    "组合包": "組合包",
+    "细节": "細節",
+    "终端可视化提示指令": "終端視覺化提示指令",
+    "终端缩放重排": "終端縮放重排",
+    "经 Codex++ 审核的精选拓展，安装的是审核过的那一版；作者之后的改动要再审核才会更新。": "經 Codex++ 稽核的精選擴充套件，安裝的是稽核過的那一版；作者之後的改動要再稽核才會更新。",
+    "结果改写 {0} 个": "結果改寫 {0} 個",
+    "给 Codex 用「{0}」": "給 Codex 用「{0}」",
+    "给会话设置长期目标，配合预算与提醒。": "給會話設定長期目標，配合預算與提醒。",
+    "给助手设定人格风格。": "給助手設定人格風格。",
+    "给回合设定 token 预算，超出时按预算策略处理。": "給回合設定 token 預算，超出時按預算策略處理。",
+    "给子代理设置默认的上下文窗口上限。": "給子代理設定預設的上下文視窗上限。",
+    "给条目分配 id": "給條目分配 id",
+    "统一 exec 也走 zsh fork。": "統一 exec 也走 zsh fork。",
+    "统一 exec 工具": "統一 exec 工具",
+    "统一 exec 工具可开交互式终端。": "統一 exec 工具可開互動式終端。",
+    "统一 exec 支持 TTY": "統一 exec 支援 TTY",
+    "统一 exec 用 zsh fork": "統一 exec 用 zsh fork",
+    "统一图片预算": "統一圖片預算",
+    "统一缩放图片": "統一縮放圖片",
+    "继承 Codex 默认模型{0}": "繼承 Codex 預設模型{0}",
+    "继承推理强度": "繼承推理強度",
+    "继续": "繼續",
+    "缓存期内固定": "快取期內固定",
+    "编辑": "編輯",
+    "编辑 LaTeX 文档时自动调用内置 Tectonic 引擎实时编译预览。": "編輯 LaTeX 文件時自動呼叫內建 Tectonic 引擎即時編譯預覽。",
+    "编辑 {0} 的上下文窗口": "編輯 {0} 的上下文視窗",
+    "编辑主题：{0}": "編輯主題：{0}",
+    "编辑资料": "編輯資料",
+    "缺少响应": "缺少響應",
+    "缺少定时任务 ID": "缺少定時任務 ID",
+    "缺少审批决定": "缺少審批決定",
+    "缺少目标会话 ID": "缺少目標會話 ID",
+    "网关": "閘道器",
+    "网关中间件": "閘道器中介軟體",
+    "网关响应中间件 {0} 个：可读取并改写模型回复": "閘道器響應中介軟體 {0} 個：可讀取並改寫模型回覆",
+    "网关失败重试 {0} 个：请求失败后可改写并重发": "閘道器失敗重試 {0} 個：請求失敗後可改寫並重發",
+    "网关已开启": "閘道器已開啟",
+    "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。": "閘道器已開啟 WebSocket 支援，但 Codex 尚未接入本機閘道器；接入後再重啟或重新載入 Codex 工作階段即可生效。",
+    "网关未运行": "閘道器未執行",
+    "网关请求中间件 {0} 个：可读取并改写发往模型的完整请求": "閘道器請求中介軟體 {0} 個：可讀取並改寫發往模型的完整請求",
+    "网络代理限制": "網路代理限制",
+    "网页批注附带截图策略": "網頁批註附帶截圖策略",
+    "网页搜索作为独立能力，不依附于特定工具面。": "網頁搜尋作為獨立能力，不依附於特定工具面。",
+    "网页搜索请求开关": "網頁搜尋請求開關",
+    "网页搜索走缓存": "網頁搜尋走快取",
+    "网页搜索默认优先查询索引源而非实时抓取。": "網頁搜尋預設優先查詢索引源而非即時抓取。",
+    "网页搜索默认走索引": "網頁搜尋預設走索引",
+    "聊天": "聊天",
+    "聊天执行权已转移，原对话保留。": "聊天執行權已轉移，原對話保留。",
+    "联系人 ID": "聯絡人 ID",
+    "联网搜索历史兼容": "聯網搜尋歷史相容",
+    "聚合": "聚合",
+    "聚合供应商": "聚合供應商",
+    "聚合供应商 {0}": "聚合供應商 {0}",
+    "聚合供应商至少需要勾选 1 个可用成员（API 供应商或官方登录账号）。": "聚合供應商至少需要勾選 1 個可用成員（API 供應商或官方登入帳號）。",
+    "聚合供应商连接不可用，请重新选择供应商后重试": "聚合供應商連線不可用，請重新選擇供應商後重試",
+    "聚合供应商连接暂不可用，本次操作将交由原生会话处理，可能仍使用旧供应商。": "聚合供應商連線暫不可用，本次操作將交由原生會話處理，可能仍使用舊供應商。",
+    "聚合策略": "聚合策略",
+    "聚合请求仍由本地 Responses 代理轮转成员；OpenAI 身份用于让 ChatGPT Remote 识别会话。": "聚合請求仍由本機 Responses 代理輪轉成員；OpenAI 身份用於讓 ChatGPT Remote 識別會話。",
+    "聚合：Codex 经 Codex++ 本地服务，下面打开的供应商合在一起，模型都列进 Codex 的模型选择器，不用切换；需要 Codex++ 在后台运行": "聚合：Codex 經 Codex++ 本機服務，下面開啟的供應商合在一起，模型都列進 Codex 的模型選擇器，不用切換；需要 Codex++ 在後臺執行",
+    "背景色": "背景色",
+    "脚本": "指令碼",
+    "自动": "自動",
+    "自动兼容": "自動相容",
+    "自动压缩上下文中冗长的目录树与文件列表。": "自動壓縮上下文中冗長的目錄樹與檔案列表。",
+    "自动压缩阈值": "自動壓縮閾值",
+    "自动命名模型": "自動命名模型",
+    "自动审批模型": "自動審批模型",
+    "自动拉起本地 Codex 常驻守护进程（daemon），加快客户端连接。": "自動拉起本機 Codex 常駐守護程序（daemon），加快客戶端連線。",
+    "自动清理旧 Worktree": "自動清理舊 Worktree",
+    "自动清理触发时最多保留多少个近期托管 worktree。": "自動清理觸發時最多保留多少個近期託管 worktree。",
+    "自动清理超过保留数量上限的托管 git worktree。": "自動清理超過保留數量上限的託管 git worktree。",
+    "自动生成": "自動生成",
+    "自动组": "自動組",
+    "自动装技能依赖": "自動裝技能依賴",
+    "自动重试已暂停（已试 {0}/{1} 次）": "自動重試已暫停（已試 {0}/{1} 次）",
+    "自动重试已达上限 {0} 次": "自動重試已達上限 {0} 次",
+    "自动重试已达上限 {0} 次，仍未抢到模型容量；可点浮标上的「继续」再试。": "自動重試已達上限 {0} 次，仍未搶到模型容量；可點浮標上的「繼續」再試。",
+    "自动（auto）": "自動（auto）",
+    "自定义": "自訂",
+    "自定义 prompt 参数": "自訂 prompt 引數",
+    "自定义供应商": "自訂供應商",
+    "自定义请求头「{0}」不是合法的 HTTP 头名称": "自訂請求頭「{0}」不是合法的 HTTP 頭名稱",
+    "自定义请求头「{0}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）": "自訂請求頭「{0}」由協議層掌控，不允許覆蓋（Host、Content-Length 等傳輸頭）",
+    "自定义请求头「{0}」的值不能包含换行": "自訂請求頭「{0}」的值不能包含換行",
+    "自定义请求头「{0}」重复配置": "自訂請求頭「{0}」重複組態",
+    "自定义请求头存在空的名称": "自訂請求頭存在空的名稱",
+    "至少填一个模型": "至少填一個模型",
+    "范围 {0}–{1}": "範圍 {0}–{1}",
+    "获取": "獲取",
+    "获取中…": "獲取中…",
+    "虚拟账号": "虛擬帳號",
+    "虚拟账号偏好": "虛擬帳號偏好",
+    "虚拟账号暂不可用：{0}": "虛擬帳號暫不可用：{0}",
+    "补丁号 +1": "補丁號 +1",
+    "补丁流式事件": "補丁流式事件",
+    "补开失败：": "補開失敗：",
+    "被限流": "被限流",
+    "被限流 · {0} 后恢复": "被限流 · {0} 後恢復",
+    "要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。": "要做什麼、為什麼、做到什麼程度算完。支援 Markdown，- [ ] 寫清單。",
+    "要做，还没开始": "要做，還沒開始",
+    "要在手机上打开会话，请启用局域网访问并配对设备。": "要在手機上開啟會話，請啟用區域網存取並配對裝置。",
+    "要填一个 JSON 对象": "要填一個 JSON 物件",
+    "要填一个 JSON 数组": "要填一個 JSON 陣列",
+    "覆盖失败：": "覆蓋失敗：",
+    "覆盖推理强度": "覆蓋推理強度",
+    "解锁前置开关": "解鎖前置開關",
+    "解锁失败：{0}": "解鎖失敗：{0}",
+    "解锁界面与导航增强": "解鎖介面與導航增強",
+    "触发符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），换一个，例如 \"#\"": "觸發符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），換一個，例如 \"#\"",
+    "计划模式下约 8.8K 字；去掉后计划模式的行为约束也一起没了": "計劃模式下約 8.8K 字；去掉後計劃模式的行為約束也一起沒了",
+    "订阅剩余 {0}": "訂閱剩餘 {0}",
+    "订阅额度受限": "訂閱額度受限",
+    "订阅额度已用上限设为 0%，已停止新请求": "訂閱額度已用上限設為 0%，已停止新請求",
+    "认证已失效": "認證已失效",
+    "让会话导航轨随系统播放音乐跳动频谱（走内置 system-audio-spectrum）。": "讓會話導航軌隨系統播放音樂跳動頻譜（走內建 system-audio-spectrum）。",
+    "让共享 MCP REPL 跟随当前会话工作目录。": "讓共享 MCP REPL 跟隨當前會話工作目錄。",
+    "让模型写一段 JS 编排多次工具调用，而不是一次只发一个工具调用。宿主进程 codex-code-mode-host 已随应用提供。": "讓模型寫一段 JS 編排多次工具呼叫，而不是一次只發一個工具呼叫。宿主程序 codex-code-mode-host 已隨應用程式提供。",
+    "让模型操作本机界面。": "讓模型操作本機介面。",
+    "让模型驱动浏览器。": "讓模型驅動瀏覽器。",
+    "记录启动与回合各阶段的耗时。": "記錄啟動與回合各階段的耗時。",
+    "记录工具调用结果": "記錄工具呼叫結果",
+    "记录已执行工具元数据": "記錄已執行工具後設資料",
+    "记录每次提问": "記錄每次提問",
+    "记录输出 token 便于回放与排查。": "記錄輸出 token 便於回放與排查。",
+    "记忆": "記憶",
+    "记忆成员": "記憶成員",
+    "记忆提取模型": "記憶提取模型",
+    "记忆整合模型": "記憶整合模型",
+    "许可": "許可",
+    "许可证": "許可證",
+    "设为默认": "設為預設",
+    "设为默认模型": "設為預設模型",
+    "设备配对": "裝置配對",
+    "设置": "設定",
+    "设置分区需要 render({ container, close })": "設定分割槽需要 render({ container, close })",
+    "设置未保存": "設定未儲存",
+    "设置登录身份失败": "設定登入身份失敗",
+    "设置面板需要 render({ container, config, saveConfig })": "設定面板需要 render({ container, config, saveConfig })",
+    "设置项": "設定項",
+    "设置项清单由 Codex++ 后端提供，读取完成后显示。": "設定項清單由 Codex++ 後端提供，讀取完成後顯示。",
+    "设置项读取失败": "設定項讀取失敗",
+    "访问地址": "存取地址",
+    "访问设置": "存取設定",
+    "证书指纹": "證書指紋",
+    "证书是这台电脑自己签的，手机第一次打开会提示不受信任。可以在浏览器的证书详情里核对这串指纹，一致再继续访问。": "證書是這臺電腦自己籤的，手機第一次開啟會提示不受信任。可以在瀏覽器的證書詳情裡核對這串指紋，一致再繼續存取。",
+    "识别结果已插入，请点击发送": "識別結果已插入，請點擊發送",
+    "诊断信息待确认": "診斷資訊待確認",
+    "词条必须是对象：{0}/{1}": "詞條必須是物件：{0}/{1}",
+    "试运行": "試執行",
+    "该 feature 可能已在本版本移除或合并到别的开关里。": "該 feature 可能已在本版本移除或合併到別的開關裡。",
+    "该 feature 已在当前版本标记为「已移除」：写入后不一定生效，生效的话行为也可能和旧版本不一样。确定要试试吗？": "該 feature 已在當前版本標記為「已移除」：寫入後不一定生效，生效的話行為也可能和舊版本不一樣。確定要試試嗎？",
+    "该 feature 标记为「{0}」，可能让会话异常或丢失数据。确定要打开吗？": "該 feature 標記為「{0}」，可能讓會話異常或丟失資料。確定要開啟嗎？",
+    "该目录对应多个 Codex 项目，请在桌面版确认项目归属": "該目錄對應多個 Codex 專案，請在桌面版確認專案歸屬",
+    "该请求不支持此授权范围": "該請求不支援此授權範圍",
+    "语音听写": "語音聽寫",
+    "语音服务": "語音服務",
+    "语音服务 API Key": "語音服務 API Key",
+    "语音服务 Base URL": "語音服務 Base URL",
+    "语音服务尚未配置": "語音服務尚未組態",
+    "语音服务没有返回 text 字段": "語音服務沒有返回 text 欄位",
+    "语音服务预设": "語音服務預設",
+    "语音模型": "語音模型",
+    "语音识别结果": "語音識別結果",
+    "语音语言": "語音語言",
+    "语音转写失败": "語音轉寫失敗",
+    "语音输入": "語音輸入",
+    "语音输入服务": "語音輸入服務",
+    "语音通话界面。": "語音通話介面。",
+    "请从原主机打开此会话，再打开书签以定位消息": "請從原主機開啟此會話，再開啟書籤以定位訊息",
+    "请先停止当前回复，再恢复连接": "請先停止當前回覆，再恢復連線",
+    "请先在 Codex 桌面版将该目录添加为独立项目": "請先在 Codex 桌面版將該目錄新增為獨立專案",
+    "请先在 Codex++ 设置中开启轮次回退。": "請先在 Codex++ 設定中開啟輪次回退。",
+    "请先在桌面版确认多目录任务的项目归属": "請先在桌面版確認多目錄任務的專案歸屬",
+    "请先在管理工具中配置并启用语音服务": "請先在管理工具中組態並啟用語音服務",
+    "请先在输入框中填写提示词": "請先在輸入框中填寫提示詞",
+    "请先安装 GitHub CLI，再运行 gh auth login 登录": "請先安裝 GitHub CLI，再執行 gh auth login 登入",
+    "请先安装皮肤拓展": "請先安裝主題擴充套件",
+    "请先开启实验性轮次回退，原对话保留。": "請先開啟實驗性輪次回退，原對話保留。",
+    "请先确认皮肤操作": "請先確認主題操作",
+    "请先等待当前回复结束，再应用上下文配置": "請先等待當前回覆結束，再應用上下文組態",
+    "请先结束原生语音输入": "請先結束原生語音輸入",
+    "请先选择可用的供应商配置": "請先選擇可用的供應商組態",
+    "请在拥有此聊天执行权的窗口操作。": "請在擁有此聊天執行權的視窗操作。",
+    "请填一个数字": "請填一個數字",
+    "请填写 API Key": "請填寫 API Key",
+    "请填写主题名称。": "請填寫主題名稱。",
+    "请填写任务名称": "請填寫任務名稱",
+    "请填写供应商名称。": "請填寫供應商名稱。",
+    "请填写名称": "請填寫名稱",
+    "请填写定时规则": "請填寫定時規則",
+    "请填写提示词": "請填寫提示詞",
+    "请填写机器人 Webhook。": "請填寫機器人 Webhook。",
+    "请填写语音模型。": "請填寫語音模型。",
+    "请填写需要重置的微信联系人 ID。": "請填寫需要重置的微信聯絡人 ID。",
+    "请填整数": "請填整數",
+    "请安装 Codex App（自带 Node）或 Node.js 后再导入。": "請安裝 Codex App（自帶 Node）或 Node.js 後再匯入。",
+    "请检查 hook 配置是否合法、app-server 是否加载成功；app-server 若在使用另一份 CODEX_HOME，请直接在它使用的 CODEX_HOME 里配置 hooks。": "請檢查 hook 組態是否合法、app-server 是否載入成功；app-server 若在使用另一份 CODEX_HOME，請直接在它使用的 CODEX_HOME 裡組態 hooks。",
+    "请求 {0} 个": "請求 {0} 個",
+    "请求压缩": "請求壓縮",
+    "请求失败": "請求失敗",
+    "请求已到达": "請求已到達",
+    "请求权限": "請求權限",
+    "请求标识：已关闭（扩展报告）": "請求標識：已關閉（擴充套件報告）",
+    "请求标识：已开启（扩展报告）": "請求標識：已開啟（擴充套件報告）",
+    "请求标识：扩展未提供状态": "請求標識：擴充套件未提供狀態",
+    "请求被拒": "請求被拒",
+    "请求频率受限": "請求頻率受限",
+    "请等待旁支本轮回复和工具执行结束后再保存": "請等待旁支本輪迴復和工具執行結束後再儲存",
+    "请等待本地聊天加载完成且任务结束后再回退。": "請等待本機聊天載入完成且任務結束後再回退。",
+    "请等待此聊天当前任务结束，再点击回退。": "請等待此聊天當前任務結束，再點選回退。",
+    "请输入有效版本号，例如 1.2.3。": "請輸入有效版本號，例如 1.2.3。",
+    "请输入本机目录的绝对路径": "請輸入本機目錄的絕對路徑",
+    "请输入至少 1000 tokens，例如 400K 或 1M。": "請輸入至少 1000 tokens，例如 400K 或 1M。",
+    "请返回目标会话后重新录音": "請返回目標會話後重新錄音",
+    "请选中识别结果手动复制": "請選中識別結果手動複製",
+    "请选择恢复记录的保存位置。": "請選擇恢復記錄的儲存位置。",
+    "读不到 Codex++ 通用配置（{0}），保存后切换供应商可能丢失这些设置。": "讀不到 Codex++ 全域組態（{0}），儲存後切換供應商可能丟失這些設定。",
+    "读不到 gh 当前账号": "讀不到 gh 當前帳號",
+    "读取 Codex 配置失败：{0}": "讀取 Codex 組態失敗：{0}",
+    "读取上下文配置失败，请稍后重新发送": "讀取上下文組態失敗，請稍後重新發送",
+    "读取中…": "讀取中…",
+    "读取主会话历史超时": "讀取主會話歷史超時",
+    "读取主题失败": "讀取主題失敗",
+    "读取会话列表失败：{0}": "讀取會話列表失敗：{0}",
+    "读取会话状态超时": "讀取會話狀態超時",
+    "读取会话索引修复报告失败": "讀取會話索引修復報告失敗",
+    "读取会话缓存超时": "讀取會話快取超時",
+    "读取供应商失败": "讀取供應商失敗",
+    "读取供应商的 /models，可一键填入上面的列表。": "讀取供應商的 /models，可一鍵填入上面的列表。",
+    "读取共享供应商失败": "讀取共享供應商失敗",
+    "读取图片失败，请重新选择": "讀取圖片失敗，請重新選擇",
+    "读取失败": "讀取失敗",
+    "读取失败。": "讀取失敗。",
+    "读取失败：{0}": "讀取失敗：{0}",
+    "读取失败：需要本机装好 gh 并登录。": "讀取失敗：需要本機裝好 gh 並登入。",
+    "读取文件失败": "讀取檔案失敗",
+    "读取文件失败，请重新选择。": "讀取檔案失敗，請重新選擇。",
+    "读取期间出现新任务，原对话保留。": "讀取期間出現新任務，原對話保留。",
+    "读取本地服务连接状态失败，请稍后重试": "讀取本機服務連線狀態失敗，請稍後重試",
+    "读取本地桌面设置失败，请重试。": "讀取本機桌面設定失敗，請重試。",
+    "读取模型目录失败。": "讀取模型目錄失敗。",
+    "读取皮肤失败": "讀取主題失敗",
+    "读取管理器数据：{0}": "讀取管理器資料：{0}",
+    "读取项目列表失败。": "讀取專案列表失敗。",
+    "调整壁纸在窗口内的垂直焦点位置（0% 顶部，50% 居中，100% 底部）。": "調整桌布在視窗內的垂直焦點位置（0% 頂部，50% 居中，100% 底部）。",
+    "调整壁纸在窗口内的水平焦点位置（0% 最左，50% 居中，100% 最右）。": "調整桌布在視窗內的水平焦點位置（0% 最左，50% 居中，100% 最右）。",
+    "调整顺序 {0}": "調整順序 {0}",
+    "调用 {0} 超时": "呼叫 {0} 超時",
+    "调用失败": "呼叫失敗",
+    "调用随包内置的 Tectonic 引擎本地编译 LaTeX/PDF，自动回退系统 TeX Live / MacTeX。": "呼叫隨包內建的 Tectonic 引擎本機編譯 LaTeX/PDF，自動回退系統 TeX Live / MacTeX。",
+    "账号": "帳號",
+    "账号与订阅": "帳號與訂閱",
+    "账号偏好控制": "帳號偏好控制",
+    "资源": "資源",
+    "赞助商推荐：支持 Codex++ 的服务": "贊助商推薦：支援 Codex++ 的服務",
+    "走 Realtime 后端的语音对话，需要官方登录。": "走 Realtime 後端的語音對話，需要官方登入。",
+    "超时 {0} 秒": "超時 {0} 秒",
+    "超时必须为正整数（秒）": "超時必須為正整數（秒）",
+    "超时（毫秒）": "超時（毫秒）",
+    "超时（秒）": "超時（秒）",
+    "超过 {0} 秒没有结束，已终止。Codex 里会按 hook 的 timeout 处理。": "超過 {0} 秒沒有結束，已終止。Codex 裡會按 hook 的 timeout 處理。",
+    "超高": "超高",
+    "越界操作交给审批助手判断，只在检测到风险时才问你。": "越界操作交給審批助手判斷，只在檢測到風險時才問你。",
+    "跟随主题": "跟隨主題",
+    "跟随全局（{0}）": "跟隨全域性（{0}）",
+    "跟随成员默认模型": "跟隨成員預設模型",
+    "跟随成员默认模型（{0}）": "跟隨成員預設模型（{0}）",
+    "跟随系统": "跟隨系統",
+    "跟随系统代理": "跟隨系統代理",
+    "跟随默认": "跟隨預設",
+    "跟随默认（{0}）": "跟隨預設（{0}）",
+    "跨会话交接后仍向审批助手传递根会话目标。": "跨會話交接後仍向審批助手傳遞根會話目標。",
+    "跨会话记忆：会话结束后提炼要点，下次带回来。": "跨會話記憶：會話結束後提煉要點，下次帶回來。",
+    "跨环境复制文件": "跨環境複製檔案",
+    "路径与本地服务配置不符": "路徑與本機服務組態不符",
+    "路由目标必须是已勾选的聚合成员，请先在成员供应商中勾选。": "路由目標必須是已勾選的聚合成員，請先在成員供應商中勾選。",
+    "路由规则「{0}」的优先级必须是大于等于 0 的整数。": "路由規則「{0}」的優先順序必須是大於等於 0 的整數。",
+    "路由规则「{0}」的目标供应商必须是聚合成员，请先将其勾选为成员。": "路由規則「{0}」的目標供應商必須是聚合成員，請先將其勾選為成員。",
+    "路由规则的模型匹配模式不能为空。": "路由規則的模型匹配模式不能為空。",
+    "路由规则（{0}）": "路由規則（{0}）",
+    "跳转到内容": "跳轉到內容",
+    "跳过宿主技能扫描": "跳過宿主技能掃描",
+    "跳过的目录：{0}": "跳過的目錄：{0}",
+    "转写已取消": "轉寫已取消",
+    "转写请求发送到 Base URL 下的 /audio/transcriptions，可改预设的地址和模型。": "轉寫請求傳送到 Base URL 下的 /audio/transcriptions，可改預設的地址和模型。",
+    "转写超时（秒）": "轉寫超時（秒）",
+    "轮换": "輪換",
+    "轮换：每个新会话从下一个成员开始；成员答不了时换下一个，每个成员再按自己的 Key 轮换。": "輪換：每個新會話從下一個成員開始；成員答不了時換下一個，每個成員再按自己的 Key 輪換。",
+    "轮次回退": "輪次回退",
+    "轮次回退已更新，请重启 Codex 后重试。": "輪次回退已更新，請重啟 Codex 後重試。",
+    "轮次回退（实验性）": "輪次回退（實驗性）",
+    "轻度": "輕度",
+    "辅助色": "輔助色",
+    "输入与发送": "輸入與傳送",
+    "输入工作目录的完整路径": "輸入工作目錄的完整路徑",
+    "输入新分组名": "輸入新分組名",
+    "输入新的主题名称": "輸入新的主題名稱",
+    "输入框 @ 提及文件/会话的新版实现。": "輸入框 @ 提及檔案/會話的新版實現。",
+    "输入框下方": "輸入框下方",
+    "输入框或会话已变化，请复制识别结果到目标输入框": "輸入框或會話已變化，請複製識別結果到目標輸入框",
+    "输入框或会话已变化，请返回目标会话后重录": "輸入框或會話已變化，請返回目標會話後重錄",
+    "输入框旁照片": "輸入框旁照片",
+    "输入触发 {0} 需要 items(query) 返回候选": "輸入觸發 {0} 需要 items(query) 返回候選",
+    "输入触发源 {0}{1} 用的是 Codex 自己的 / 或 @ 菜单，Codex++ 不接管，不会出现": "輸入觸發源 {0}{1} 用的是 Codex 自己的 / 或 @ 選單，Codex++ 不接管，不會出現",
+    "输出 token 回放": "輸出 token 回放",
+    "边线色": "邊線色",
+    "运行": "執行",
+    "运行中": "執行中",
+    "运行中…": "執行中…",
+    "运行中纠偏": "執行中糾偏",
+    "运行失败：{0}": "執行失敗：{0}",
+    "运行时不休眠": "執行時不休眠",
+    "运行时指标": "執行時指標",
+    "运行电脑操控时不弹出画中画监控浮窗。": "執行電腦操控時不彈出畫中畫監控浮窗。",
+    "运行，以后不再询问": "執行，以後不再詢問",
+    "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。": "近期上游拒絕了 WebSocket，目前處於 30 分鐘 HTTP 回退視窗。",
+    "返回": "返回",
+    "返回上一页": "返回上一頁",
+    "返回供应商列表": "返回供應商列表",
+    "返回拓展列表": "返回擴充套件列表",
+    "还可审批命令、回答提问、更改模型和权限。请仅授予可信设备。": "還可審批命令、回答提問、更改模型和權限。請僅授予可信裝置。",
+    "还没指定默认供应商": "還沒指定預設供應商",
+    "还没有 Key。": "還沒有 Key。",
+    "还没有供应商。加进来的供应商直连和聚合两种模式都能用；Claude 等其它 Agent 也能共用。": "還沒有供應商。加進來的供應商直連和聚合兩種模式都能用；Claude 等其它 Agent 也能共用。",
+    "还没有发布过拓展。": "還沒有釋出過擴充套件。",
+    "还没有发布过拓展。在管理工具「本地」里点拓展包的「…」→「发布到 GitHub」。": "還沒有釋出過擴充套件。在管理工具「本機」裡點擴充套件包的「…」→「釋出到 GitHub」。",
+    "还没有在 Codex 里用过的项目": "還沒有在 Codex 裡用過的專案",
+    "还没有导入 dsh 插件。在下面填 npm 包名、git 地址或本地目录。": "還沒有匯入 dsh 外掛。在下面填 npm 包名、git 地址或本機目錄。",
+    "还没有检查记录。": "還沒有檢查記錄。",
+    "还没有模型。": "還沒有模型。",
+    "还没有社区拓展。给仓库加上 codexpp-extension 标签即可出现在这里。": "還沒有社群擴充套件。給倉庫加上 codexpp-extension 標籤即可出現在這裡。",
+    "还没有记录。": "還沒有記錄。",
+    "还没有读取。": "還沒有讀取。",
+    "还没有连上 Codex 的 app-server": "還沒有連上 Codex 的 app-server",
+    "这一家需要 Codex++ 转发或转换协议，关掉 Codex++ 后无法直连": "這一家需要 Codex++ 轉發或轉換協議，關掉 Codex++ 後無法直連",
+    "这一项由 Codex 原生登录或拓展提供，在 Codex 里只能启停、排序和测试。": "這一項由 Codex 原生登入或擴充套件提供，在 Codex 裡只能啟停、排序和測試。",
+    "这个功能需要新版 Codex++ 管理工具在运行": "這個功能需要新版 Codex++ 管理工具在執行",
+    "这个拓展加载后，这里会显示它自己的设置界面。": "這個擴充套件載入後，這裡會顯示它自己的設定介面。",
+    "这个拓展没有提供 README。": "這個擴充套件沒有提供 README。",
+    "这个拓展没有提供 README。在拓展包目录里放一个 README.md，就会显示在这里。": "這個擴充套件沒有提供 README。在擴充套件包目錄裡放一個 README.md，就會顯示在這裡。",
+    "这个拓展没有更多说明。": "這個擴充套件沒有更多說明。",
+    "这个文件里还没有 hook。点「新建 hook」从模板开始。": "這個檔案裡還沒有 hook。點「新建 hook」從模板開始。",
+    "这个版本已发布，请换一个版本号。": "這個版本已釋出，請換一個版本號。",
+    "这个项目没有在 Codex 里被信任，项目层 hooks.json 不会加载。在 Codex 里打开该项目并选择信任后才生效。": "這個專案沒有在 Codex 裡被信任，專案層 hooks.json 不會載入。在 Codex 裡開啟該專案並選擇信任後才生效。",
+    "这个项目还没被 Codex 信任，hooks 不会加载。": "這個專案還沒被 Codex 信任，hooks 不會載入。",
+    "这些高级项和订阅登录在 Codex++ 管理器里设置。": "這些高階項和訂閱登入在 Codex++ 管理器裡設定。",
+    "这些高级项在 Codex++ 管理器里编辑。": "這些高階項在 Codex++ 管理器裡編輯。",
+    "这会清空该联系人当前关联的 Codex 会话上下文，下次发消息将开启新会话。": "這會清空該聯絡人當前關聯的 Codex 會話上下文，下次發訊息將開啟新會話。",
+    "这台设备": "這臺裝置",
+    "这将关闭尚未创建成功的会话，无法撤销。": "這將關閉尚未建立成功的會話，無法撤銷。",
+    "这将永久删除远端任务及其子任务，无法撤销。": "這將永久刪除遠端任務及其子任務，無法撤銷。",
+    "这是 Codex++ 本地服务接管 Codex 时生成的条目，由本地服务维护，这里只能切换。": "這是 Codex++ 本機服務接管 Codex 時生成的條目，由本機服務維護，這裡只能切換。",
+    "这是高风险开关。": "這是高風險開關。",
+    "这条 hook 和同组的其他 hook 共用 matcher，改了 matcher 会把它拆成单独一组。": "這條 hook 和同組的其他 hook 共用 matcher，改了 matcher 會把它拆成單獨一組。",
+    "这条旁支没有创建时的主历史副本，请开启功能后新建旁支": "這條旁支沒有建立時的主歷史副本，請開啟功能後新建旁支",
+    "这条旁支缺少主会话信息，无法保存": "這條旁支缺少主會話資訊，無法儲存",
+    "这条旧旁支创建后主历史已有变化，无法准确恢复原分叉位置；原旁支未改动": "這條舊旁支建立後主歷史已有變化，無法準確恢復原分叉位置；原旁支未改動",
+    "这条消息尚无可定位的会话或消息编号": "這條訊息尚無可定位的會話或訊息編號",
+    "这种账号要在 Codex++ 管理器里登录（验证码或选登录方式），登录后加进这一家。": "這種帳號要在 Codex++ 管理器裡登入（驗證碼或選登入方式），登入後加進這一家。",
+    "这里列出 GitHub 上打了 codexpp-extension 标签的拓展包仓库。作者可以在新版本里加入任意代码，只安装你信任的作者的拓展。安装时锁定到作者发布的版本，并在安装前列出它要的权限。": "這裡列出 GitHub 上打了 codexpp-extension 標籤的擴充套件包倉庫。作者可以在新版本里加入任意程式碼，只安裝你信任的作者的擴充套件。安裝時鎖定到作者釋出的版本，並在安裝前列出它要的權限。",
+    "这里没有 Codex 自己的供应商：其他 Agent 的供应商已隐藏，「+ 新建」菜单里可以显示。": "這裡沒有 Codex 自己的供應商：其他 Agent 的供應商已隱藏，「+ 新建」選單裡可以顯示。",
+    "这里还没有主题。": "這裡還沒有主題。",
+    "进入「{6}」：{7}": "進入「{6}」：{7}",
+    "进行中": "進行中",
+    "进行中 {1}": "進行中 {1}",
+    "远程压缩 v2": "遠端壓縮 v2",
+    "远程控制": "遠端控制",
+    "远程控制关闭时，仅在此项开启后，已扫码绑定的微信用户仍可进入桌面会话、发消息和处理审批。不会开启网页访问。": "遠端控制關閉時，僅在此項開啟後，已掃碼繫結的微信使用者仍可進入桌面會話、發訊息和處理審批。不會開啟網頁存取。",
+    "远程控制已开": "遠端控制已開",
+    "远程控制操作失败": "遠端控制操作失敗",
+    "远程控制未开": "遠端控制未開",
+    "远程插件": "遠端外掛",
+    "远程操作在这台电脑上执行。桌面未连接时，可用的会话由后台进程处理。": "遠端操作在這臺電腦上執行。桌面未連線時，可用的會話由後臺程序處理。",
+    "远端任务及子任务已永久删除，无法撤销": "遠端任務及子任務已永久刪除，無法撤銷",
+    "远端删除结果未确认，未进行本地回退；请先刷新远端状态再决定是否重试": "遠端刪除結果未確認，未進行本機回退；請先重新整理遠端狀態再決定是否重試",
+    "连不上": "連不上",
+    "连接": "連線",
+    "连接器": "聯結器",
+    "连接器 {0} 已登录。{1} 也要登录。": "聯結器 {0} 已登入。{1} 也要登入。",
+    "连接器 {0} 已登录，新开聊天后可用。": "聯結器 {0} 已登入，新開聊天后可用。",
+    "连接器 {0} 的登录没有完成{1}": "聯結器 {0} 的登入沒有完成{1}",
+    "连接器 {0} 的登录没能开始：{1}": "聯結器 {0} 的登入沒能開始：{1}",
+    "连接器工具返回结果直接透传给模型，减少二次包装。": "聯結器工具返回結果直接透傳給模型，減少二次包裝。",
+    "连接器目录使用指令": "聯結器目錄使用指令",
+    "连接器结果透传": "聯結器結果透傳",
+    "连接器资源提前发现": "聯結器資源提前發現",
+    "连接手机": "連線手機",
+    "连接断开时不再限制重试次数。": "連線斷開時不再限制重試次數。",
+    "连接正常 · {0} 条建议": "連線正常 · {0} 條建議",
+    "连接配置已变化，请重新发送消息": "連線組態已變化，請重新發送訊息",
+    "连续出错": "連續出錯",
+    "连续出错 · {0} 后恢复": "連續出錯 · {0} 後恢復",
+    "退出后脚本": "退出後腳本",
+    "退出后脚本 {0}：每次 Codex 退出后在本机运行，可读写本机文件、访问网络": "退出後腳本 {0}：每次 Codex 退出後在本機執行，可讀寫本機檔案、存取網路",
+    "退出码 2 拦截这次工具调用，stderr 会作为原因告诉模型。": "退出碼 2 攔截這次工具呼叫，stderr 會作為原因告訴模型。",
+    "退出码 2：Codex 会让 agent 继续这一轮，hook 每次都返回 2 就会死循环。": "退出碼 2：Codex 會讓 agent 繼續這一輪，hook 每次都返回 2 就會死迴圈。",
+    "退出码 2：会拦截这次工具调用，模型看到的原因：{0}": "退出碼 2：會攔截這次工具呼叫，模型看到的原因：{0}",
+    "退出码 2：阻止这一步，原因取 stderr：{0}": "退出碼 2：阻止這一步，原因取 stderr：{0}",
+    "退出码 {0}": "退出碼 {0}",
+    "退出码 {0}：Codex 会把它记为 hook 出错，不拦截。": "退出碼 {0}：Codex 會把它記為 hook 出錯，不攔截。",
+    "选「虚拟账号」可以用 API Key 解锁 ChatGPT 专属入口。": "選「虛擬帳號」可以用 API Key 解鎖 ChatGPT 專屬入口。",
+    "选好权限后生成一次性配对码（5 分钟内有效），用手机相机扫码打开，确认后即配对完成。": "選好權限後生成一次性配對碼（5 分鐘內有效），用手機相機掃碼開啟，確認後即配對完成。",
+    "选择 hooks 文件": "選擇 hooks 檔案",
+    "选择 {0}{1}": "選擇 {0}{1}",
+    "选择其他文件夹…": "選擇其他資料夾…",
+    "选择左侧的供应商，或新建一个。": "選擇左側的供應商，或新建一個。",
+    "选择文件": "選擇檔案",
+    "选择照片": "選擇照片",
+    "选择项目": "選擇專案",
+    "选择项目 ·": "選擇專案 ·",
+    "选择默认模型": "選擇預設模型",
+    "逐模型推理参数": "逐模型推理引數",
+    "通用": "全域",
+    "通知主进程重载内置插件": "通知主程序過載內建外掛",
+    "通知消息省略图片等大字段。": "通知訊息省略圖片等大欄位。",
+    "通知里不带媒体": "通知裡不帶媒體",
+    "通过原生桌面操控服务操作本机应用窗口，也是 Record & Replay 与 Messages 的前置能力。": "通過原生桌面操控服務操作本機應用程式視窗，也是 Record & Replay 與 Messages 的前置能力。",
+    "通过：退出码 0。": "通過：退出碼 0。",
+    "速度优先": "速度優先",
+    "速度优先：最近响应最快的先试；还没测过的先试一次，之后按实测速度排。": "速度優先：最近響應最快的先試；還沒測過的先試一次，之後按實測速度排。",
+    "部分 macOS 插件（Record &amp; Replay、Computer History、Computer Use、Messages）依赖系统隐私授权（屏幕录制 / 辅助功能）；解锁前置开关后请重新加载页面，让主进程把对应插件物化进当前 Codex 目录。": "部分 macOS 外掛（Record &amp; Replay、Computer History、Computer Use、Messages）依賴系統隱私授權（螢幕錄製 / 輔助功能）；解鎖前置開關後請重新載入頁面，讓主程序把對應外掛物化進當前 Codex 目錄。",
+    "部分兼容": "部分相容",
+    "部分完成": "部分完成",
+    "部分操作无法撤销，原对话保留。": "部分操作無法撤銷，原對話保留。",
+    "配套拓展「{0}」：{1}。{2}{3}": "配套擴充套件「{0}」：{1}。{2}{3}",
+    "配套拓展包已停用。": "配套擴充套件包已停用。",
+    "配套拓展包未生成，点「重新分析」重试。": "配套擴充套件包未生成，點「重新分析」重試。",
+    "配对码": "配對碼",
+    "配对码 5 分钟内有效。请用手机扫码，核对设备名后确认。": "配對碼 5 分鐘內有效。請用手機掃碼，核對裝置名後確認。",
+    "配置": "組態",
+    "配置不完整": "組態不完整",
+    "配置已生效": "組態已生效",
+    "配置已禁用": "組態已停用",
+    "配置必须是 JSON 对象": "組態必須是 JSON 物件",
+    "配置文件": "組態檔案",
+    "配置无法读取": "組態無法讀取",
+    "配置无法验证": "組態無法驗證",
+    "配置机器人": "組態機器人",
+    "配置格式无效": "組態格式無效",
+    "配置缺失": "組態缺失",
+    "配置被改动": "組態被改動",
+    "配置键不合法": "組態鍵不合法",
+    "配置项已改变": "組態項已改變",
+    "配置项缺失": "組態項缺失",
+    "采集运行时性能指标。": "採集執行時效能指標。",
+    "重启 Codex": "重啟 Codex",
+    "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。": "重啟後仍優先使用同一成員。上次回答後 24 小時過期，臨時替代最多 10 分鐘。僅在本機儲存工作階段摘要識別碼、群組和成員資訊，不儲存金鑰。",
+    "重命名": "重新命名",
+    "重命名主题": "重新命名主題",
+    "重复注入后没有重载用户脚本：{0} 没有登记清理函数（或登记的是异步清理函数），重载会刷新整个页面；用户脚本留在上一代内核上，重启 Codex 后恢复": "重複注入後沒有過載使用者指令碼：{0} 沒有登記清理函式（或登記的是非同步清理函式），過載會重新整理整個頁面；使用者指令碼留在上一代核心上，重啟 Codex 後恢復",
+    "重复注入后重载用户脚本失败：{0}": "重複注入後重載使用者指令碼失敗：{0}",
+    "重录": "重錄",
+    "重新上架": "重新上架",
+    "重新分析": "重新分析",
+    "重新加入 Plus": "重新加入 Plus",
+    "重新加载 Codex 页面": "重新載入 Codex 頁面",
+    "重新加载 Codex 页面后生效": "重新載入 Codex 頁面後生效",
+    "重新安装": "重新安裝",
+    "重新导入 skill": "重新匯入 skill",
+    "重新显示所有被隐藏的侧栏项目。": "重新顯示所有被隱藏的側欄專案。",
+    "重新检查": "重新檢查",
+    "重新生成": "重新生成",
+    "重新登录": "重新登入",
+    "重新读取": "重新讀取",
+    "重置": "重置",
+    "重置 Key 状态": "重置 Key 狀態",
+    "重置「{0}」的联系人会话？": "重置「{0}」的聯絡人會話？",
+    "重置会话": "重置會話",
+    "重置联系人会话": "重置聯絡人會話",
+    "重置调节": "重置調節",
+    "重装": "重灌",
+    "重试": "重試",
+    "重试转写": "重試轉寫",
+    "重试间隔（秒）": "重試間隔（秒）",
+    "重试间隔（秒），0 表示立刻重试": "重試間隔（秒），0 表示立刻重試",
+    "鉴权追问": "鑑權追問",
+    "钉钉": "釘釘",
+    "钉钉与飞书通知": "釘釘與飛書通知",
+    "钩子": "鉤子",
+    "钩子 {0}": "鉤子 {0}",
+    "钩子编辑器": "鉤子編輯器",
+    "钩子需在 Codex 的 Hooks 设置里信任「Codex++ 拓展钩子」；插件在常驻进程里运行，内存状态跨事件保留。": "鉤子需在 Codex 的 Hooks 設定裡信任「Codex++ 擴充套件鉤子」；外掛在常駐程序裡執行，記憶體狀態跨事件保留。",
+    "锁定提交": "鎖定提交",
+    "错误原因待确认": "錯誤原因待確認",
+    "长上下文压缩不阻塞下一轮，边压边跑。": "長上下文壓縮不阻塞下一輪，邊壓邊跑。",
+    "闲置超过指定天后自动归档本地会话（0 表示关闭自动归档）。": "閒置超過指定天后自動歸檔本機會話（0 表示關閉自動歸檔）。",
+    "间隔": "間隔",
+    "阅读辅助模式（Learning Mode）": "閱讀輔助模式（Learning Mode）",
+    "限制 Code mode 宿主返回的单次输出体积，避免撑爆上下文。": "限制 Code mode 宿主返回的單次輸出體積，避免撐爆上下文。",
+    "限制整段会话轨迹的预算。": "限制整段會話軌跡的預算。",
+    "除完成和已取消以外的全部任务": "除完成和已取消以外的全部任務",
+    "隐藏": "隱藏",
+    "隐藏其他 Agent 的供应商": "隱藏其他 Agent 的供應商",
+    "隐藏（never）": "隱藏（never）",
+    "需 Codex++": "需 Codex++",
+    "需在「Statsig 开关」开启 Toys 彩蛋套件（1485025891）后生效。": "需在「Statsig 開關」開啟 Toys 彩蛋套件（1485025891）後生效。",
+    "需要 Codex++ {0}，当前版本不兼容": "需要 Codex++ {0}，當前版本不相容",
+    "需要拓展 API v{0}，请先更新 Codex++": "需要擴充套件 API v{0}，請先更新 Codex++",
+    "需要更新 Codex++": "需要更新 Codex++",
+    "需要重新登录时在会话里直接追问。": "需要重新登入時在會話裡直接追問。",
+    "需要重置的联系人 ID": "需要重置的聯絡人 ID",
+    "需重启": "需重啟",
+    "非 Plan 模式下也能主动向你提问。": "非 Plan 模式下也能主動向你提問。",
+    "非 Plan 模式允许主动提问": "非 Plan 模式允許主動提問",
+    "非官方登录时保留本地项目": "非官方登入時保留本機專案",
+    "面板": "面板",
+    "面板色": "面板色",
+    "页面": "頁面",
+    "页面最早期脚本": "頁面最早期指令碼",
+    "页面最早期脚本 {0}：在 Codex 自己的脚本之前运行": "頁面最早期指令碼 {0}：在 Codex 自己的指令碼之前執行",
+    "页面查询过的其他开关": "頁面查詢過的其他開關",
+    "页面脚本": "頁面指令碼",
+    "顶层必须是 JSON 对象": "頂層必須是 JSON 物件",
+    "顶替内置拓展 {0}：对应的内置功能停用，由它接管": "頂替內建擴充套件 {0}：對應的內建功能停用，由它接管",
+    "顶替的内置拓展": "頂替的內建擴充套件",
+    "顶替管理器页面：{0}": "頂替管理器頁面：{0}",
+    "顶部工具栏": "頂部工具欄",
+    "顶部工具栏使用精简模式，当前位置不可用时回到侧栏。": "頂部工具欄使用精簡模式，當前位置不可用時回到側欄。",
+    "项目": "專案",
+    "项目 · {0}{1}{2}": "專案 · {0}{1}{2}",
+    "项目分组": "專案分組",
+    "项目列表": "專案列表",
+    "项目前缀": "專案字首",
+    "项目按钮文字": "專案按鈕文字",
+    "预测保留父会话工具": "預測保留父會話工具",
+    "预览图": "預覽圖",
+    "额度优先": "額度優先",
+    "额度优先：订阅账号里剩余额度最多的先试；没有额度数据的排在后面，额度用完的排最后。": "額度優先：訂閱帳號裡剩餘額度最多的先試；沒有額度資料的排在後面，額度用完的排最後。",
+    "额度位置": "額度位置",
+    "额度刷新间隔": "額度重新整理間隔",
+    "额度历史": "額度歷史",
+    "额度待刷新": "額度待重新整理",
+    "额度暂不可用 · 刷新": "額度暫不可用 · 重新整理",
+    "额度耗尽": "額度耗盡",
+    "额度耗尽 · {0} 后恢复": "額度耗盡 · {0} 後恢復",
+    "飞书": "飛書",
+    "高": "高",
+    "高亮色": "高亮色",
+    "高风险": "高風險",
+    "麦克风权限被拒绝，请在系统设置中允许 Codex 使用麦克风后重录": "麥克風權限被拒絕，請在系統設定中允許 Codex 使用麥克風後重錄",
+    "默认": "預設",
+    "默认 600": "預設 600",
+    "默认{0}{1}": "預設{0}{1}",
+    "默认供应商": "預設供應商",
+    "默认供应商：未指定模型时走这一家": "預設供應商：未指定模型時走這一家",
+    "默认保留最近 60 天（含今天），可设为 1–365 天。超期或空间不足时，会清理较早的明细，但仍可查看每日 Token 汇总。延长天数不会自动恢复已清理的明细。普通工具列表和搜索最多覆盖最近 7 天；Skill 和 MCP 的时间轴与用量明细一起保留。": "預設保留最近 60 天（含今天），可設為 1–365 天。超期或空間不足時，會清理較早的明細，但仍可檢視每日 Token 彙總。延長天數不會自動恢復已清理的明細。普通工具列表和搜尋最多覆蓋最近 7 天；Skill 和 MCP 的時間軸與用量明細一起保留。",
+    "默认成员的模型以裸名发布，其他成员带 cpx- 前缀。本模式不使用轮转策略或通配符路由。": "預設成員的模型以裸名釋出，其他成員帶 cpx- 字首。本模式不使用輪轉策略或萬用字元路由。",
+    "默认模型": "預設模型",
+    "默认模式可主动提问": "預設模式可主動提問",
+    "默认顺序": "預設順序",
+    "默认（随模型）": "預設（隨模型）",
+    "默认：{0}": "預設：{0}",
+    "（stderr 为空）": "（stderr 為空）",
+    "（已开）": "（已開）",
+    "（已满足）": "（已滿足）",
+    "（扩展版本未登记）": "（擴充套件版本未登記）",
+    "（无）": "（無）",
+    "（未创建）": "（未建立）",
+    "（未受信任）": "（未受信任）",
+    "（未开：{0}）": "（未開：{0}）",
+    "（没有说明）": "（沒有說明）",
+    "（没有输出）": "（沒有輸出）",
+    "（空）": "（空）",
+    "（缺 {0} 项）": "（缺 {0} 項）",
+    "（默认供应商）": "（預設供應商）",
+    "），无需联网下载；很多套件在 API Key 模式下仅被 Statsig 门控隐藏。点「解锁前置开关」会自动配置对应 Statsig 开关与": "），無需聯網下載；很多套件在 API Key 模式下僅被 Statsig 門控隱藏。點「解鎖前置開關」會自動組態對應 Statsig 開關與",
+    "，信任了 {0} 条 hook": "，信任了 {0} 條 hook",
+    "，可从聊天列表打开": "，可從聊天列表開啟",
+    "，当前使用": "，當前使用",
+    "，搬迁了 {0} 条开关记录": "，搬遷了 {0} 條開關記錄",
+    "，通过原生桥接即时同步到所有窗口，无需修改安装包）。": "，通過原生橋接即時同步到所有視窗，無需修改安裝包）。",
+    "，重启 Codex 后生效。": "，重啟 Codex 後生效。",
+    "：界面、命令、模型工具、钩子、网关与后台都能由拓展接管，在对话里说一句就能造一个。": "：介面、命令、模型工具、鉤子、閘道器與後臺都能由擴充套件接管，在對話裡說一句就能造一個。",
+    "；": "；",
+    "；刘海切换": "；劉海切換",
+    "；刘海语音": "；劉海語音",
+    "；同一个对话固定用一个，它答不了才换。": "；同一個對話固定用一個，它答不了才換。",
+    "；恢复原值也失败了：{0}": "；恢復原值也失敗了：{0}"
+  };
+  const codexPlusInjectTwTemplates = {
+    "$ {0}\n\n以 ! 开头的消息会在当前会话的工作目录里直接运行：不经沙箱，以你的身份拥有完整权限。命令和输出会加入会话上下文。": "$ {0}\n\n以 ! 開頭的訊息會在當前會話的工作目錄裡直接執行：不經沙箱，以你的身份擁有完整權限。命令和輸出會加入會話上下文。",
+    "/{0} 现在不可用": "/{0} 現在不可用",
+    "Codex setting-storage 接口不可用 ({0})": "Codex setting-storage 介面不可用 ({0})",
+    "Codex 启动参数：{0}": "Codex 啟動引數：{0}",
+    "Codex 宿主服务不可用 ({0})": "Codex 宿主服務不可用 ({0})",
+    "Codex 宿主服务不支持状态方法 {0}": "Codex 宿主服務不支援狀態方法 {0}",
+    "Codex 将看到 {0} 个 cpx- 前缀模型；还没指定默认成员，不带前缀的请求会报错。": "Codex 將看到 {0} 個 cpx- 字首模型；還沒指定預設成員，不帶字首的請求會報錯。",
+    "Codex 将看到 {0} 个裸名模型（来自 {1}）+ {2} 个 cpx- 前缀模型。": "Codex 將看到 {0} 個裸名模型（來自 {1}）+ {2} 個 cpx- 字首模型。",
+    "Codex 将看到 {0} 的官方模型目录（裸名）+ {1} 个 cpx- 前缀模型。": "Codex 將看到 {0} 的官方模型目錄（裸名）+ {1} 個 cpx- 字首模型。",
+    "Codex 开始用「{0}」。": "Codex 開始用「{0}」。",
+    "Codex 状态 API 不可用 ({0})": "Codex 狀態 API 不可用 ({0})",
+    "Codex 读不了写入后的配置：{0}": "Codex 讀不了寫入後的組態：{0}",
+    "Codex 钩子": "Codex 鉤子",
+    "Codex 钩子 {0}（匹配 {1}）：可拦截或改写工具调用": "Codex 鉤子 {0}（匹配 {1}）：可攔截或改寫工具呼叫",
+    "Codex 钩子 {0}：可拦截或改写工具调用": "Codex 鉤子 {0}：可攔截或改寫工具呼叫",
+    "Codex 钩子配置未能同步：{0}": "Codex 鉤子組態未能同步：{0}",
+    "Codex++ 多开 · {0}": "Codex++ 多重啟動 · {0}",
+    "Codex++ 官方拓展，安装的是审核过的版本。": "Codex++ 官方擴充套件，安裝的是稽核過的版本。",
+    "Codex++ 用户层 hooks.json 里有 {0} 条 hook，但当前 app-server 一条都看不到。": "Codex++ 使用者層 hooks.json 裡有 {0} 條 hook，但當前 app-server 一條都看不到。",
+    "Codex++ 用户层 hooks.json 里有 {0} 条 hook，但当前 app-server 一条都看不到（app-server 没有读到这份用户层文件）。": "Codex++ 使用者層 hooks.json 裡有 {0} 條 hook，但當前 app-server 一條都看不到（app-server 沒有讀到這份使用者層檔案）。",
+    "GitHub 账号 {0} 发布的拓展": "GitHub 帳號 {0} 釋出的擴充套件",
+    "JSON 决定：{0}{1}": "JSON 決定：{0}{1}",
+    "Key 额度剩余 {0}": "Key 額度剩餘 {0}",
+    "Key 额度剩余 {0} / {1}": "Key 額度剩餘 {0} / {1}",
+    "MCP 服务器 {0}：写进 Codex 配置，由 Codex 在本机启动它指定的命令": "MCP 伺服器 {0}：寫進 Codex 組態，由 Codex 在本機啟動它指定的命令",
+    "Skills：{0}（同步进 Codex 的技能目录）": "Skills：{0}（同步進 Codex 的技能目錄）",
+    "UI 配置刷新{0}{1}": "UI 組態重新整理{0}{1}",
+    "UI 配置刷新失败：{0}": "UI 組態重新整理失敗：{0}",
+    "dsh 前端插件 require 了 {0}，Codex++ 只提供 React 与 ReactDOM": "dsh 前端外掛 require 了 {0}，Codex++ 只提供 React 與 ReactDOM",
+    "dsh 插件 {0}：插件代码在本机常驻进程里运行": "dsh 外掛 {0}：外掛程式碼在本機常駐程序裡執行",
+    "factory {0} 的 inject 出错：{1}": "factory {0} 的 inject 出錯：{1}",
+    "features.{0} 已写入，但当前版本不接受这个开关（仍为{1}）。": "features.{0} 已寫入，但當前版本不接受這個開關（仍為{1}）。",
+    "hooks.{0} 必须是数组": "hooks.{0} 必須是陣列",
+    "matcher 不是合法的正则：{0}": "matcher 不是合法的正則：{0}",
+    "ready 监听器出错：{0}": "ready 監聽器出錯：{0}",
+    "rpc 回包处理失败，已原样转发：{0}": "rpc 回包處理失敗，已原樣轉發：{0}",
+    "rpc 回包投递失败：{0}": "rpc 回包投遞失敗：{0}",
+    "rpc 帧发送失败：{0}": "rpc 幀傳送失敗：{0}",
+    "rpc 拓展中间件持续超时，接下来 {0} 秒跳过拓展拦截、原样放行": "rpc 擴充套件中介軟體持續超時，接下來 {0} 秒跳過擴充套件攔截、原樣放行",
+    "rpc 拦截失败，已原样发出：{0}": "rpc 攔截失敗，已原樣發出：{0}",
+    "rpc 改写后的帧发送失败，已改发原帧：{0}": "rpc 改寫後的幀傳送失敗，已改發原幀：{0}",
+    "setLocale({0}) 不生效：界面语言跟随 Codex 的设置": "setLocale({0}) 不生效：介面語言跟隨 Codex 的設定",
+    "{0}\n适用于使用此供应商模型的会话。留空恢复供应商或模型的默认窗口。": "{0}\n適用於使用此供應商模型的會話。留空恢復供應商或模型的預設視窗。",
+    "{0} / {1} 项": "{0} / {1} 項",
+    "{0} · 作者未发布版本，将安装默认分支的提交 {1}": "{0} · 作者未釋出版本，將安裝預設分支的提交 {1}",
+    "{0} · 版本 {1}，锁定提交 {2}": "{0} · 版本 {1}，鎖定提交 {2}",
+    "{0} · 退出码 {1} · {2} ms{3}": "{0} · 退出碼 {1} · {2} ms{3}",
+    "{0} 个": "{0} 個",
+    "{0} 个 Codex 对话": "{0} 個 Codex 對話",
+    "{0} 个 Codex 对话正在跑": "{0} 個 Codex 對話正在跑",
+    "{0} 个 Key": "{0} 個 Key",
+    "{0} 个 Key · {1} 个冷却中": "{0} 個 Key · {1} 個冷卻中",
+    "{0} 个 Key · {1} 个已停用": "{0} 個 Key · {1} 個已停用",
+    "{0} 个 Key · {1} 个已停用 · {2} 个冷却中": "{0} 個 Key · {1} 個已停用 · {2} 個冷卻中",
+    "{0} 个 skill": "{0} 個 skill",
+    "{0} 个{1}": "{0} 個{1}",
+    "{0} 个原生连接端点未通过检测": "{0} 個原生連線端點未通過檢測",
+    "{0} 个工具": "{0} 個工具",
+    "{0} 个成员": "{0} 個成員",
+    "{0} 个文件": "{0} 個檔案",
+    "{0} 个模型": "{0} 個模型",
+    "{0} 个账号": "{0} 個帳號",
+    "{0} 依赖 {1}，Codex 里没有这些前端服务，不加载": "{0} 依賴 {1}，Codex 裡沒有這些前端服務，不載入",
+    "{0} 分钟": "{0} 分鐘",
+    "{0} 分钟前": "{0} 分鐘前",
+    "{0} 刚用过": "{0} 剛用過",
+    "{0} 剩 {1}": "{0} 剩 {1}",
+    "{0} 剩余 {1}": "{0} 剩餘 {1}",
+    "{0} 副本": "{0} 副本",
+    "{0} 天": "{0} 天",
+    "{0} 天前": "{0} 天前",
+    "{0} 小时": "{0} 小時",
+    "{0} 小时前": "{0} 小時前",
+    "{0} 已安装并启用": "{0} 已安裝並啟用",
+    "{0} 已安装，尚未启用": "{0} 已安裝，尚未啟用",
+    "{0} 已打开的对话下一条请求就用新的共享供应商。": "{0} 已開啟的對話下一條請求就用新的共享供應商。",
+    "{0} 已用 {1}%，达到 {2}% 上限": "{0} 已用 {1}%，達到 {2}% 上限",
+    "{0} 开关": "{0} 開關",
+    "{0} 排在第一个。": "{0} 排在第一個。",
+    "{0} 新对话立即生效，已打开的对话在下一次发送时切换。": "{0} 新對話立即生效，已開啟的對話在下一次傳送時切換。",
+    "{0} 有未保存的修改。": "{0} 有未儲存的修改。",
+    "{0} 机器人签名密钥": "{0} 機器人簽名金鑰",
+    "{0} 条": "{0} 條",
+    "{0} 次下载": "{0} 次下載",
+    "{0} 没有导出 apply": "{0} 沒有匯出 apply",
+    "{0} 浏览器可用": "{0} 瀏覽器可用",
+    "{0} 的 Key {1} {2}{3}，换下一个。": "{0} 的 Key {1} {2}{3}，換下一個。",
+    "{0} 的 Key {1} {2}{3}，错误交回给 {4}。": "{0} 的 Key {1} {2}{3}，錯誤交回給 {4}。",
+    "{0} 的 apply 出错：{1}": "{0} 的 apply 出錯：{1}",
+    "{0} 的更多操作": "{0} 的更多操作",
+    "{0} 的设置": "{0} 的設定",
+    "{0} 秒": "{0} 秒",
+    "{0} 覆盖方式": "{0} 覆蓋方式",
+    "{0} 请求 {1}，交给模型组「{2}」：{3}": "{0} 請求 {1}，交給模型組「{2}」：{3}",
+    "{0} 请求 {1}，转发到 {2}": "{0} 請求 {1}，轉發到 {2}",
+    "{0} 调用失败": "{0} 呼叫失敗",
+    "{0} 项不兼容": "{0} 項不相容",
+    "{0}.{1} 调用失败": "{0}.{1} 呼叫失敗",
+    "{0}。已恢复原值。": "{0}。已恢復原值。",
+    "{0}分组": "{0}分組",
+    "{0}并启用": "{0}並啟用",
+    "{0}确定要强制打开吗？": "{0}確定要強制開啟嗎？",
+    "{0}（{1}）回答，用时 {2}。": "{0}（{1}）回答，用時 {2}。",
+    "{0}（不是成员）": "{0}（不是成員）",
+    "{0}（暂不启用）": "{0}（暫不啟用）",
+    "{0}（请先在共享供应商里添加可用的供应商，或在 Codex++「Agent 接入」里调整默认模型）": "{0}（請先在共享供應商裡新增可用的供應商，或在 Codex++「Agent 接入」裡調整預設模型）",
+    "{0}，但有更高优先级的配置覆盖了它。": "{0}，但有更高優先順序的組態覆蓋了它。",
+    "{0}：{1}\n删除后点「保存」才写入文件。": "{0}：{1}\n刪除後點「儲存」才寫入檔案。",
+    "{10}进入": "{10}進入",
+    "{1} 家仅支持{2}模式": "{1} 家僅支援{2}模式",
+    "{1} 的设置": "{1} 的設定",
+    "{20}创建": "{20}建立",
+    "{2} 预览图": "{2} 預覽圖",
+    "{2}，发送后自动跟进状态": "{2}，傳送後自動跟進狀態",
+    "· {0} 秒后": "· {0} 秒後",
+    "· 短暂等待 {0} · 需核查 {1}": "· 短暫等待 {0} · 需核查 {1}",
+    "● 录音 {0}:{1}": "● 錄音 {0}:{1}",
+    "「{0}」在 config.toml / auth.json 里的地址或 Key 和保存的不一致，可能是你或别的工具手动改过。要怎么处理？": "「{0}」在 config.toml / auth.json 裡的地址或 Key 和儲存的不一致，可能是你或別的工具手動改過。要怎麼處理？",
+    "「{1}」里没有任务": "「{1}」裡沒有任務",
+    "「{2}」的权重": "「{2}」的權重",
+    "【Codex 回退执行请求 {0}】": "【Codex 回退執行請求 {0}】",
+    "上下文感知建议保存失败：{0}": "上下文感知建議儲存失敗：{0}",
+    "上游有 {0} 个模型：{1}{2}": "上游有 {0} 個模型：{1}{2}",
+    "不加": "不加",
+    "不发送{0}": "不傳送{0}",
+    "不支持的定时任务操作：{0}": "不支援的定時任務操作：{0}",
+    "不是有效 JSON：{0}": "不是有效 JSON：{0}",
+    "不能大于 {0}": "不能大於 {0}",
+    "不能小于 {0}": "不能小於 {0}",
+    "为「{0}」填入新的 Key，替换掉打码显示的这一把。": "為「{0}」填入新的 Key，替換掉打碼顯示的這一把。",
+    "主题 {0} 需要 variables 或 css": "主題 {0} 需要 variables 或 css",
+    "了解更多{6}": "瞭解更多{6}",
+    "事件转成 Codex 钩子 {0}": "事件轉成 Codex 鉤子 {0}",
+    "从「{0}」删除这把 Key？": "從「{0}」刪除這把 Key？",
+    "从「{0}」移除账号「{1}」。": "從「{0}」移除帳號「{1}」。",
+    "仓库名": "倉庫名",
+    "代码审查、图像、资料库等入口已解锁，模型仍走所选供应商。{0}": "程式碼審查、影像、資料庫等入口已解鎖，模型仍走所選供應商。{0}",
+    "价格（每百万 token）：输入 ${0} · 输出 ${1}（models.dev）": "價格（每百萬 token）：輸入 ${0} · 輸出 ${1}（models.dev）",
+    "任务完成、出错或等待审批时，向选定的群发送状态和会话短编号。启用局域网访问后，可从通知打开会话处理审批。{0}": "任務完成、出錯或等待審批時，向選定的群傳送狀態和會話短編號。啟用區域網存取後，可從通知開啟會話處理審批。{0}",
+    "会话 {0}": "會話 {0}",
+    "会话服务没有方法 {0}": "會話服務沒有方法 {0}",
+    "余额 {0}": "餘額 {0}",
+    "供应商 {0}": "供應商 {0}",
+    "供应商「{0}」是聚合配置「{1}」的最后成员，请先调整聚合配置后再删除。": "供應商「{0}」是聚合組態「{1}」的最後成員，請先調整聚合組態後再刪除。",
+    "供应商「{0}」是聚合配置「{1}」的默认成员，请先调整聚合配置后再删除。": "供應商「{0}」是聚合組態「{1}」的預設成員，請先調整聚合組態後再刪除。",
+    "供应商「{0}」缺少独立 config.toml，已停止切换，避免继续显示上一套配置文件。请先在该供应商详情里保存 config.toml。": "供應商「{0}」缺少獨立 config.toml，已停止切換，避免繼續顯示上一套組態檔案。請先在該供應商詳情裡儲存 config.toml。",
+    "供应商「{0}」配置有误：{1}": "供應商「{0}」組態有誤：{1}",
+    "保存在 {1}": "儲存在 {1}",
+    "保存失败：{0}": "儲存失敗：{0}",
+    "保存用量设置失败：{0}": "儲存用量設定失敗：{0}",
+    "倍率 {0}": "倍率 {0}",
+    "全局指令": "全域性指令",
+    "全局指令：追加到 Codex 的系统指令": "全域性指令：追加到 Codex 的系統指令",
+    "共享供应商{1}{2}": "共享供應商{1}{2}",
+    "关掉内置网关环节 {0}：由它接管": "關掉內建閘道器環節 {0}：由它接管",
+    "关掉内置网关环节 {0}：由它接管，其中鉴权头会把供应商 Key 交给它": "關掉內建閘道器環節 {0}：由它接管，其中鑑權頭會把供應商 Key 交給它",
+    "关闭待创建会话失败：{0}": "關閉待建立會話失敗：{0}",
+    "写入后读到的值不一致：{0}": "寫入後讀到的值不一致：{0}",
+    "写入失败：{0}": "寫入失敗：{0}",
+    "准备安装 {0} 失败：{1}": "準備安裝 {0} 失敗：{1}",
+    "删除 {0}「{1}」？": "刪除 {0}「{1}」？",
+    "删除“{0}”？{1}": "刪除“{0}”？{1}",
+    "删除主题「{0}」？此操作无法撤销。": "刪除主題「{0}」？此操作無法撤銷。",
+    "删除本机上的「{0}」？此操作不会删除 GitHub 仓库。": "刪除本機上的「{0}」？此操作不會刪除 GitHub 倉庫。",
+    "加载 {0} 失败：{1}": "載入 {0} 失敗：{1}",
+    "包含 skill：{0}": "包含 skill：{0}",
+    "原值：{0} · 现在：{1} · 默认：{2}{3}": "原值：{0} · 現在：{1} · 預設：{2}{3}",
+    "发布": "釋出",
+    "发布到 GitHub": "釋出到 GitHub",
+    "发布新版本": "釋出新版本",
+    "发送失败：{0}": "傳送失敗：{0}",
+    "只给 {0}": "只給 {0}",
+    "可疑": "可疑",
+    "后台处理本机 HTTP 请求：本机其它程序可以调用它": "後臺處理本機 HTTP 請求：本機其它程式可以呼叫它",
+    "含高峰 ×{0}": "含高峰 ×{0}",
+    "启动前脚本": "啟動前指令碼",
+    "启动前脚本 {0}：每次启动 Codex 前在本机运行，可读写本机文件、访问网络": "啟動前指令碼 {0}：每次啟動 Codex 前在本機執行，可讀寫本機檔案、存取網路",
+    "启动参数 {0}": "啟動引數 {0}",
+    "启动脚本": "啟動指令碼",
+    "启用 {3}": "啟用 {3}",
+    "启用插件 {14}": "啟用外掛 {14}",
+    "命令 /{0} 必须提供 run(args, context)": "命令 /{0} 必須提供 run(args, context)",
+    "命令 /{0} 注册失败：{1}": "命令 /{0} 註冊失敗：{1}",
+    "响应流 {0} 个": "響應流 {0} 個",
+    "固定按键输入的监听器出错：{0}": "固定按鍵輸入的監聽器出錯：{0}",
+    "在 Codex 页面里运行脚本：{0}": "在 Codex 頁面裡執行指令碼：{0}",
+    "在「{0}」里新开对话": "在「{0}」裡新開對話",
+    "在浏览器或手机上查看 Codex 的会话、发消息、停止，处理命令审批和模型提问，切换模型、权限和计划模式。{0}": "在瀏覽器或手機上檢視 Codex 的會話、發訊息、停止，處理命令審批和模型提問，切換模型、權限和計劃模式。{0}",
+    "复制失败：{0}": "複製失敗：{0}",
+    "太长了（最多 {0} 字）": "太長了（最多 {0} 字）",
+    "失败重试 {0} 个": "失敗重試 {0} 個",
+    "子 Agent：{0}": "子 Agent：{0}",
+    "安全体检 · {0}": "安全體檢 · {0}",
+    "安装 {0}": "安裝 {0}",
+    "安装 {0} 失败：{1}": "安裝 {0} 失敗：{1}",
+    "安装 {2}": "安裝 {2}",
+    "安装 {3}": "安裝 {3}",
+    "定时任务 {0} 条：按时调用它的后台": "定時任務 {0} 條：按時呼叫它的後臺",
+    "实验开关: {0}{1}": "實驗開關: {0}{1}",
+    "导出失败：{0}\n恢复记录未删除，可以重试。": "匯出失敗：{0}\n恢復記錄未刪除，可以重試。",
+    "将永久删除这个 GitHub 仓库（含所有提交、release 和 star），无法恢复；本机的拓展包不会被删除。\n\n确认请把仓库名填到下面：\n{0}": "將永久刪除這個 GitHub 倉庫（含所有提交、release 和 star），無法恢復；本機的擴充套件包不會被刪除。\n\n確認請把倉庫名填到下面：\n{0}",
+    "工作位置为 WSL 时 app-server 使用 WSL 内的 ~/.codex，与 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。": "工作位置為 WSL 時 app-server 使用 WSL 內的 ~/.codex，與 Codex++ 管理的 {0} 不是同一份 CODEX_HOME。",
+    "工具调用管线 {0} 个：可改参数、拦截、代为执行工具调用或改写结果": "工具呼叫管線 {0} 個：可改引數、攔截、代為執行工具呼叫或改寫結果",
+    "已{0} {1}，重启 Codex 后生效。": "已{0} {1}，重啟 Codex 後生效。",
+    "已{0}总开关，重新加载 Codex 页面后完整生效。": "已{0}總開關，重新載入 Codex 頁面後完整生效。",
+    "已下架 {0}": "已下架 {0}",
+    "已保存 {0}{1}{2}。": "已儲存 {0}{1}{2}。",
+    "已保存「{0}」。": "已儲存「{0}」。",
+    "已保存「{0}」。总开关还关着，打开后才生效。": "已儲存「{0}」。總開關還關著，開啟後才生效。",
+    "已保存「{0}」：{1}。点「重新加载 Codex 页面」后生效。": "已儲存「{0}」：{1}。點「重新載入 Codex 頁面」後生效。",
+    "已保存为普通会话{0}{1}": "已儲存為普通會話{0}{1}",
+    "已保存到：{0}": "已儲存到：{0}",
+    "已切换到「{0}」。": "已切換到「{0}」。",
+    "已切换到「{0}」（官方直连），重启 Codex 后生效。": "已切換到「{0}」（官方直連），重啟 Codex 後生效。",
+    "已创建草稿「{0}」": "已建立草稿「{0}」",
+    "已删除「{0}」。": "已刪除「{0}」。",
+    "已删除仓库 {0}": "已刪除倉庫 {0}",
+    "已启用「{0}」。": "已啟用「{0}」。",
+    "已复制为「{0}」。": "已複製為「{0}」。",
+    "已安装内置插件 {0}。": "已安裝內建外掛 {0}。",
+    "已对 Codex 生效，但没能同步进 Codex++ 通用配置（{0}）：切换供应商后可能丢失。": "已對 Codex 生效，但沒能同步進 Codex++ 全域組態（{0}）：切換供應商後可能丟失。",
+    "已导入 Skills：{0}": "已匯入 Skills：{0}",
+    "已将「{0}」恢复默认。": "已將「{0}」恢復預設。",
+    "已开启 {0} 项开关并打开总开关，点「重新加载 Codex 页面」后完整生效。": "已開啟 {0} 項開關並開啟總開關，點「重新載入 Codex 頁面」後完整生效。",
+    "已接入 Codex · {0} 个工具": "已接入 Codex · {0} 個工具",
+    "已更新「{0}」（已同步到 Codex 窗口）。": "已更新「{0}」（已同步到 Codex 視窗）。",
+    "已添加「{0}」。": "已新增「{0}」。",
+    "已用 {0}%": "已用 {0}%",
+    "已被 {0} 顶替": "已被 {0} 頂替",
+    "已记录 {0} 个开关查询，其中 {1} 个不在清单里": "已記錄 {0} 個開關查詢，其中 {1} 個不在清單裡",
+    "已配对设备（{0}）": "已配對裝置（{0}）",
+    "已配对：{0}": "已配對：{0}",
+    "已重新上架 {0}，社区列表刷新后可见": "已重新上架 {0}，社群列表重新整理後可見",
+    "已重置「{0}」的 Key 状态。": "已重置「{0}」的 Key 狀態。",
+    "市场": "市場",
+    "常驻后台进程 {0}：可读写本机文件、访问网络": "常駐後臺程序 {0}：可讀寫本機檔案、存取網路",
+    "应用失败：{0}": "應用程式失敗：{0}",
+    "开关 {0} 不在已知清单里，作用不明，可能让界面出现半成品功能或报错。确定要强制打开吗？": "開關 {0} 不在已知清單裡，作用不明，可能讓介面出現半成品功能或報錯。確定要強制開啟嗎？",
+    "开启「{0}」？": "開啟「{0}」？",
+    "强制打开「{0}」？": "強制開啟「{0}」？",
+    "当前 Codex 版本暂未适配，Fast 开关不会出现{0}。请把 codex-plus.log 里 bridge.native_module_patch_prepared 那一行反馈给我们。": "當前 Codex 版本暫未適配，Fast 開關不會出現{0}。請把 codex-plus.log 裡 bridge.native_module_patch_prepared 那一行反饋給我們。",
+    "当前 Codex 版本读不到这项设置{0}。": "當前 Codex 版本讀不到這項設定{0}。",
+    "当前 Codex++ 多开身份：{0}": "當前 Codex++ 多重啟動身份：{0}",
+    "当前供应商「{0}」没开「使用通用配置」：这里的设置只跟着它走，换到别的供应商不生效。": "當前供應商「{0}」沒開「使用全域組態」：這裡的設定只跟著它走，換到別的供應商不生效。",
+    "当前值（{0}）": "當前值（{0}）",
+    "待验收 {3}": "待驗收 {3}",
+    "快捷键 {0} 只能有一个主键": "快捷鍵 {0} 只能有一個主鍵",
+    "快捷键 {0} 注册失败：{1}": "快捷鍵 {0} 註冊失敗：{1}",
+    "快捷键 {0} 缺少主键": "快捷鍵 {0} 缺少主鍵",
+    "快捷键 {0} 需要带 Mod / Ctrl / Alt（或用 F1~F12），免得吞掉普通输入": "快捷鍵 {0} 需要帶 Mod / Ctrl / Alt（或用 F1~F12），免得吞掉普通輸入",
+    "快捷键命令 {0} 的默认绑定 Codex 里表达不了，没有注册": "快捷鍵命令 {0} 的預設繫結 Codex 裡表達不了，沒有註冊",
+    "成员供应商（{0} / {1}）": "成員供應商（{0} / {1}）",
+    "所有 Key 都在冷却，约 {0} 后恢复。": "所有 Key 都在冷卻，約 {0} 後恢復。",
+    "打开这个对话{1}": "開啟這個對話{1}",
+    "执行前 {0} 个": "執行前 {0} 個",
+    "把「{0}」设为成员": "把「{0}」設為成員",
+    "拓展 {0} 未在 codexpp.json 声明路由权限：{1}": "擴充套件 {0} 未在 codexpp.json 宣告路由權限：{1}",
+    "拓展重载失败：{0}，重启 Codex 后生效": "擴充套件過載失敗：{0}，重啟 Codex 後生效",
+    "拓展项 id 已被占用：{0}": "擴充套件項 id 已被佔用：{0}",
+    "拓展项 {0} 必须提供 {1} 之一": "擴充套件項 {0} 必須提供 {1} 之一",
+    "拓展项总数已达上限 {0}": "擴充套件項總數已達上限 {0}",
+    "接入 Codex": "接入 Codex",
+    "接管执行 {0} 个": "接管執行 {0} 個",
+    "提示词": "提示詞",
+    "提示词：{0}": "提示詞：{0}",
+    "插件已安装。连接器 {0} 要登录后才能使用。": "外掛已安裝。聯結器 {0} 要登入後才能使用。",
+    "插件已安装。连接器 {0} 还没加载：重启 Codex 后，需要登录的话到「设置 → MCP」。": "外掛已安裝。聯結器 {0} 還沒載入：重啟 Codex 後，需要登入的話到「設定 → MCP」。",
+    "插件市场回包处理失败，已原样转发：{0}": "外掛市場回包處理失敗，已原樣轉發：{0}",
+    "插槽 {0} 在 Codex 里没有对应位置，也没有别的 dsh 组件渲染它，不会显示": "插槽 {0} 在 Codex 裡沒有對應位置，也沒有別的 dsh 元件渲染它，不會顯示",
+    "插槽 {0} 注册的不是 React 组件": "插槽 {0} 註冊的不是 React 元件",
+    "插槽 {0} 的 inject 出错：{1}": "插槽 {0} 的 inject 出錯：{1}",
+    "插槽 {0} 的 select 出错：{1}": "插槽 {0} 的 select 出錯：{1}",
+    "插槽 {0} 的注册出错：{1}": "插槽 {0} 的註冊出錯：{1}",
+    "搜索拓展": "搜尋擴充套件",
+    "操作失败：{0}": "操作失敗：{0}",
+    "改了请求头「{0}」的名称，请重新填写它的值": "改了請求頭「{0}」的名稱，請重新填寫它的值",
+    "斜杠命令": "斜槓命令",
+    "斜杠命令 {0}": "斜槓命令 {0}",
+    "新建任务到「{2}」，回车保存": "新建任務到「{2}」，回車儲存",
+    "新建保留历史的分支，原聊天不变。下次发送时，历史内容可能随请求发给 {0}（{1} · {2}）。": "新建保留歷史的分支，原聊天不變。下次傳送時，歷史內容可能隨請求發給 {0}（{1} · {2}）。",
+    "无法从 Codex++ 后端读取设置项清单{0}。确认后端已连接后重试。": "無法從 Codex++ 後端讀取設定項清單{0}。確認後端已連線後重試。",
+    "无法按结构编辑：{0}": "無法按結構編輯：{0}",
+    "显示全部 {0} 个": "顯示全部 {0} 個",
+    "更新于 {0}": "更新於 {0}",
+    "最后检查：{0} · 恢复消息 {1} · 已存在 {2}": "最後檢查：{0} · 恢復訊息 {1} · 已存在 {2}",
+    "最近到期 {0}": "最近到期 {0}",
+    "最近活动 {0}{1}": "最近活動 {0}{1}",
+    "服务 {0} 已由 {1} 提供": "服務 {0} 已由 {1} 提供",
+    "服务名不合法：{0}": "服務名不合法：{0}",
+    "未了结 {0}": "未了結 {0}",
+    "未开放的路由：{0}": "未開放的路由：{0}",
+    "本地服务连接检查不可用：{0}": "本機服務連線檢查不可用：{0}",
+    "本地路由 {0}": "本機路由 {0}",
+    "本机发布 v{0}": "本機發布 v{0}",
+    "本机已有手动或对话生成的同名拓展 {0}，安装会替换它（旧版本移到备份目录）。": "本機已有手動或對話生成的同名擴充套件 {0}，安裝會替換它（舊版本移到備份目錄）。",
+    "本机已有来自 {0} 的同名拓展 {1}，安装会替换它（旧版本移到备份目录）。": "本機已有來自 {0} 的同名擴充套件 {1}，安裝會替換它（舊版本移到備份目錄）。",
+    "本机已装 {0} 的{1}版本 {2}，社区里的同 id 拓展不能替换它。": "本機已裝 {0} 的{1}版本 {2}，社群裡的同 id 擴充套件不能替換它。",
+    "权重 {0}": "權重 {0}",
+    "来自 GitHub 社区，未经 Codex++ 审核": "來自 GitHub 社群，未經 Codex++ 稽核",
+    "来自 {0}": "來自 {0}",
+    "查看 {1}": "檢視 {1}",
+    "查询 {0} 次": "查詢 {0} 次",
+    "模型「{0}」不能路由到当前供应商自身。": "模型「{0}」不能路由到當前供應商自身。",
+    "模型「{0}」不能路由到聚合供应商。": "模型「{0}」不能路由到聚合供應商。",
+    "模型「{0}」存在重复路由。": "模型「{0}」存在重複路由。",
+    "模型「{0}」的目标供应商不存在。": "模型「{0}」的目標供應商不存在。",
+    "模型「{0}」的目标供应商必须使用 Responses API。": "模型「{0}」的目標供應商必須使用 Responses API。",
+    "模型「{0}」的目标供应商缺少 Base URL 或 Key。": "模型「{0}」的目標供應商缺少 Base URL 或 Key。",
+    "模型供应商 {0}：并入供应商池，选用时请求发往它指定的地址": "模型供應商 {0}：併入供應商池，選用時請求發往它指定的地址",
+    "模型固定绑定 · {0} 个成员": "模型固定繫結 · {0} 個成員",
+    "模型容量不足 · 自动重试第 {0}/{1} 次{2}{3}": "模型容量不足 · 自動重試第 {0}/{1} 次{2}{3}",
+    "模型工具": "模型工具",
+    "模型工具：{0}": "模型工具：{0}",
+    "次版本号 +1": "次版本號 +1",
+    "正在下载并校验… {0}%": "正在下載並校驗… {0}%",
+    "正在写入 features.{0}…": "正在寫入 features.{0}…",
+    "正在写入 {0}…": "正在寫入 {0}…",
+    "正在发布…": "正在釋出…",
+    "正在处理 {0}…": "正在處理 {0}…",
+    "正在应用「{0}」…": "正在應用程式「{0}」…",
+    "正在撤销选中轮次及后续 {0} 轮的操作。\n可能需要在原聊天中处理权限请求。完成前请勿发送其他消息。": "正在撤銷選中輪次及後續 {0} 輪的操作。\n可能需要在原聊天中處理權限請求。完成前請勿傳送其他訊息。",
+    "每个脚本最多注册 {0} 项": "每個指令碼最多註冊 {0} 項",
+    "没有主题 {0}": "沒有主題 {0}",
+    "没有保存：{0}": "沒有儲存：{0}",
+    "没有匹配「{0}」的拓展。": "沒有匹配「{0}」的擴充套件。",
+    "没能运行：{0}": "沒能執行：{0}",
+    "清单 {0}/{1}": "清單 {0}/{1}",
+    "清单完成 {1} / {2}": "清單完成 {1} / {2}",
+    "清除{0}机器人配置？": "清除{0}機器人組態？",
+    "状态文字：{0}": "狀態文字：{0}",
+    "用 AI 改造「{0}」": "用 AI 改造「{0}」",
+    "用到 {0}% 先不用": "用到 {0}% 先不用",
+    "用户层 · {0}{1}": "使用者層 · {0}{1}",
+    "界面服务没有方法 {0}": "介面服務沒有方法 {0}",
+    "相比本机已装的版本，这一版新增了 {0} 项能力（上面标了【新增】）。": "相比本機已裝的版本，這一版新增了 {0} 項能力（上面標了【新增】）。",
+    "确定从共享供应商删除「{0}」？它的 Key、模型和用量设置一起删除，模型组和各 Agent 里对它的引用也会清掉。": "確定從共享供應商刪除「{0}」？它的 Key、模型和用量設定一起刪除，模型組和各 Agent 裡對它的引用也會清掉。",
+    "确定删除「{0}」？它的 Key 和配置快照会一起删掉。": "確定刪除「{0}」？它的 Key 和組態快照會一起刪掉。",
+    "确认后 Codex 会完整切换到直连供应商「{0}」：先备份当前配置、收回借给 Codex 的登录，再写入。": "確認後 Codex 會完整切換到直連供應商「{0}」：先備份當前組態、收回借給 Codex 的登入，再寫入。",
+    "社区列表更新于 {0} 分钟前": "社群列表更新於 {0} 分鐘前",
+    "移动 {0}": "移動 {0}",
+    "移除 {0}？下载的包会移入 Codex++ 的备份目录。": "移除 {0}？下載的包會移入 Codex++ 的備份目錄。",
+    "移除 {0}？只解除登记，不会删除你的本地目录。": "移除 {0}？只解除登記，不會刪除你的本機目錄。",
+    "移除项目目录 {0}": "移除專案目錄 {0}",
+    "端口 {0}": "埠 {0}",
+    "精选": "精選",
+    "组件出错：{0}": "元件出錯：{0}",
+    "经 Codex++ 审核的精选拓展，安装的是审核过的那一版；作者之后的改动要再审核才会更新。": "經 Codex++ 稽核的精選擴充套件，安裝的是稽核過的那一版；作者之後的改動要再稽核才會更新。",
+    "结果改写 {0} 个": "結果改寫 {0} 個",
+    "给 Codex 用「{0}」": "給 Codex 用「{0}」",
+    "继承 Codex 默认模型{0}": "繼承 Codex 預設模型{0}",
+    "编辑 {0} 的上下文窗口": "編輯 {0} 的上下文視窗",
+    "编辑主题：{0}": "編輯主題：{0}",
+    "网关中间件": "閘道器中介軟體",
+    "网关响应中间件 {0} 个：可读取并改写模型回复": "閘道器響應中介軟體 {0} 個：可讀取並改寫模型回覆",
+    "网关失败重试 {0} 个：请求失败后可改写并重发": "閘道器失敗重試 {0} 個：請求失敗後可改寫並重發",
+    "网关请求中间件 {0} 个：可读取并改写发往模型的完整请求": "閘道器請求中介軟體 {0} 個：可讀取並改寫發往模型的完整請求",
+    "聚合供应商 {0}": "聚合供應商 {0}",
+    "自动重试已暂停（已试 {0}/{1} 次）": "自動重試已暫停（已試 {0}/{1} 次）",
+    "自动重试已达上限 {0} 次": "自動重試已達上限 {0} 次",
+    "自动重试已达上限 {0} 次，仍未抢到模型容量；可点浮标上的「继续」再试。": "自動重試已達上限 {0} 次，仍未搶到模型容量；可點浮標上的「繼續」再試。",
+    "自定义请求头「{0}」不是合法的 HTTP 头名称": "自訂請求頭「{0}」不是合法的 HTTP 頭名稱",
+    "自定义请求头「{0}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）": "自訂請求頭「{0}」由協議層掌控，不允許覆蓋（Host、Content-Length 等傳輸頭）",
+    "自定义请求头「{0}」的值不能包含换行": "自訂請求頭「{0}」的值不能包含換行",
+    "自定义请求头「{0}」重复配置": "自訂請求頭「{0}」重複組態",
+    "范围 {0}–{1}": "範圍 {0}–{1}",
+    "虚拟账号暂不可用：{0}": "虛擬帳號暫不可用：{0}",
+    "补丁号 +1": "補丁號 +1",
+    "被限流 · {0} 后恢复": "被限流 · {0} 後恢復",
+    "解锁失败：{0}": "解鎖失敗：{0}",
+    "触发符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），换一个，例如 \"#\"": "觸發符 {0} 是 Codex 自己在用的（@ 提及、$ 技能、/ 命令），換一個，例如 \"#\"",
+    "订阅剩余 {0}": "訂閱剩餘 {0}",
+    "许可证": "許可證",
+    "词条必须是对象：{0}/{1}": "詞條必須是物件：{0}/{1}",
+    "该 feature 标记为「{0}」，可能让会话异常或丢失数据。确定要打开吗？": "該 feature 標記為「{0}」，可能讓會話異常或丟失資料。確定要開啟嗎？",
+    "请求 {0} 个": "請求 {0} 個",
+    "读不到 Codex++ 通用配置（{0}），保存后切换供应商可能丢失这些设置。": "讀不到 Codex++ 全域組態（{0}），儲存後切換供應商可能丟失這些設定。",
+    "读取 Codex 配置失败：{0}": "讀取 Codex 組態失敗：{0}",
+    "读取会话列表失败：{0}": "讀取會話列表失敗：{0}",
+    "读取失败：{0}": "讀取失敗：{0}",
+    "读取管理器数据：{0}": "讀取管理器資料：{0}",
+    "调整顺序 {0}": "調整順序 {0}",
+    "调用 {0} 超时": "呼叫 {0} 超時",
+    "超时 {0} 秒": "超時 {0} 秒",
+    "超过 {0} 秒没有结束，已终止。Codex 里会按 hook 的 timeout 处理。": "超過 {0} 秒沒有結束，已終止。Codex 裡會按 hook 的 timeout 處理。",
+    "跟随全局（{0}）": "跟隨全域性（{0}）",
+    "跟随成员默认模型（{0}）": "跟隨成員預設模型（{0}）",
+    "跟随默认（{0}）": "跟隨預設（{0}）",
+    "路由规则「{0}」的优先级必须是大于等于 0 的整数。": "路由規則「{0}」的優先順序必須是大於等於 0 的整數。",
+    "路由规则「{0}」的目标供应商必须是聚合成员，请先将其勾选为成员。": "路由規則「{0}」的目標供應商必須是聚合成員，請先將其勾選為成員。",
+    "路由规则（{0}）": "路由規則（{0}）",
+    "跳过的目录：{0}": "跳過的目錄：{0}",
+    "输入触发 {0} 需要 items(query) 返回候选": "輸入觸發 {0} 需要 items(query) 返回候選",
+    "输入触发源 {0}{1} 用的是 Codex 自己的 / 或 @ 菜单，Codex++ 不接管，不会出现": "輸入觸發源 {0}{1} 用的是 Codex 自己的 / 或 @ 選單，Codex++ 不接管，不會出現",
+    "运行失败：{0}": "執行失敗：{0}",
+    "进入「{6}」：{7}": "進入「{6}」：{7}",
+    "进行中 {1}": "進行中 {1}",
+    "连接器 {0} 已登录。{1} 也要登录。": "聯結器 {0} 已登入。{1} 也要登入。",
+    "连接器 {0} 已登录，新开聊天后可用。": "聯結器 {0} 已登入，新開聊天后可用。",
+    "连接器 {0} 的登录没有完成{1}": "聯結器 {0} 的登入沒有完成{1}",
+    "连接器 {0} 的登录没能开始：{1}": "聯結器 {0} 的登入沒能開始：{1}",
+    "连接正常 · {0} 条建议": "連線正常 · {0} 條建議",
+    "连续出错 · {0} 后恢复": "連續出錯 · {0} 後恢復",
+    "退出后脚本": "退出後腳本",
+    "退出后脚本 {0}：每次 Codex 退出后在本机运行，可读写本机文件、访问网络": "退出後腳本 {0}：每次 Codex 退出後在本機執行，可讀寫本機檔案、存取網路",
+    "退出码 2：会拦截这次工具调用，模型看到的原因：{0}": "退出碼 2：會攔截這次工具呼叫，模型看到的原因：{0}",
+    "退出码 2：阻止这一步，原因取 stderr：{0}": "退出碼 2：阻止這一步，原因取 stderr：{0}",
+    "退出码 {0}": "退出碼 {0}",
+    "退出码 {0}：Codex 会把它记为 hook 出错，不拦截。": "退出碼 {0}：Codex 會把它記為 hook 出錯，不攔截。",
+    "选择 {0}{1}": "選擇 {0}{1}",
+    "配套拓展「{0}」：{1}。{2}{3}": "配套擴充套件「{0}」：{1}。{2}{3}",
+    "重复注入后没有重载用户脚本：{0} 没有登记清理函数（或登记的是异步清理函数），重载会刷新整个页面；用户脚本留在上一代内核上，重启 Codex 后恢复": "重複注入後沒有過載使用者指令碼：{0} 沒有登記清理函式（或登記的是非同步清理函式），過載會重新整理整個頁面；使用者指令碼留在上一代核心上，重啟 Codex 後恢復",
+    "重复注入后重载用户脚本失败：{0}": "重複注入後重載使用者指令碼失敗：{0}",
+    "重置「{0}」的联系人会话？": "重置「{0}」的聯絡人會話？",
+    "钩子 {0}": "鉤子 {0}",
+    "锁定提交": "鎖定提交",
+    "需要 Codex++ {0}，当前版本不兼容": "需要 Codex++ {0}，當前版本不相容",
+    "需要拓展 API v{0}，请先更新 Codex++": "需要擴充套件 API v{0}，請先更新 Codex++",
+    "页面最早期脚本": "頁面最早期指令碼",
+    "页面最早期脚本 {0}：在 Codex 自己的脚本之前运行": "頁面最早期指令碼 {0}：在 Codex 自己的指令碼之前執行",
+    "顶替内置拓展 {0}：对应的内置功能停用，由它接管": "頂替內建擴充套件 {0}：對應的內建功能停用，由它接管",
+    "顶替管理器页面：{0}": "頂替管理器頁面：{0}",
+    "项目 · {0}{1}{2}": "專案 · {0}{1}{2}",
+    "额度耗尽 · {0} 后恢复": "額度耗盡 · {0} 後恢復",
+    "默认{0}{1}": "預設{0}{1}",
+    "默认：{0}": "預設：{0}",
+    "（未开：{0}）": "（未開：{0}）",
+    "（缺 {0} 项）": "（缺 {0} 項）",
+    "，信任了 {0} 条 hook": "，信任了 {0} 條 hook",
+    "，搬迁了 {0} 条开关记录": "，搬遷了 {0} 條開關記錄",
+    "；恢复原值也失败了：{0}": "；恢復原值也失敗了：{0}"
+  };
   /**
    * 拓展注册中心。
    *
@@ -4255,6 +7791,134 @@
       })?.catch?.(() => {});
     } catch {}
   }
+  // 内置只读轮询共用一只定时器。这里只决定何时取数，不传递数据，也不绕过
+  // ctx.call 的路由白名单、实例权限、同参合并与每个调用方自己的超时。
+  function createCodexPlusReadScheduler() {
+    const jobs = new Set();
+    let timer = null;
+    let activeUntil = 0;
+    let statusVersion = 0;
+    let lastBoundary = "";
+    let lastBoundaryAt = 0;
+    let disposed = false;
+    let earliest = 0;
+    const now = () => Date.now();
+    const active = () => now() < activeUntil;
+    const dueAt = (job) => Math.max(job.retryAt, document.hidden ? job.hiddenDue : job.due);
+    // 最多两个消费者在途。一个慢路由不会拖住全部状态，两个都慢时等待其中一个完成。
+    const saturated = () => {
+      let running = 0;
+      for (const job of jobs) if (job.busy && ++running >= 2) return true;
+      return false;
+    };
+    const arm = () => {
+      clearTimeout(timer);
+      timer = null;
+      if (disposed || saturated()) return;
+      let next = Infinity;
+      for (const job of jobs) if (!job.busy) next = Math.min(next, dueAt(job));
+      if (Number.isFinite(next)) timer = setTimeout(run, Math.max(0, Math.max(earliest, next) - now()));
+    };
+    const run = () => {
+      if (disposed || saturated()) return;
+      const at = now();
+      let selected;
+      for (const job of jobs) {
+        if (!job.busy && dueAt(job) <= at && (!selected || dueAt(job) < dueAt(selected))) selected = job;
+      }
+      if (!selected) return arm();
+      const job = selected;
+      // 错开同时到期的任务，不让慢桥接占住其余读数的刷新机会。
+      earliest = at + 75;
+      job.busy = true;
+      job.due = Infinity;
+      job.hiddenDue = Infinity;
+      const done = (delay, failed = false) => {
+        if (!jobs.has(job)) return;
+        job.busy = false;
+        // 失败退避优先于在途时积累的唤醒，反复切窗口也不能冲掉退避。
+        job.retryAt = failed ? now() + delay : 0;
+        if (Number.isFinite(delay)) job.due = Math.min(job.due, now() + Math.max(100, delay));
+        if (job.hiddenMs) job.hiddenDue = now() + job.hiddenMs;
+        arm();
+      };
+      Promise.resolve().then(() => jobs.has(job) ? job.read(active()) : null)
+        .then((result) => Number.isFinite(result?.retryMs)
+          ? done(Math.max(100, result.retryMs), true)
+          : done(result), () => done(30000, true));
+      arm();
+    };
+    const watch = (read, { initialMs = 0, hiddenMs = 0, onTurn = false } = {}) => {
+      const job = { read, onTurn, busy: false, retryAt: 0, due: now() + initialMs, hiddenMs, hiddenDue: hiddenMs ? now() + hiddenMs : Infinity };
+      if (!disposed) jobs.add(job);
+      arm();
+      return {
+        schedule(delay) {
+          if (!jobs.has(job)) return;
+          // 在途时收到唤醒信号，当前请求完成后只补一次。
+          job.due = Math.min(job.due, now() + Math.max(0, delay));
+          if (!job.busy) arm();
+        },
+        stop() { jobs.delete(job); arm(); },
+      };
+    };
+    const wake = () => {
+      const at = now();
+      if (!document.hidden) statusVersion++;
+      for (const job of jobs) {
+        if (!document.hidden) job.due = at;
+        else if (job.hiddenMs) job.hiddenDue = at + job.hiddenMs;
+      }
+      arm();
+    };
+    const noteTurn = (method) => {
+      const wasActive = active();
+      const at = now();
+      activeUntil = at + 15000;
+      const boundary = method === "turn/started" || method === "turn/completed";
+      // 键盘提交、点击和同轮通知可能重复；item 流量只续期，不触发逐条刷新。
+      if (boundary && lastBoundary === method && at - lastBoundaryAt < 350) return;
+      if (boundary) {
+        lastBoundary = method;
+        lastBoundaryAt = at;
+      }
+      if (document.hidden) return;
+      if (!wasActive) return wake();
+      if (!boundary) return;
+      statusVersion++;
+      // 给请求留一点进入代理的时间。只补查代理状态，仍走可见性、在途与退避控制。
+      for (const job of jobs) {
+        if (job.onTurn) job.due = Math.min(job.due, at + (method === "turn/started" ? 150 : 0));
+      }
+      arm();
+    };
+    const onSubmit = (event) => {
+      if (event.type === "keydown" && (event.key !== "Enter" || event.shiftKey || event.isComposing)) return;
+      if (!event.target?.closest?.("[data-codex-composer-root], [data-composer-surface-variant]")) return;
+      if (event.type === "click" && !event.target.closest("button[type=submit], [data-testid=send-button]")) return;
+      noteTurn("turn/started");
+    };
+    document.addEventListener("visibilitychange", wake);
+    window.addEventListener("keydown", onSubmit, true);
+    window.addEventListener("click", onSubmit, true);
+    return {
+      watch, active, noteTurn, statusVersion: () => statusVersion,
+      dispose() {
+        disposed = true;
+        clearTimeout(timer);
+        jobs.clear();
+        document.removeEventListener("visibilitychange", wake);
+        window.removeEventListener("keydown", onSubmit, true);
+        window.removeEventListener("click", onSubmit, true);
+      },
+    };
+  }
+
+  window.__codexPlusReadScheduler?.dispose?.();
+  window.__codexPlusReadScheduler = window.__CODEX_PLUS_ADAPTIVE_POLLING__ === false
+      || typeof document === "undefined" || typeof document.addEventListener !== "function" || typeof window.addEventListener !== "function"
+    ? null
+    : createCodexPlusReadScheduler();
   // Generated from extension-cards.css, extension-markdown.js and extension-publish.js by assemble-renderer-inject.mjs.
   const codexPlusExtensionCardsCss = "/* 两个宿主共用布局；颜色随各自的明暗主题。 */\n:root .shell .ext-market-grid {\n  --ext-fg: hsl(var(--foreground));\n  --ext-sub: hsl(var(--muted-foreground));\n  --ext-bg: hsl(var(--card));\n  --ext-line: hsl(var(--border));\n  --ext-accent: hsl(var(--primary));\n  --ext-ok: hsl(var(--status-success));\n  --ext-warn: hsl(var(--status-warning));\n  --ext-danger: hsl(var(--status-error));\n}\n.codex-plus-extensions-grid {\n  --ext-fg: var(--codex-plus-text);\n  --ext-sub: var(--codex-plus-text-secondary);\n  --ext-bg: var(--codex-plus-settings-card-bg, var(--codex-plus-bg-secondary));\n  --ext-line: var(--codex-plus-settings-card-border, var(--codex-plus-border));\n  --ext-accent: var(--codex-plus-switch-on);\n  --ext-ok: var(--codex-plus-success);\n  --ext-warn: var(--codex-plus-warning);\n  --ext-danger: var(--codex-plus-danger);\n}\n:is(:root .shell .ext-market-grid, .codex-plus-extensions-grid) {\n  display: grid;\n  grid-template-columns: repeat(auto-fill, minmax(min(224px, 100%), 1fr));\n  gap: 10px 12px;\n  min-width: 0;\n  align-items: stretch;\n}\n:is(:root .shell .ext-cover-card, .codex-plus-extension-card:not(.codex-plus-dsh-plugin)) {\n  display: flex;\n  flex-direction: column;\n  min-width: 0;\n  padding: 0;\n  border: 1px solid var(--ext-line);\n  border-radius: 8px;\n  color: var(--ext-fg);\n  background: var(--ext-bg);\n  font: 400 13px/18px \"Segoe UI\", system-ui, \"PingFang SC\", \"Microsoft YaHei UI\", sans-serif;\n  letter-spacing: 0;\n  transition: border-color .15s ease, box-shadow .15s ease;\n\n  &:hover, &:focus-within {\n    border-color: color-mix(in srgb, var(--ext-fg) 20%, var(--ext-line));\n    box-shadow: 0 2px 8px rgb(0 0 0 / 7%);\n  }\n  & :is(.ext-market-row-main, .codex-plus-extension-card-select) {\n    display: flex;\n    flex: 1;\n    flex-direction: column;\n    align-items: stretch;\n    gap: 0;\n    min-width: 0;\n    padding: 0;\n    text-align: start;\n    text-decoration: none;\n    border-radius: 7px 7px 0 0;\n    border: 0;\n    background: none;\n    font: inherit;\n    letter-spacing: 0;\n    color: inherit;\n  }\n  & :is(button, a):not(:disabled) { cursor: pointer; }\n  & :is(button, a):focus-visible { outline: 2px solid var(--ext-accent); outline-offset: -2px; }\n  &[data-muted=\"true\"] .ext-market-row-main,\n  &[data-dimmed=\"true\"] .codex-plus-extension-card-select { opacity: .68; }\n\n  & :is(.ext-cover-stage, .codex-plus-extension-cover) {\n    position: relative;\n    display: block;\n    flex: none;\n    overflow: hidden;\n    border-radius: 7px 7px 0 0;\n    width: 100%;\n    aspect-ratio: 5 / 2;\n    min-height: 78px;\n    max-height: 90px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n  }\n  & :is(.ext-cover-img, .codex-plus-extension-cover-img) {\n    position: absolute;\n    inset: 0;\n    width: 100%;\n    height: 100%;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-cover[data-has-image=\"true\"] .codex-plus-extension-cover-auto { display: none; }\n  & :is(.ext-cover-float-badge, .codex-plus-extension-cover-float) {\n    position: absolute;\n    top: 8px;\n    right: 12px;\n  }\n  & :is(.ext-cover-auto, .codex-plus-extension-cover-auto) {\n    --ink: #6f64cb;\n    &[data-palette=\"1\"] { --ink: #008879; }\n    &[data-palette=\"2\"] { --ink: #b87916; }\n    &[data-palette=\"3\"] { --ink: #d4516f; }\n    &[data-palette=\"4\"] { --ink: #227dcc; }\n    &[data-palette=\"5\"] { --ink: #a0569e; }\n    &[data-palette=\"6\"] { --ink: #519049; }\n    &[data-palette=\"7\"] { --ink: #c3592f; }\n    position: absolute;\n    inset: 0;\n    display: flex;\n    flex-direction: column;\n    justify-content: space-between;\n    gap: 3px;\n    padding: 8px 12px;\n    color: color-mix(in srgb, var(--ink) 33%, var(--ext-fg));\n    background: linear-gradient(120deg, color-mix(in srgb, var(--ink) 12%, var(--ext-bg)), color-mix(in srgb, var(--ink) 27%, var(--ext-bg)));\n  }\n  & :is(.ext-cover-watermark, .codex-plus-extension-cover-watermark) {\n    position: absolute;\n    bottom: -16px;\n    right: -4px;\n    color: var(--ink);\n    opacity: .16;\n    font: 800 86px/1 \"Segoe UI\", system-ui, sans-serif;\n  }\n  & :is(.ext-cover-auto-top, .codex-plus-extension-cover-top) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 6px;\n  }\n  & :is(.ext-cover-auto-bottom, .codex-plus-extension-cover-bottom) { position: relative; }\n  & :is(.ext-cover-eyebrow, .codex-plus-extension-cover-eyebrow, .ext-cover-slug, .codex-plus-extension-cover-slug, .ext-cover-chip, .codex-plus-extension-cover-chip) {\n    display: block;\n    overflow: hidden;\n    text-overflow: ellipsis;\n    white-space: nowrap;\n    font-size: 11.5px;\n    line-height: 16px;\n  }\n  & :is(.ext-cover-slug, .codex-plus-extension-cover-slug) { font-size: 15px; line-height: 20px; font-weight: 650; }\n  & :is(.ext-cover-chips, .codex-plus-extension-cover-chips) { display: flex; gap: 8px; margin-top: 1px; }\n  & :is(.ext-cover-auto-badge .cx-badge, .ext-cover-float-badge .cx-badge, .codex-plus-extension-cover-pill) {\n    display: inline-flex;\n    align-items: center;\n    gap: 3px;\n    padding: 0 7px;\n    height: 20px;\n    border: 0;\n    border-radius: 5px;\n    color: var(--ext-fg);\n    background: color-mix(in srgb, var(--ext-bg) 94%, transparent);\n    font-size: 11px;\n    font-weight: 550;\n    white-space: nowrap;\n    box-shadow: 0 1px 3px rgb(0 0 0 / 8%);\n  }\n  & :is(.ext-cover-body, .codex-plus-extension-card-body) {\n    display: grid;\n    grid-template-rows: 38px 36px;\n    gap: 4px;\n    padding: 8px 12px;\n    min-width: 0;\n  }\n  & :is(.ext-cover-head, .codex-plus-extension-card-head) {\n    display: flex;\n    align-items: center;\n    gap: 8px;\n    min-width: 0;\n  }\n  & :is(.ext-local-icon-shell, .ext-market-icon, .codex-plus-extension-card-icon) {\n    position: relative;\n    flex: none;\n    display: inline-grid;\n    place-items: center;\n    width: 32px;\n    height: 32px;\n    box-sizing: border-box;\n  }\n  & .ext-local-status-dot {\n    position: absolute;\n    right: -2px;\n    bottom: -2px;\n    box-sizing: border-box;\n    width: 10px;\n    height: 10px;\n    border-radius: 50%;\n    border: 2px solid var(--ext-bg);\n    background: color-mix(in srgb, var(--ext-sub) 55%, transparent);\n    &[data-tone=\"ok\"] { background: var(--ext-ok); }\n    &[data-tone=\"warn\"] { background: var(--ext-warn); }\n    &[data-tone=\"danger\"] { background: var(--ext-danger); }\n  }\n  & :is(.ext-market-icon, .codex-plus-extension-card-icon) {\n    overflow: hidden;\n    border: 1px solid var(--ext-line);\n    border-radius: 8px;\n    background: color-mix(in srgb, var(--ext-fg) 5%, var(--ext-bg));\n    color: var(--ext-sub);\n    font-size: 13px;\n    font-weight: 600;\n  }\n  & :is(.ext-market-icon img.ext-row-avatar, .codex-plus-extension-card-icon img):not([data-loading=\"true\"]) {\n    display: block;\n    width: 30px;\n    height: 30px;\n    object-fit: cover;\n  }\n  & .codex-plus-extension-card-icon svg { width: 20px; height: 20px; }\n  & :is(.ext-market-row-text, .codex-plus-extension-card-copy) {\n    display: grid;\n    min-width: 0;\n    gap: 1px;\n  }\n  & :is(.ext-market-row-title, .codex-plus-extension-card-heading) { min-width: 0; }\n  & :is(.ext-market-row-title strong, .codex-plus-extension-card-title) {\n    display: block;\n    color: var(--ext-fg);\n    overflow: hidden;\n    white-space: nowrap;\n    text-overflow: ellipsis;\n    font-size: 14px;\n    line-height: 19px;\n    font-weight: 600;\n    letter-spacing: 0;\n  }\n  & :is(.ext-market-row-badges, .codex-plus-extension-card-badges) {\n    display: flex;\n    flex-wrap: wrap;\n    align-items: center;\n    gap: 4px;\n    overflow: hidden;\n    max-height: 18px;\n    font-size: 11px;\n    line-height: 17px;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-description, .codex-plus-extension-card-description) {\n    display: -webkit-box;\n    -webkit-box-orient: vertical;\n    -webkit-line-clamp: 2;\n    overflow: hidden;\n    overflow-wrap: anywhere;\n    font: inherit;\n    color: var(--ext-sub);\n  }\n  & :is(.ext-market-row-controls, .codex-plus-extension-card-actions) {\n    display: flex;\n    align-items: center;\n    justify-content: space-between;\n    gap: 4px;\n    height: 40px;\n    box-sizing: border-box;\n    padding: 0 6px 0 12px;\n    border-top: 1px solid color-mix(in srgb, var(--ext-line) 75%, transparent);\n    color: var(--ext-sub);\n  }\n  & :is(.ext-cover-meta, .codex-plus-extension-card-meta) {\n    font-size: 12px;\n    font-variant-numeric: tabular-nums;\n    &:has(span) { display: flex; gap: 4px; }\n    &, & > span { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }\n    & > span + span { flex: none; max-width: 64%; }\n  }\n  & :is(.ext-cover-actions, .codex-plus-extension-card-buttons, .ext-market-row-more) {\n    display: inline-flex;\n    align-items: center;\n    gap: 4px;\n    flex: none;\n  }\n  & .toggle-switch-visual { width: 32px; height: 20px; }\n  & .toggle-switch-thumb { top: 2px; left: 2px; }\n  & .relay-bare-switch > input:checked ~ .toggle-switch-visual .toggle-switch-thumb { transform: translateX(12px); }\n  & .codex-plus-toggle[data-enabled=\"true\"] { background: var(--ext-ok); }\n  & :is(.mg-icon-button, .cx-icon-button, .codex-plus-discovery-icon-button, .ext-install-pill) {\n    display: inline-flex;\n    align-items: center;\n    justify-content: center;\n    flex: none;\n    width: 30px;\n    height: 30px;\n    padding: 0;\n    border: none;\n    border-radius: 6px;\n    background: none;\n    color: var(--ext-sub);\n    & svg { width: 16px; height: 16px; }\n    &:is(.ext-install-pill, .codex-plus-install-pill) {\n      width: auto;\n      padding: 0 10px;\n      gap: 4px;\n      color: var(--ext-fg);\n      border-radius: 14px;\n      border: 1px solid var(--ext-line);\n      font: 550 12px/18px \"Segoe UI\", system-ui, sans-serif;\n      & svg { width: 14px; height: 14px; }\n    }\n    &:is(button):hover:not(:disabled), &[aria-expanded=\"true\"] {\n      color: var(--ext-fg);\n      background: color-mix(in srgb, var(--ext-fg) 8%, transparent);\n    }\n  }\n}\n\n/* README 的 Markdown 正文。 */\n.codex-plus-markdown { color: var(--codex-plus-text); font-size: 14px; line-height: 1.65; overflow-wrap: anywhere; }\n.codex-plus-markdown > :first-child { margin-top: 0; }\n.codex-plus-markdown h1, .codex-plus-markdown h2, .codex-plus-markdown h3, .codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { margin: 1.4em 0 .6em; font-weight: 600; line-height: 1.3; }\n.codex-plus-markdown h1 { font-size: 24px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h2 { font-size: 19px; padding-bottom: .3em; border-bottom: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown h3 { font-size: 16px; }\n.codex-plus-markdown h4, .codex-plus-markdown h5, .codex-plus-markdown h6 { font-size: 14px; }\n.codex-plus-markdown p, .codex-plus-markdown ul, .codex-plus-markdown ol, .codex-plus-markdown blockquote, .codex-plus-markdown pre, .codex-plus-markdown .codex-plus-markdown-table { margin: 0 0 12px; }\n/* Codex 自己的样式把列表符号清掉了，这里补回。 */\n.codex-plus-markdown ul, .codex-plus-markdown ol { padding-left: 22px; }\n.codex-plus-markdown ul { list-style: disc; }\n.codex-plus-markdown ul ul { list-style: circle; }\n.codex-plus-markdown ol { list-style: decimal; }\n.codex-plus-markdown li { display: list-item; }\n.codex-plus-markdown li + li { margin-top: 2px; }\n.codex-plus-markdown li > ul, .codex-plus-markdown li > ol { margin: 2px 0 0; }\n.codex-plus-markdown li.codex-plus-markdown-task { list-style: none; margin-left: -20px; }\n.codex-plus-markdown li.codex-plus-markdown-task input { margin: 0 6px 0 0; vertical-align: -1px; }\n.codex-plus-markdown a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }\n.codex-plus-markdown a:hover { text-decoration: underline; }\n.codex-plus-markdown code { padding: 1px 5px; border-radius: 4px; background: var(--codex-plus-bg-hover); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .88em; }\n.codex-plus-markdown pre { overflow: auto; padding: 12px 14px; border-radius: 8px; background: var(--codex-plus-bg-hover); line-height: 1.5; }\n.codex-plus-markdown pre code { padding: 0; background: transparent; font-size: 12px; white-space: pre; }\n.codex-plus-markdown blockquote { padding: 0 0 0 12px; border-left: 3px solid var(--codex-plus-border); color: var(--codex-plus-text-secondary); }\n.codex-plus-markdown hr { height: 1px; margin: 20px 0; border: 0; background: var(--codex-plus-border-subtle); }\n.codex-plus-markdown img { max-width: 100%; vertical-align: middle; }\n.codex-plus-markdown .codex-plus-markdown-table { overflow-x: auto; }\n.codex-plus-markdown table { border-collapse: collapse; font-size: 13px; }\n.codex-plus-markdown th, .codex-plus-markdown td { padding: 6px 12px; border: 1px solid var(--codex-plus-border-subtle); }\n.codex-plus-markdown th { background: var(--codex-plus-bg-hover); font-weight: 600; }\n";
 /**
@@ -4543,6 +8207,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
    * 原生打开 0.3s、收起 0.2s，卡片淡入淡出，同时横移 1.5 个 --spacing。
    */
   const codexPlusSidebarPeekEase = "linear(0, 0.07, 0.218, 0.383, 0.537, 0.666, 0.768, 0.844, 0.899, 0.937, 0.962, 0.979, 0.989, 0.995, 0.999, 1 75%, 1)";
+  const codexPlusHideIdleSidebarIcons = typeof window === "undefined" || window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
 
   /**
    * 装上 / 换掉样式表。版本 = 手写版本号前缀 + 样式全文的哈希：改了任何 CSS，重新注入（不刷新页面）时
@@ -4709,6 +8374,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-token-bg-secondary, transparent);
         color: var(--color-token-text-primary, inherit);
       }
+      ${codexPlusHideIdleSidebarIcons ? `
+      /* 不让整列透明按钮的 SVG 也参与图层合成（#3858）。保留按钮、可访问名称和占位，
+         悬停、键盘焦点及打开菜单时沿用原生图标。 */
+      [data-codex-delete-row="true"]:not(:hover):not(:focus-within):not(.codex-session-more-open) .${actionGroupClass} .codex-session-action-inner {
+        visibility: hidden;
+      }
+      ` : ""}
+      [data-codex-delete-row="true"] .${actionGroupClass}:focus-within,
       [data-codex-delete-row="true"]:hover .${actionGroupClass} {
         opacity: 1;
         pointer-events: auto;
@@ -4910,10 +8583,75 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-backend-indicator[data-status="failed"] { background: var(--codex-plus-danger); }
       .codex-plus-backend-indicator[data-status="checking"] { background: var(--codex-plus-warning); }
       .codex-plus-backend-indicator[data-status="degraded"] { background: var(--codex-plus-warning); }
+      .codex-plus-project-index {
+        margin-inline: var(--padding-row-x, 8px); font-size: 13px; color: var(--color-text-primary, inherit);
+        -webkit-app-region: no-drag;
+      }
+      .codex-plus-project-index button {
+        display: block; height: var(--height-token-row, 30px); padding-inline: 8px;
+        border-radius: var(--radius-row, 10px); text-align: start; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      }
+      .codex-plus-project-index button:hover { background: var(--color-token-list-hover-background, var(--codex-plus-bg-selected)); }
+      .cpp-index-row { display: flex; align-items: center; min-width: 0; }
+      .cpp-index-row > button:first-child { flex: 1; min-width: 0; }
+      .cpp-index-row > button:not(:first-child) { width: 28px; color: var(--color-text-tertiary, inherit); padding: 0; text-align:center; }
+      .cpp-index-row[data-marked="true"] { color: var(--color-text-accent, light-dark(#0169cc,#339cff)); font-weight: 500; }
+      .cpp-index-row[data-marked="true"] > button:last-child { color: inherit; }
+      .codex-plus-project-index > .cpp-index-row:first-child, .cpp-index-hint { color: var(--color-text-tertiary, inherit); font-size: 13px; }
+      .cpp-index-items { max-height: min(38vh, 360px); overflow-y: auto; overscroll-behavior: contain; }
+      .cpp-index-items > button, .cpp-index-choices > button { padding-inline-start: 25px; width: 100%; }
+      .cpp-index-hint { padding: 6px 8px; }
+      .cpp-index-search { box-sizing: border-box; width: 100%; min-width: 0; height: var(--height-token-row,30px); margin-block: 3px; padding-inline: 8px; border-radius: 8px; background: var(--color-token-list-hover-background,var(--codex-plus-bg-selected)); }
+      .codex-plus-quota {
+        display: grid; grid-template-columns: auto minmax(16px, 1fr) auto auto; align-items: center;
+        flex: 0 0 auto; gap: 1px 8px; margin: 2px 8px; padding: 4px 8px; border-radius: 8px;
+        font-size: 12px; color: var(--color-text-secondary, inherit); font-variant-numeric: tabular-nums;
+        line-height: 18px; white-space: nowrap; -webkit-app-region: no-drag;
+      }
+      .codex-plus-quota[data-compact="true"] { display: flex; gap: 6px; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-quota[data-compact="true"] > span:nth-child(3) { border-inline-start: 1px solid var(--codex-plus-border); padding-inline-start: 7px; }
+      .codex-plus-quota[data-slot="toolbar"] { margin: 0; height: 28px; max-width: 200px; overflow: hidden; }
+      .codex-plus-quota[data-slot="composer"] { width: min(100%, 260px); margin: 4px auto 0; }
+      .codex-plus-quota [data-low="true"] { color: var(--color-text-warning, var(--color-text-primary, currentColor)); font-weight: 600; }
+      .codex-plus-quota-options[hidden] { display: none; }
+      .codex-plus-quota:hover { background: var(--color-token-list-hover-background, var(--codex-plus-bg-selected)); }
+      .codex-plus-quota[data-compact="false"] > :nth-child(4n) { color: var(--color-text-tertiary, inherit); text-align: end; }
+      .codex-plus-quota-track { height: 4px; border-radius: 4px; background: var(--color-border-subtle, var(--codex-plus-border)); }
+      .codex-plus-quota-track span { display: block; height: 100%; border-radius: inherit; background: var(--color-text-accent, light-dark(#0169cc, #339cff)); }
+      @media (forced-colors: active) { .codex-plus-quota-track span { forced-color-adjust: none; background: Highlight; } }
       #${codexPlusSidebarNavId} {
         position: relative;
         flex: 0 0 auto;
+        display: flex;
+        flex-direction: column;
       }
+      #${codexPlusSidebarNavId} button[hidden] { display: none; }
+      [data-codex-plus-customize] > div:hover, [data-codex-plus-more]:hover {
+        background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected));
+      }
+      button[data-codex-plus-more] {
+        display: flex; justify-content: flex-start; align-items: center; width: 100%; text-align: start;
+        padding-inline-start: var(--plus-menu-inset, 12px);
+      }
+      button[data-codex-plus-more] > span {
+        display: flex; flex: 1; justify-content: flex-start; gap: var(--plus-menu-gap, 8px);
+      }
+      .sidebar-navigation[style*="--codex-plus-sidebar-rows"]:has([data-codex-plus-customize]) {
+        --sidebar-customization-row-count: var(--codex-plus-sidebar-rows) !important;
+      }
+      [data-codex-plus-customize] { flex: none; border-top: 1px solid var(--codex-plus-border); }
+      [data-codex-plus-customize] > div {
+        display: flex; border-radius: var(--radius-row, 10px); height: var(--height-token-row, 30px);
+      }
+      [data-codex-plus-customize] [role="checkbox"]::before {
+        content: ""; width: 15px; height: 15px; border-radius: 50%; border: 1px solid currentColor; opacity: .6;
+      }
+      [data-codex-plus-customize] [aria-checked="true"]::before {
+        content: "✓"; background: var(--color-text-accent, Highlight); color: white;
+        border: none; text-align: center; line-height: 15px; opacity: 1;
+      }
+      [data-codex-plus-customize] button + button { width: 24px; cursor: grab; touch-action: none; }
+      :is([data-codex-plus-customize], [data-codex-plus-more]) .codex-plus-sidebar-nav-icon svg { width: 16px; height: 16px; }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-icon {
         width: var(--icon-leading-size, 16px);
         height: var(--icon-leading-size, 16px);
@@ -4941,10 +8679,10 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="failed"] { background: var(--codex-plus-danger, #dc2626); }
       #${codexPlusSidebarNavId} .codex-plus-sidebar-nav-status[data-status="checking"] { background: var(--codex-plus-warning, #d97706); }
-      #${codexPlusSidebarNavId} button[data-active="true"] {
-        background: var(--codex-plus-bg-selected);
-        color: var(--codex-plus-text);
-      }
+      #${codexPlusSidebarNavId} button:hover { background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected)); }
+      #${codexPlusSidebarNavId} button[data-active="true"] { background: var(--codex-plus-bg-selected); color: var(--codex-plus-text); }
+      html[data-codex-plus-page-open] [data-sidebar-primary-navigation] .sidebar-item[aria-current="page"]:not([data-codex-plus-sidebar-nav] *, :hover, [aria-expanded="true"])
+        { background-color: transparent !important; }
       /* 插件页「公开」页签的本机分类标题：点了看这一类的全部（选择器与 62-plugin-market-adapter 的 codexPlusPluginCategoryTitle 一致）。 */
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*)) { cursor: pointer; }
       html[data-codex-plus-plugin-categories] section[id^="plugins-"]:not([id^="plugins-marketplace-"], #plugins-created-by-you, #plugins-shared-with-you) > [data-slot="section-header"] > h2:not(:has(*))::after {
@@ -5270,20 +9008,20 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         position: relative;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon svg {
-        width: 19px;
-        height: 19px;
+        width: var(--codex-plus-rail-icon-size, 19px);
+        height: var(--codex-plus-rail-icon-size, 19px);
         display: block;
       }
       [data-codex-plus-rail] .codex-plus-rail-icon .codex-plus-rail-logo {
-        width: 20px;
-        height: 20px;
+        width: var(--codex-plus-rail-icon-size, 20px);
+        height: var(--codex-plus-rail-icon-size, 20px);
         display: block;
         pointer-events: none;
         user-select: none;
@@ -6818,6 +10556,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       .codex-plus-skin-toolbar-actions, .codex-plus-skin-editor-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
       .codex-plus-skin-inline { display: inline-flex; flex-wrap: nowrap; align-items: center; gap: 10px; flex-shrink: 0; white-space: nowrap; }
       .codex-plus-skin .codex-plus-action-button { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; }
+      .codex-plus-skin .codex-plus-row .codex-plus-action-button { padding: 0 8px; }
       .codex-plus-skin .codex-plus-action-button[data-primary="true"]:not(:disabled) { background: var(--codex-plus-text); color: var(--codex-plus-bg-primary); border-color: transparent; }
       .codex-plus-skin .codex-plus-action-button[data-danger="true"]:not(:disabled) { color: var(--codex-plus-danger, #dc2626); }
       .codex-plus-skin .codex-plus-action-button:disabled { opacity: .5; cursor: default; }
@@ -7944,793 +11683,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     }
   }
 
-  // Dream skin runtime is adapted from Fei-Away/Codex-Dream-Skin's renderer injection.
-  function dreamSkinStylePreset(id, stylePreset) {
-    const preset = String(stylePreset || "").trim();
-    if (preset && preset !== "dream-original") return preset;
-    return ({
-      "caishen-lite": "caishen-lite",
-      "caishen-max": "caishen-max",
-      "caishen-readable": "caishen-readable",
-      "export-night": "export-night",
-      "global-founder-bright": "global-founder-bright",
-      "mythic-guardian-noir": "mythic-guardian-noir",
-      "codex-snow-skin": "codex-snow",
-      "glass-vision": "glass-vision",
-      "preset-midnight-aurora": "midnight-aurora",
-      "preset-amber-dusk": "amber-dusk",
-      "preset-forest-mist": "forest-mist",
-      "preset-cyber-neon": "cyber-neon",
-      "preset-sakura-dawn": "sakura-dawn",
-    })[String(id || "").trim()] || "dream-original";
-  }
-
-  function dreamSkinThemeConfig(theme) {
-    const fallback = window.__CODEX_PLUS_DREAM_SKIN_THEME__ || {};
-    const value = theme && typeof theme === "object" ? theme : fallback;
-    const colors = value.colors && typeof value.colors === "object" ? value.colors : fallback.colors || {};
-    return {
-      schemaVersion: value.schemaVersion === 1 ? 1 : 1,
-      id: String(value.id || fallback.id || "custom"),
-      name: String(value.name || fallback.name || "Dream Skin"),
-      stylePreset: dreamSkinStylePreset(
-        value.id || fallback.id,
-        value.stylePreset || fallback.stylePreset,
-      ),
-      brandSubtitle: String(value.brandSubtitle || fallback.brandSubtitle || "CODEX DREAM SKIN"),
-      statusText: String(value.statusText || fallback.statusText || "DREAM SKIN ONLINE"),
-      quote: String(value.quote || fallback.quote || "MAKE SOMETHING WONDERFUL"),
-      tagline: String(value.tagline || fallback.tagline || "把喜欢的画面变成可交互的 Codex 工作台。"),
-      projectPrefix: String(value.projectPrefix || fallback.projectPrefix || "选择项目 · "),
-      projectLabel: String(value.projectLabel || fallback.projectLabel || "◉  选择项目"),
-      colors: { ...(fallback.colors || {}), ...colors },
-    };
-  }
-
-  function dreamSkinCssString(value) {
-    return JSON.stringify(String(value ?? ""));
-  }
-
-  function dreamSkinParseRgb(value) {
-    if (!value || value === "transparent") return null;
-    const text = String(value).trim();
-    const hex = text.match(/^#([\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i)?.[1];
-    if (hex) {
-      const normalized = hex.length === 3
-        ? hex.split("").map((part) => `${part}${part}`).join("")
-        : hex.slice(0, 6);
-      return {
-        r: Number.parseInt(normalized.slice(0, 2), 16),
-        g: Number.parseInt(normalized.slice(2, 4), 16),
-        b: Number.parseInt(normalized.slice(4, 6), 16),
-      };
-    }
-    const match = text.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
-    if (!match) return null;
-    return { r: Number(match[1]), g: Number(match[2]), b: Number(match[3]) };
-  }
-
-  function dreamSkinLuminance({ r, g, b }) {
-    const linear = [r, g, b].map((color) => {
-      const value = color / 255;
-      return value <= 0.03928 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
-    });
-    return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-  }
-
-  const codexPlusDreamSkinMainSurfaceMarker = "data-codex-plus-dream-skin-main-surface";
-
-  function ensureDreamSkinMainSurface() {
-    const existing = document.querySelector("main.main-surface");
-    if (existing) return existing;
-
-    // 优先按 `data-app-shell-main-surface` 属性找，和上游梦皮的选择器契约（shell-main）一致；
-    // 属性不受 CSS Modules 哈希格式变化影响（26.1029 把类名改成了 `MainContentSurface-哈希`，属性仍在）。
-    // 属性也没有时，再按类名找，新旧格式都认（#2893）。
-    const modularSurface = document.querySelector("main[data-app-shell-main-surface]")
-      || document.querySelector('main[class*="_MainContentSurface_"], main[class^="MainContentSurface-"], main[class*=" MainContentSurface-"]');
-    const mainCandidates = modularSurface ? [] : [...document.querySelectorAll("main")];
-    const shellMain = modularSurface || (mainCandidates.length === 1 ? mainCandidates[0] : null);
-    if (!shellMain) return null;
-
-    shellMain.classList.add("main-surface");
-    shellMain.setAttribute(codexPlusDreamSkinMainSurfaceMarker, "true");
-    return shellMain;
-  }
-
-  function clearDreamSkinMainSurfaceCompatibility() {
-    document.querySelectorAll(`main[${codexPlusDreamSkinMainSurfaceMarker}="true"]`).forEach((node) => {
-      node.classList.remove("main-surface");
-      node.removeAttribute(codexPlusDreamSkinMainSurfaceMarker);
-    });
-  }
-
-  function detectDreamSkinShellMode() {
-    const root = document.documentElement;
-    const body = document.body;
-    const classText = `${root?.className || ""} ${body?.className || ""}`.toLowerCase();
-
-    if (/\b(dark|theme-dark|appearance-dark)\b/.test(classText)) return "dark";
-    if (/\b(light|theme-light|appearance-light)\b/.test(classText)) return "light";
-
-    const dataTheme = (
-      root?.getAttribute("data-theme") ||
-      root?.getAttribute("data-appearance") ||
-      root?.getAttribute("data-color-mode") ||
-      body?.getAttribute("data-theme") ||
-      body?.getAttribute("data-appearance") ||
-      ""
-    ).toLowerCase();
-    if (dataTheme.includes("dark")) return "dark";
-    if (dataTheme.includes("light")) return "light";
-
-    const checked = document.querySelector('input[name="appearance-theme"]:checked');
-    if (checked) {
-      const label = (checked.getAttribute("aria-label") || checked.value || "").toLowerCase();
-      if (label.includes("暗") || label.includes("dark")) return "dark";
-      if (label.includes("浅") || label.includes("light")) return "light";
-      if (label.includes("系统") || label.includes("system")) {
-        return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "dark" : "light";
-      }
-    }
-
-    try {
-      const colorScheme = getComputedStyle(root).colorScheme || "";
-      if (colorScheme.includes("dark") && !colorScheme.includes("light")) return "dark";
-      if (colorScheme.includes("light") && !colorScheme.includes("dark")) return "light";
-    } catch {
-    }
-
-    const samples = [
-      body,
-      ensureDreamSkinMainSurface(),
-      document.querySelector("aside.app-shell-left-panel"),
-    ].filter(Boolean);
-    let lightVotes = 0;
-    let darkVotes = 0;
-    for (const element of samples) {
-      try {
-        const rgb = dreamSkinParseRgb(getComputedStyle(element).backgroundColor);
-        if (!rgb) continue;
-        const luminance = dreamSkinLuminance(rgb);
-        if (luminance >= 0.55) lightVotes += 1;
-        else if (luminance <= 0.25) darkVotes += 1;
-      } catch {
-      }
-    }
-    if (lightVotes > darkVotes) return "light";
-    if (darkVotes > lightVotes) return "dark";
-
-    try {
-      if (window.matchMedia("(prefers-color-scheme: dark)").matches) return "dark";
-    } catch {
-    }
-    return "light";
-  }
-
-  function dreamSkinThemeShellMode(theme) {
-    const background = dreamSkinParseRgb(theme?.colors?.background);
-    if (background) return dreamSkinLuminance(background) < 0.36 ? "dark" : "light";
-    return detectDreamSkinShellMode();
-  }
-
-  function dreamSkinArtBlobUrl(artDataUrl) {
-    if (!artDataUrl || !artDataUrl.startsWith("data:")) return "";
-    const comma = artDataUrl.indexOf(",");
-    if (comma < 0) return "";
-    const mime = /^data:([^;,]+)/.exec(artDataUrl)?.[1] || "image/png";
-    const binary = atob(artDataUrl.slice(comma + 1));
-    const bytes = new Uint8Array(binary.length);
-    for (let index = 0; index < binary.length; index += 1) {
-      bytes[index] = binary.charCodeAt(index);
-    }
-    return URL.createObjectURL(new Blob([bytes], { type: mime }));
-  }
-
-  function independentThemeDescriptor(stylePreset) {
-    const custom = (name, chromeMarkup) => ({
-      rootClass: `codex-theme-${name}`,
-      homeClass: `theme-${name}-home`,
-      shellClass: `theme-${name}-home-shell`,
-      chromeId: "codex-theme-chrome",
-      chromeClass: `theme-chrome-${name}`,
-      chromeMarkup,
-    });
-    const descriptors = {
-      "caishen-lite": custom("caishen-lite", `
-        <div class="csl-caption" data-theme-field="name"></div><div class="csl-seal">吉</div>`),
-      "caishen-max": custom("caishen-max", `
-        <div class="csm-banner" data-theme-field="name"></div><div class="csm-coins">◇ ◇ ◇</div>`),
-      "caishen-readable": custom("caishen-readable", ""),
-      "export-night": custom("export-night", `
-        <div class="exn-titlebar"><span data-theme-field="name"></span><span class="exn-cursor">█</span></div>`),
-      "global-founder-bright": custom("global-founder-bright", `
-        <div class="gfb-masthead"><span data-theme-field="name"></span><small data-theme-field="status"></small></div>`),
-      "mythic-guardian-noir": custom("mythic-guardian-noir", `
-        <div class="mgn-sigil"></div><div class="mgn-line"></div>`),
-      "midnight-aurora": custom("midnight-aurora", `
-        <div class="mda-arc"></div><div class="mda-star">✦</div>`),
-      "amber-dusk": custom("amber-dusk", `
-        <div class="abd-sun"></div><div class="abd-horizon"></div>`),
-      "forest-mist": custom("forest-mist", `
-        <div class="fm-branch"></div><div class="fm-leaf">⌁</div>`),
-      "cyber-neon": custom("cyber-neon", `
-        <div class="cn-index" data-theme-field="status"></div><div class="cn-scan"></div>`),
-      "sakura-dawn": custom("sakura-dawn", `
-        <div class="sd-petal">✿</div><div class="sd-rule"></div>`),
-      "codex-snow": {
-        rootClass: "codex-dream-skin",
-        homeClass: "dream-home",
-        shellClass: "dream-home-shell",
-        chromeId: "codex-dream-skin-chrome",
-        chromeClass: "",
-        chromeMarkup: `
-          <div class="dream-brand"><span class="dream-note">SKI</span><span><b>Snowline Codex</b><small>ice-blue training mode</small></span></div>
-          <div class="dream-signature">Freeski focus</div>
-          <div class="dream-sparkles"><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          <div class="dream-ribbon"><span>slopestyle</span><strong>double cork energy</strong><span>halfpipe</span></div>
-          <div class="dream-polaroid"></div>`,
-      },
-      "glass-vision": {
-        rootClass: "codex-glass-vision-skin",
-        homeClass: "glass-vision-home",
-        shellClass: "glass-vision-home-shell",
-        taskShellClass: "glass-vision-task-shell",
-        chromeId: "codex-glass-vision-skin-chrome",
-        chromeClass: "",
-        chromeMarkup: `
-          <div class="glass-vision-brand"><span class="glass-vision-orbit-mark"><i></i></span><span><b>GLASS VISION</b><small>SILVER BLUE · CELESTIAL</small></span></div>
-          <div class="glass-vision-status"><i></i><span>CRYSTAL FIELD</span></div>
-          <div class="glass-vision-atmosphere"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
-          <div class="glass-vision-orbit-lines"><i></i><i></i><i></i></div><div class="glass-vision-prism"></div>`,
-      },
-    };
-    if (descriptors[stylePreset]) return descriptors[stylePreset];
-    if (codexPlusDreamSkinPlatform === "windows") {
-      return {
-        rootClass: "codex-dream-skin",
-        homeClass: "dream-home",
-        shellClass: "dream-home-shell",
-        taskClass: "dream-task",
-        chromeId: "codex-dream-skin-chrome",
-        chromeClass: "",
-        chromeMarkup: "",
-      };
-    }
-    return {
-      rootClass: "codex-dream-skin",
-      homeClass: "dream-skin-home",
-      shellClass: "dream-skin-home-shell",
-      chromeId: "codex-dream-skin-chrome",
-      chromeClass: "",
-      chromeMarkup: `
-        <div class="dream-skin-brand"><span class="dream-skin-portal-mark">◉</span><span><b data-theme-field="name"></b><small data-theme-field="subtitle"></small></span></div>
-        <div class="dream-skin-status"><i></i><span data-theme-field="status"></span></div>
-        <div class="dream-skin-quote" data-theme-field="quote"></div>
-        <div class="dream-skin-particles"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="dream-skin-orbit"></div>`,
-    };
-  }
-
-  const dreamSkinCompanionId = "codex-dream-skin-companion";
-  const dreamSkinCompanionDataUrlPrefixes = [
-    "data:image/png;base64,",
-    "data:image/jpeg;base64,",
-    "data:image/webp;base64,",
-    "data:image/gif;base64,",
-  ];
-  const dreamSkinCompanionBase64Pattern = /^[a-z0-9+/=\s]+$/i;
-
-  function removeDreamSkinCompanion() {
-    document.getElementById(dreamSkinCompanionId)?.remove();
-  }
-
-  function dreamSkinCompanionConfig(theme) {
-    const companion = theme && theme.companion;
-    if (!companion || typeof companion !== "object" || companion.enabled === false) return null;
-    const dataUrl = typeof companion.dataUrl === "string" ? companion.dataUrl.trim() : "";
-    const prefix = dreamSkinCompanionDataUrlPrefixes.find((candidate) =>
-      dataUrl.toLowerCase().startsWith(candidate));
-    if (
-      !dataUrl
-      || dataUrl.length > 240_000
-      || !prefix
-      || !dreamSkinCompanionBase64Pattern.test(dataUrl.slice(prefix.length))
-    ) {
-      return null;
-    }
-    const width = Math.max(48, Math.min(Number(companion.width) || 96, 160));
-    const side = ["left", "right"].includes(companion.side) ? companion.side : "auto";
-    const offsetX = Math.max(-48, Math.min(Number(companion.offsetX) || 0, 48));
-    const offsetY = Math.max(-160, Math.min(Number(companion.offsetY) || 0, 160));
-    return { dataUrl, width, side, offsetX, offsetY };
-  }
-
-  function visibleDreamSkinComposer() {
-    return [...document.querySelectorAll(".composer-footer, .composer-surface-chrome")]
-      .map((node) => ({ node, rect: node.getBoundingClientRect?.() }))
-      .filter(({ rect }) => rect && rect.width > 200 && rect.height > 0)
-      .sort((left, right) => right.rect.bottom - left.rect.bottom)[0] || null;
-  }
-
-  function ensureDreamSkinCompanion(theme) {
-    const config = dreamSkinCompanionConfig(theme);
-    const composer = visibleDreamSkinComposer();
-    if (!config || !composer) {
-      removeDreamSkinCompanion();
-      return;
-    }
-
-    let companion = document.getElementById(dreamSkinCompanionId);
-    if (!companion) {
-      companion = document.createElement("img");
-      companion.id = dreamSkinCompanionId;
-      companion.alt = "";
-      companion.setAttribute("aria-hidden", "true");
-      Object.assign(companion.style, {
-        position: "fixed",
-        zIndex: "39",
-        height: "auto",
-        maxHeight: "160px",
-        objectFit: "contain",
-        pointerEvents: "none",
-        userSelect: "none",
-        filter: "drop-shadow(0 8px 14px rgba(0, 0, 0, .18))",
-        transition: "left 160ms ease, top 160ms ease, opacity 160ms ease",
-      });
-      document.body.appendChild(companion);
-    }
-    if (companion.src !== config.dataUrl) {
-      companion.onload = () => ensureDreamSkinCompanion(theme);
-      companion.src = config.dataUrl;
-    }
-
-    const renderedHeight = companion.naturalWidth > 0 && companion.naturalHeight > 0
-      ? Math.min(160, config.width * companion.naturalHeight / companion.naturalWidth)
-      : config.width;
-
-    const gap = 12;
-    const edge = 8;
-    const right = composer.rect.right + gap + config.offsetX;
-    const left = composer.rect.left - config.width - gap + config.offsetX;
-    const fitsRight = right + config.width <= window.innerWidth - edge;
-    const fitsLeft = left >= edge;
-    const useRight = config.side === "right"
-      ? fitsRight
-      : config.side === "left"
-        ? !fitsLeft && fitsRight
-        : fitsRight || !fitsLeft;
-
-    if (!fitsRight && !fitsLeft) {
-      companion.style.opacity = "0";
-      return;
-    }
-
-    const top = Math.max(
-      edge,
-      Math.min(
-        composer.rect.bottom - renderedHeight + config.offsetY,
-        window.innerHeight - renderedHeight - edge,
-      ),
-    );
-    companion.style.width = `${config.width}px`;
-    companion.style.left = `${Math.round(useRight ? right : left)}px`;
-    companion.style.top = `${Math.round(top)}px`;
-    companion.style.opacity = "1";
-  }
-
-  function clearDreamSkinPresentation() {
-    const root = document.documentElement;
-    for (const className of [...(root?.classList || [])]) {
-      if (
-        className === "codex-dream-skin"
-        || className === "codex-glass-vision-skin"
-        || className.startsWith("codex-theme-")
-      ) {
-        root?.classList.remove(className);
-      }
-    }
-    root?.removeAttribute("data-dream-shell");
-    root?.removeAttribute("data-codex-plus-dream-skin");
-    root?.style.removeProperty("--dream-art");
-    root?.style.removeProperty("--dream-skin-art");
-    [
-      "--ds-bg",
-      "--ds-panel",
-      "--ds-panel-2",
-      "--ds-green",
-      "--ds-lime",
-      "--ds-cyan",
-      "--ds-purple",
-      "--ds-text",
-      "--ds-muted",
-      "--ds-line",
-      "--dream-ink",
-      "--dream-purple",
-      "--dream-violet",
-      "--dream-pink",
-      "--dream-blush",
-      "--dream-pearl",
-      "--dream-line",
-      "--dream-skin-name",
-      "--dream-skin-tagline",
-      "--dream-skin-project-prefix",
-      "--dream-skin-project-label",
-    ].forEach((name) => root?.style.removeProperty(name));
-    document.querySelectorAll(".dream-home").forEach((node) => node.classList.remove("dream-home"));
-    document.querySelectorAll('[role="main"][data-dream-home-layout]').forEach((node) => {
-      node.removeAttribute("data-dream-home-layout");
-    });
-    document.querySelectorAll(".dream-home-shell").forEach((node) => node.classList.remove("dream-home-shell"));
-    document.querySelectorAll(".dream-skin-home").forEach((node) => node.classList.remove("dream-skin-home"));
-    document.querySelectorAll(".dream-skin-home-shell").forEach((node) => node.classList.remove("dream-skin-home-shell"));
-    document.querySelectorAll("[class]").forEach((node) => {
-      for (const className of [...node.classList]) {
-        if (
-          /^theme-[a-z0-9-]+-(?:home|home-shell|task|task-shell)$/.test(className)
-          || /^glass-vision-(?:home|home-shell|task|task-shell)$/.test(className)
-        ) {
-          node.classList.remove(className);
-        }
-      }
-    });
-    document.getElementById(codexPlusDreamSkinStyleId)?.remove();
-    document.getElementById("codex-plus-dream-skin-style")?.remove();
-    document.getElementById("codex-dream-skin-chrome")?.remove();
-    document.getElementById("codex-glass-vision-skin-chrome")?.remove();
-    document.getElementById("codex-theme-chrome")?.remove();
-    removeDreamSkinCompanion();
-    clearDreamSkinMainSurfaceCompatibility();
-    const state = window.__CODEX_DREAM_SKIN_STATE__;
-    const descriptor = state?.descriptor;
-    if (descriptor) {
-      root?.classList.remove(descriptor.rootClass);
-      for (const className of [descriptor.homeClass, descriptor.shellClass, descriptor.taskClass, descriptor.taskShellClass]) {
-        if (!className) continue;
-        document.querySelectorAll(`.${className}`).forEach((node) => node.classList.remove(className));
-      }
-      document.getElementById(descriptor.chromeId)?.remove();
-    }
-    root?.classList.remove("dream-theme-dark", "dream-theme-light");
-    root?.removeAttribute("data-codex-theme");
-    root?.removeAttribute("data-codex-theme-root");
-    [
-      "--theme-bg", "--theme-panel", "--theme-panel-alt", "--theme-accent",
-      "--theme-accent-alt", "--theme-secondary", "--theme-highlight", "--theme-text",
-      "--theme-muted", "--theme-line", "--theme-art", "--glass-vision-art",
-      "--dream-accent", "--dream-accent-ink",
-    ].forEach((name) => root?.style.removeProperty(name));
-  }
-
-  function cleanupDreamSkin() {
-    window.__CODEX_DREAM_SKIN_DISABLED__ = true;
-    const state = window.__CODEX_DREAM_SKIN_STATE__;
-    if (typeof state?.cleanup === "function" && state.cleanup !== cleanupDreamSkin) {
-      try {
-        state.cleanup();
-      } catch {
-      }
-    }
-    const remainingState = window.__CODEX_DREAM_SKIN_STATE__;
-    remainingState?.observer?.disconnect();
-    if (remainingState?.timer) clearInterval(remainingState.timer);
-    if (remainingState?.scheduler?.timeout) clearTimeout(remainingState.scheduler.timeout);
-    if (remainingState?.resizeHandler) window.removeEventListener("resize", remainingState.resizeHandler);
-    if (remainingState?.mediaHandler && remainingState?.mediaQuery) {
-      try {
-        remainingState.mediaQuery.removeEventListener("change", remainingState.mediaHandler);
-      } catch {
-      }
-    }
-    if (remainingState?.artUrl) URL.revokeObjectURL(remainingState.artUrl);
-    delete window.__CODEX_DREAM_SKIN_STATE__;
-    window.__CODEX_GLASS_VISION_SKIN_DISABLED__ = true;
-    const glassState = window.__CODEX_GLASS_VISION_SKIN_STATE__;
-    try {
-      glassState?.cleanup?.();
-    } catch {
-    }
-    delete window.__CODEX_GLASS_VISION_SKIN_STATE__;
-    clearDreamSkinPresentation();
-  }
-
-  window.__CODEX_PLUS_CLEAR_DREAM_SKIN__ = cleanupDreamSkin;
-
-  function dreamSkinContentSignature(value) {
-    const text = String(value || "");
-    let hash = 2166136261;
-    for (let index = 0; index < text.length; index += 1) {
-      hash ^= text.charCodeAt(index);
-      hash = Math.imul(hash, 16777619);
-    }
-    return `${text.length}-${(hash >>> 0).toString(16)}`;
-  }
-
-  function applyIndependentThemeVariables(root, shell, theme, descriptor, artSource) {
-    const colors = theme.colors || {};
-    const accent = colors.accent || (shell === "light" ? "#d85c6c" : "#76e6cc");
-    const accentAlt = colors.accentAlt || accent;
-    const secondary = colors.secondary || (shell === "light" ? "#e7a3ad" : "#65bde8");
-    const variables = {
-      "--theme-bg": colors.background || (shell === "light" ? "#f6f3f4" : "#071116"),
-      "--theme-panel": colors.panel || (shell === "light" ? "#ffffff" : "#0b1a20"),
-      "--theme-panel-alt": colors.panelAlt || (shell === "light" ? "#fff8f9" : "#10272c"),
-      "--theme-accent": accent,
-      "--theme-accent-alt": accentAlt,
-      "--theme-secondary": secondary,
-      "--theme-highlight": colors.highlight || accentAlt,
-      "--theme-text": colors.text || (shell === "light" ? "#201b1c" : "#edf7f3"),
-      "--theme-muted": colors.muted || (shell === "light" ? "#6c6062" : "#9db7ae"),
-      "--theme-line": colors.line || (shell === "light" ? "rgba(90, 64, 68, .18)" : "rgba(150, 220, 200, .24)"),
-      "--theme-art": artSource,
-      "--dream-art": artSource,
-      "--dream-skin-art": artSource,
-      "--glass-vision-art": artSource,
-      "--dream-accent": accent,
-      "--dream-accent-ink": colors.panel || "#ffffff",
-    };
-    for (const [name, value] of Object.entries(variables)) {
-      if (typeof value === "string" && value) root.style.setProperty(name, value);
-    }
-    root.style.setProperty("--dream-skin-name", dreamSkinCssString(theme.name || "Codex Dream Skin"));
-    root.style.setProperty("--dream-skin-tagline", dreamSkinCssString(theme.tagline || "把喜欢的画面变成可交互的 Codex 工作台。"));
-    root.style.setProperty("--dream-skin-project-prefix", dreamSkinCssString(theme.projectPrefix || "选择项目 · "));
-    root.style.setProperty("--dream-skin-project-label", dreamSkinCssString(theme.projectLabel || "◉  选择项目"));
-    root.classList.toggle("dream-theme-dark", shell === "dark");
-    root.classList.toggle("dream-theme-light", shell === "light");
-    const preset = theme.stylePreset || "dream-original";
-    if (root.getAttribute("data-codex-theme") !== preset) root.setAttribute("data-codex-theme", preset);
-    if (root.getAttribute("data-codex-theme-root") !== descriptor.rootClass) {
-      root.setAttribute("data-codex-theme-root", descriptor.rootClass);
-    }
-  }
-
-  function installDreamSkin(settings) {
-    const theme = dreamSkinThemeConfig(settings.dreamSkinThemeConfig);
-    const styles = window.__CODEX_PLUS_DREAM_SKIN_STYLES__ || {};
-    const descriptor = independentThemeDescriptor(theme.stylePreset);
-    const cssText = String(styles[theme.stylePreset] || styles["dream-original"] || "");
-    const artDataUrl = String(window.__CODEX_PLUS_DREAM_SKIN_ART__ || "");
-    const themeSignature = dreamSkinContentSignature(JSON.stringify(theme));
-    const artSignature = String(window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ || dreamSkinContentSignature(artDataUrl));
-    const version = `codex-plus:independent:${codexPlusDreamSkinPlatform}:r${codexPlusDreamSkinRevision}:${theme.stylePreset}:${themeSignature}:${artSignature}:${cssText.length}`;
-    const existingState = window.__CODEX_DREAM_SKIN_STATE__;
-    if (existingState?.version === version && typeof existingState.ensure === "function") {
-      window.__CODEX_DREAM_SKIN_DISABLED__ = false;
-      existingState.ensure();
-      return;
-    }
-
-    cleanupDreamSkin();
-    window.__CODEX_DREAM_SKIN_DISABLED__ = false;
-    const artUrl = dreamSkinArtBlobUrl(artDataUrl);
-    const artSource = artUrl ? `url("${artUrl}")` : "none";
-
-    const ensureStyle = (root) => {
-      let style = document.getElementById(codexPlusDreamSkinStyleId);
-      if (!style) {
-        style = document.createElement("style");
-        style.id = codexPlusDreamSkinStyleId;
-        (document.head || root).appendChild(style);
-      }
-      if (style.dataset.independentThemeVersion !== version) {
-        style.textContent = cssText;
-        style.dataset.independentThemeVersion = version;
-      }
-    };
-
-    const ensure = () => {
-      if (window.__CODEX_DREAM_SKIN_DISABLED__) return;
-      const root = document.documentElement;
-      if (!root || !document.body) return;
-      const shellMain = ensureDreamSkinMainSurface();
-      if (!shellMain) {
-        clearDreamSkinPresentation();
-        return;
-      }
-
-      root.classList.add(descriptor.rootClass);
-      root.setAttribute("data-codex-plus-dream-skin", "true");
-      const shell = dreamSkinThemeShellMode(theme);
-      root.setAttribute("data-dream-shell", shell);
-      applyIndependentThemeVariables(root, shell, theme, descriptor, artSource);
-      ensureStyle(root);
-      ensureDreamSkinCompanion(theme);
-
-      const homeIndicator = document.querySelector('[data-testid="home-icon"]');
-      const homeCandidate = homeIndicator?.closest('[role="main"]')
-        || [...document.querySelectorAll('[role="main"]')].find((candidate) =>
-          candidate.querySelector('[data-feature="game-source"]')
-          && candidate.querySelector('.group\\/home-suggestions'))
-        || null;
-      const homeHasClassicChrome = !!(
-        homeCandidate
-        && homeCandidate.querySelector('[data-feature="game-source"]')
-        && (
-          homeCandidate.querySelector('.group\\/home-suggestions')
-          || homeCandidate.querySelector('[class*="home-suggestions"]')
-          || homeCandidate.querySelector('[class*="_homeUtilityBar_"], [class^="homeUtilityBar-"], [class*=" homeUtilityBar-"]')
-        )
-      );
-      const home = homeHasClassicChrome ? homeCandidate : null;
-      for (const candidate of document.querySelectorAll(`[role="main"].${descriptor.homeClass}`)) {
-        if (candidate !== home && candidate !== homeCandidate) candidate.classList.remove(descriptor.homeClass);
-      }
-      if (home) home.classList.add(descriptor.homeClass);
-      else if (homeCandidate && descriptor.homeClass) homeCandidate.classList.add(descriptor.homeClass);
-      if (descriptor.taskClass) {
-        for (const candidate of document.querySelectorAll('[role="main"]')) {
-          candidate.classList.toggle(descriptor.taskClass, candidate !== home && candidate !== homeCandidate);
-        }
-      }
-      for (const candidate of document.querySelectorAll('[role="main"]')) {
-        if (candidate === home) {
-          const hero = candidate.querySelector(':scope > div > div > div');
-          const structured = !!(hero && hero.querySelector('[data-feature="game-source"], [data-testid="home-icon"]'));
-          candidate.setAttribute('data-dream-home-layout', structured ? 'structured' : 'soft');
-        } else {
-          candidate.setAttribute('data-dream-home-layout', 'soft');
-        }
-      }
-      shellMain.classList.toggle(descriptor.shellClass, Boolean(homeCandidate));
-      if (descriptor.taskShellClass) shellMain.classList.toggle(descriptor.taskShellClass, !home);
-
-      let chrome = document.getElementById(descriptor.chromeId);
-      if (!chrome || chrome.parentElement !== document.body) {
-        chrome?.remove();
-        chrome = document.createElement("div");
-        chrome.id = descriptor.chromeId;
-        chrome.setAttribute("aria-hidden", "true");
-        chrome.innerHTML = descriptor.chromeMarkup;
-        document.body.appendChild(chrome);
-      }
-      if (chrome.className !== descriptor.chromeClass) chrome.className = descriptor.chromeClass;
-      const fields = {
-        name: theme.name || "Codex Dream Skin",
-        subtitle: theme.brandSubtitle || "CODEX DREAM SKIN",
-        status: theme.statusText || "THEME ONLINE",
-        quote: theme.quote || "MAKE SOMETHING WONDERFUL",
-      };
-      for (const [field, value] of Object.entries(fields)) {
-        const target = chrome.querySelector(`[data-theme-field="${field}"]`);
-        if (target && target.textContent !== value) target.textContent = value;
-      }
-      const shellBox = shellMain.getBoundingClientRect();
-      chrome.style.left = `${Math.round(shellBox.left)}px`;
-      chrome.style.top = `${Math.round(shellBox.top)}px`;
-      chrome.style.width = `${Math.round(shellBox.width)}px`;
-      chrome.style.height = `${Math.round(shellBox.height)}px`;
-      chrome.classList.toggle(descriptor.shellClass, Boolean(home));
-      if (descriptor.taskShellClass) chrome.classList.toggle(descriptor.taskShellClass, !home);
-      chrome.dataset.dreamShell = shell;
-    };
-
-    const scheduler = { timeout: null };
-    const scheduleEnsure = () => {
-      if (scheduler.timeout) clearTimeout(scheduler.timeout);
-      scheduler.timeout = setTimeout(() => {
-        scheduler.timeout = null;
-        ensure();
-      }, 180);
-    };
-    const observer = new MutationObserver((records) => {
-      // 跳过自身节点与会话流式输出，避免对话打字期间频繁重置 180ms 定时器触发整页排版计算。
-      const relevant = records.some((record) => {
-        if (record.target === document.documentElement) return true;
-        const el = record.target?.nodeType === Node.ELEMENT_NODE ? record.target : record.target?.parentElement;
-        if (!el) return false;
-        if (el.closest?.("[data-codex-plus-ext], .thread-scroll-container")) return false;
-        if (el.id === descriptor.chromeId || el.closest?.(`#${descriptor.chromeId}`)) return false;
-        return true;
-      });
-      if (relevant) scheduleEnsure();
-    });
-    observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-      attributes: true,
-      attributeFilter: ["class", "data-theme", "data-appearance", "data-color-mode"],
-    });
-    const timer = setInterval(() => {
-      if (document.visibilityState !== "hidden") ensure();
-    }, 4000);
-    const resizeHandler = scheduleEnsure;
-    window.addEventListener("resize", resizeHandler, { passive: true });
-
-    let mediaQuery = null;
-    let mediaHandler = null;
-    try {
-      mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-      mediaHandler = scheduleEnsure;
-      mediaQuery.addEventListener("change", mediaHandler);
-    } catch {
-    }
-
-    window.__CODEX_DREAM_SKIN_STATE__ = {
-      ensure,
-      cleanup: cleanupDreamSkin,
-      observer,
-      timer,
-      scheduler,
-      resizeHandler,
-      mediaQuery,
-      mediaHandler,
-      artUrl,
-      version,
-      descriptor,
-      themeId: theme.id || "custom",
-      detectShellMode: detectDreamSkinShellMode,
-    };
-    ensure();
-  }
-
-  /**
-   * 本轮皮肤刷新该做什么（纯函数，供测试切片）：
-   *   - "cleanup"：设置明确关闭或暂停皮肤；
-   *   - "install"：内置运行时按设置安装；
-   *   - "ensure"：外部运行时已在页面里，补主区域兼容标记并刷新；
-   *   - "idle"：外部运行时未安装、设置也还没读到，只做无副作用的刷新。
-   * 外部运行时由注入脚本按注入时的设置直接安装。重启 Codex 后首次 /backend/status
-   * 可能超时、页面还会被启动壳自救重载（#2680），这期间设置读不到，不能因此不补
-   * 主区域兼容标记，否则皮肤选择器对不上主区域，整页看起来没换肤。
-   */
-  function dreamSkinRefreshAction({ enabled, paused, backendLoaded, externalRuntime, runtimeInstalled }) {
-    if (externalRuntime) {
-      if (backendLoaded) return enabled && !paused ? "ensure" : "cleanup";
-      return runtimeInstalled ? "ensure" : "idle";
-    }
-    return enabled && !paused ? "install" : "cleanup";
-  }
-
-  let dreamSkinCleanupRoot = null;
-
-  function refreshDreamSkin() {
-    const settings = codexPlusSettings();
-    const runtimeState = window.__CODEX_DREAM_SKIN_STATE__ || window.__CODEX_GLASS_VISION_SKIN_STATE__;
-    const action = dreamSkinRefreshAction({
-      enabled: !!settings.dreamSkinEnabled && !globalThis.__codexPlusBuiltinInactive?.has("dream-skin"),
-      paused: !!settings.dreamSkinPaused,
-      backendLoaded: !!codexPlusBackendSettingsLoaded,
-      externalRuntime: !!window.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__,
-      runtimeInstalled: !!runtimeState,
-    });
-    if (action === "cleanup") {
-      const root = document.documentElement;
-      // 首次仍清旧残留；关闭后不再每轮扫描全页，新运行时或根节点出现时重新清理。
-      if (!root || dreamSkinCleanupRoot !== root || runtimeState) {
-        cleanupDreamSkin();
-        dreamSkinCleanupRoot = root;
-      }
-      return;
-    }
-    dreamSkinCleanupRoot = null;
-    if (action === "ensure" || action === "install") ensureDreamSkinMainSurface();
-    if (window.__CODEX_PLUS_EXTERNAL_DREAM_SKIN_RUNTIME__) {
-      const state = runtimeState;
-      state?.ensure?.();
-      ensureDreamSkinCompanion(
-        window.__CODEX_PLUS_DREAM_SKIN_THEME__ || settings.dreamSkinThemeConfig,
-      );
-      return;
-    }
-    installDreamSkin(settings);
-  }
-
-  function applyDreamSkinLiveUpdate(payload) {
-    if (!payload || String(payload.revision || "") !== codexPlusDreamSkinRevision) return false;
-    if (typeof payload.artDataUrl === "string" && payload.artDataUrl) {
-      window.__CODEX_PLUS_DREAM_SKIN_ART__ = payload.artDataUrl;
-    }
-    window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__ = String(payload.artSignature || "");
-    window.__CODEX_PLUS_DREAM_SKIN_THEME__ = payload.theme && typeof payload.theme === "object" ? payload.theme : {};
-    codexPlusBackendSettings.codexAppDreamSkinEnabled = true;
-    codexPlusBackendSettings.codexAppDreamSkinPaused = false;
-    codexPlusBackendSettings.codexAppDreamSkinThemeConfig = window.__CODEX_PLUS_DREAM_SKIN_THEME__;
-    refreshDreamSkin();
-    return true;
-  }
-
-  window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__ = codexPlusDreamSkinRevision;
-  window.__CODEX_PLUS_APPLY_DREAM_SKIN__ = applyDreamSkinLiveUpdate;
+  // Dream skin runtime: optional module (#3825).
 
   function setCodexPlusSetting(key, value) {
     const backendKey = codexPlusBackendSettingMap[key];
@@ -10050,6 +13003,24 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         signal?.throwIfAborted();
         let resumeParams = codexThreadProviderResumeParams(threadId, targetProvider, params, current.thread);
         if (managed) resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, hostId);
+        let appliedContext = null;
+        if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+            && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+          try {
+            const modelHint = String(resumeParams.model || current.thread?.model || "").trim();
+            appliedContext = await codexThreadRuntimeContext(
+              modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+              true,
+            );
+            signal?.throwIfAborted();
+            if (appliedContext) {
+              resumeParams = { ...resumeParams, config: codexThreadContextConfig(resumeParams.config, appliedContext) };
+            }
+          } catch (error) {
+            signal?.throwIfAborted();
+            appliedContext = null;
+          }
+        }
         state.resuming = ++codexThreadProviderResumeSequence;
         try {
           const resumed = await sendRequest("thread/resume", resumeParams,
@@ -10059,6 +13030,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           if (signature() !== before) throw new Error("供应商配置已变化，请重新打开会话");
           state.client = client;
           state.preparedProvider = targetProvider;
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
         } finally {
           state.resuming = null;
         }
@@ -10258,6 +13237,24 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
             model: settings?.model ?? params.model ?? read.thread.model ?? null,
             config: effort === null ? {} : { model_reasoning_effort: effort },
           };
+          let appliedContext = null;
+          if (typeof codexPerModelContextEnabled === "function" && codexPerModelContextEnabled()
+              && typeof codexThreadRuntimeContext === "function" && typeof codexThreadContextConfig === "function") {
+            try {
+              const modelHint = String(resumeParams.model || read.thread?.model || "").trim();
+              appliedContext = await codexThreadRuntimeContext(
+                modelHint ? { ...resumeParams, threadId, model: modelHint } : { ...resumeParams, threadId },
+                true,
+              );
+              signal.throwIfAborted();
+              if (appliedContext) {
+                resumeParams.config = codexThreadContextConfig(resumeParams.config, appliedContext);
+              }
+            } catch (error) {
+              signal.throwIfAborted();
+              appliedContext = null;
+            }
+          }
           let unloaded = read.thread.status.type === "notLoaded";
           let resumed;
           if (client && !unloaded) {
@@ -10310,6 +13307,14 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
             signal.throwIfAborted();
           }
           if (resumed.modelProvider !== provider) throw new Error("会话尚未切换到目标供应商，请重试");
+          if (appliedContext) {
+            const actualModel = String(resumed?.model || resumed?.thread?.model || "").trim();
+            if (!actualModel || actualModel === appliedContext.model) {
+              const contexts = window.__codexPlusThreadContexts ||= new Map();
+              contexts.set(threadId, appliedContext.signature);
+              if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
+            }
+          }
           if (effort === null) {
             const collaborationMode = params.collaborationMode?.mode
               ? params.collaborationMode : resumed.collaborationMode;
@@ -12034,7 +15039,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     loadBackendSettings().then((loaded) => {
       if (loaded) {
         scan();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
         return;
@@ -12141,6 +15146,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       button.dataset.enabled = enabled;
       button.setAttribute("aria-checked", enabled);
     });
+    // 下拉型设置行（control: "select"）：值变了跟着同步；函数定义在后面，typeof 守卫让切片测试也能跑。
+    if (typeof mountCodexPlusBackendSelectMenus === "function") mountCodexPlusBackendSelectMenus();
     syncCodexPlusSettingsCatalogDescriptions();
   }
 
@@ -12149,6 +15156,56 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     syncCodexPlusBackendToggleButtons();
     renderCodexPlusMenu();
     scan();
+  }
+
+  /**
+   * 下拉型设置行（清单 control: "select"）：行 HTML 里只放占位容器，下拉用
+   * codexPlusCreateSelectMenu 命令式挂上（复用 .codex-plus-menu-trigger/popover/item，禁原生 <select>）。
+   * 登记表按宿主元素存：行 HTML 重建（切分组、清单刷新、切语言）后旧宿主断开连接，实例随新宿主重建。
+   */
+  const codexPlusBackendSelectMenus = new WeakMap();
+
+  function codexPlusBackendSelectItem(key) {
+    return ((codexPlusSettingsCatalog && codexPlusSettingsCatalog.items) || []).find((item) => item.key === key) || null;
+  }
+
+  function codexPlusBackendSelectOptions(item) {
+    return (Array.isArray(item && item.options) ? item.options : [])
+      .filter((option) => option && typeof option.value === "string")
+      .map((option) => [option.value, _codexPlusSettingsL(option.label, option.labelEn || "")]);
+  }
+
+  /** 设置值不在选项里（旧布尔残留、清单改了）时回退第一个选项；off 永远排第一。 */
+  function codexPlusBackendSelectValue(item, options) {
+    const stored = String(codexPlusBackendSettings[item.key] ?? "");
+    return options.some(([id]) => id === stored) ? stored : (options[0] ? options[0][0] : "");
+  }
+
+  function mountCodexPlusBackendSelectMenus() {
+    if (typeof codexPlusCreateSelectMenu !== "function") return;
+    document.querySelectorAll("[data-codex-backend-select]").forEach((host) => {
+      const key = host.getAttribute("data-codex-backend-select");
+      const item = codexPlusBackendSelectItem(key);
+      const options = codexPlusBackendSelectOptions(item);
+      if (!item || !options.length) return;
+      const value = codexPlusBackendSelectValue(item, options);
+      // 选项签名（值 + 本地化后的文字）：语言切换或清单变化时整只重建，其余时候只同步当前值。
+      const signature = JSON.stringify(options);
+      const state = codexPlusBackendSelectMenus.get(host);
+      if (state && state.signature === signature && state.menu.element.isConnected) {
+        if (state.menu.getValue() !== value) state.menu.setValue(value);
+        return;
+      }
+      host.textContent = "";
+      const menu = codexPlusCreateSelectMenu({
+        value,
+        options,
+        ariaLabel: _codexPlusSettingsL(item.title, item.titleEn || ""),
+        onChange: (next) => setBackendSetting(key, next),
+      });
+      host.appendChild(menu.element);
+      codexPlusBackendSelectMenus.set(host, { menu, signature });
+    });
   }
 
   let codexPlusUserScripts = { enabled: true, builtin_dir: "", user_dir: "", scripts: [] };
@@ -12312,8 +15369,18 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     if (codexPlusBackendGeneration !== window.__codexPlusBackendGeneration) return;
     if (window.__codexPlusBackendHeartbeat &&
         window.__codexPlusBackendHeartbeatGeneration === codexPlusBackendGeneration) return;
-    if (window.__codexPlusBackendHeartbeat) clearInterval(window.__codexPlusBackendHeartbeat);
+    if (window.__codexPlusBackendHeartbeat?.stop) window.__codexPlusBackendHeartbeat.stop();
+    else if (window.__codexPlusBackendHeartbeat) clearInterval(window.__codexPlusBackendHeartbeat);
     window.__codexPlusBackendHeartbeatGeneration = codexPlusBackendGeneration;
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) {
+      // 隐藏窗口仍要维持桥接健康检查，显示后立即补刷。降级时保持原有恢复速度。
+      window.__codexPlusBackendHeartbeat = scheduler.watch(async (active) => {
+        await checkBackendStatus();
+        return active || codexPlusBackendFailureCount || codexPlusActiveEntry() ? 5000 : 10000;
+      }, { hiddenMs: 30000 });
+      return;
+    }
     window.__codexPlusBackendHeartbeat = setInterval(checkBackendStatus, 5000);
     checkBackendStatus();
   }
@@ -13401,8 +16468,17 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   function codexPlusExtensionLocale(script) {
     const locales = script?.package?.locales;
     if (!locales) return null;
-    const lang = codexPlusUiIsEnglish() ? "en" : "zh";
-    const match = Object.keys(locales).find((key) => key.toLowerCase().split("-")[0] === lang);
+    // 语言解析：繁中优先精确 zh-TW，再回退 zh 系；英文找 en；简中找 zh（找不到回退 en）。
+    const language = typeof codexPlusUiLanguage === "function"
+      ? codexPlusUiLanguage()
+      : (codexPlusUiIsEnglish() ? "en" : "zh");
+    const entries = Object.keys(locales).map((key) => [key, key.toLowerCase().split("-")]);
+    const find = (predicate) => entries.find(([, parts]) => predicate(parts))?.[0];
+    const match = language === "zh-tw"
+      ? find((parts) => parts[0] === "zh" && parts[1] === "tw") || find((parts) => parts[0] === "zh")
+      : language === "en"
+        ? find((parts) => parts[0] === "en")
+        : find((parts) => parts[0] === "zh") || find((parts) => parts[0] === "en");
     return locales[match] || locales.en;
   }
 
@@ -13882,15 +16958,15 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     //（新旧两种哈希格式 `_PageSurface_xx` / `PageSurface-xx` 都认，#2893）。量到的是视觉值，同样折算成布局坐标。
     // 读不到就保持 0，不做猜测。
     // 新外壳没有 _PageSurface_，量原生面板 backing：它只圆起始一侧（右、下贴着窗口边）。
-    // 侧栏开着时 backing 起点在侧栏右边、比我们靠右，我们这块就像面板提前从图标栏边上开始，左侧照它圆；
-    // 侧栏收起时 backing 一直铺到图标栏底下，我们与它连成一片，左侧不圆，免得多出一道拐角。
+    // 有图标栏时用 backing 偏移判断展开；宽侧栏展开时页面和 backing 左边缘重合。
     const pageSurfaceStyle = pageSurface ? getComputedStyle(pageSurface) : null;
     const mainSurfaceStyle = (() => {
       const main = document.querySelector("main[data-app-shell-main-surface]");
       return main ? getComputedStyle(main) : null;
     })();
     const radius = underTitlebar
-      ? (backingRect.left > left + 1 ? parseFloat(getComputedStyle(backing).borderTopLeftRadius || "") || 0 : 0)
+      ? ((hasNavigationRail ? backingRect.left > left + 1 : !noRailSidebarCollapsed)
+        ? parseFloat(getComputedStyle(backing).borderTopLeftRadius || "") || 0 : 0)
       : parseFloat(pageSurfaceStyle?.borderTopLeftRadius || "") ||
         parseFloat(mainSurfaceStyle?.getPropertyValue("--app-shell-main-surface-clip-end-radius") || "") ||
         0;
@@ -14189,7 +17265,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       const body = nav.isConnected ? nav.querySelector("[data-codex-plus-embedded-nav-body]") : null;
       if (body) {
         body.innerHTML = codexPlusSettingsPeekNavItems();
-        if (codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(nav);
+        if (codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(nav);
       }
     };
     // 这一页自己的分组：右边只显示选中的一组（页面整块重画后，MutationObserver 在绘制前补回 data-active），
@@ -14203,7 +17279,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
           if (node.dataset.active !== value) node.dataset.active = value;
         });
       }
-      if (pageBody && codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(pageBody);
+      if (pageBody && codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(pageBody);
     };
     window.__codexPlusEmbeddedSectionObserver?.disconnect();
     window.__codexPlusEmbeddedSectionObserver = null;
@@ -14814,7 +17890,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   }
 
   /** 后端连接状态不是设置项，固定放在第一组的最前面（清单读取失败时也要能看到它）。 */
-  const _codexPlusSettingsL = (zh, en) => (typeof codexPlusL === "function" ? codexPlusL(zh, en) : zh);
+  // 第三參數 tw：catalog 下發的繁中長說明（descriptionTw 等），繁中模式優先使用；管理器式兩參呼叫不受影響。
+  const _codexPlusSettingsL = (zh, en, tw) => {
+    if (typeof codexPlusL !== "function") return zh;
+    if (typeof tw === "string" && tw.trim()
+      && typeof codexPlusUiLanguage === "function" && codexPlusUiLanguage() === "zh-tw") return tw;
+    return codexPlusL(zh, en);
+  };
   const _codexPlusSettingsTr = (text) => (typeof codexPlusTr === "function" ? codexPlusTr(text) : text);
 
   function renderCodexPlusBackendStatusRow() {
@@ -14856,9 +17938,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   function codexPlusSettingsCatalogDescription(item) {
     const enhancementsOn = codexPlusBackendSettings.enhancementsEnabled !== false;
     if (enhancementsOn && item.descriptionWhenEnhancementsOn) {
-      return _codexPlusSettingsL(item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn || "");
+      return _codexPlusSettingsL(item.descriptionWhenEnhancementsOn, item.descriptionWhenEnhancementsOnEn || "", item.descriptionWhenEnhancementsOnTw || "");
     }
-    return _codexPlusSettingsL(item.description || "", item.descriptionEn || "");
+    return _codexPlusSettingsL(item.description || "", item.descriptionEn || "", item.descriptionTw || "");
   }
 
   /** 总开关变化后刷新带两套说明的行。 */
@@ -14903,16 +17985,18 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   }
 
   // 与管理器增强页一致：「（实验）」从标题里拿出来做成小标签；说明里写了要重启 Codex 的，标题旁加「需重启」。
-  const codexPlusExperimentalTitle = /\s*(?:（实验性?）|\(experimental\))$/i;
+  const codexPlusExperimentalTitle = /\s*(?:（实验性?）|（實驗性?）|\(experimental\))$/i;
   const codexPlusRestartHint = /重启 ?Codex|重新启动 ?Codex|下次启动 ?Codex|restart(?:ing)? Codex|relaunch/i;
 
   function renderCodexPlusSettingsCatalogTitle(item, description) {
     const localizedTitle = _codexPlusSettingsL(item.title, item.titleEn || "");
     const experimental = codexPlusExperimentalTitle.test(item.title) || codexPlusExperimentalTitle.test(localizedTitle);
     const displayTitle = experimental ? localizedTitle.replace(codexPlusExperimentalTitle, "") : localizedTitle;
+    // 「需重启」判定同时看源文：description 可能已是繁中/英文，正则只认得简中源文与英文写法。
+    const sourceDescription = `${item.description || ""}${item.descriptionWhenEnhancementsOn || ""}`;
     const tags = [
       experimental ? `<em class="codex-plus-feature-tag" data-tone="experimental">${escapeHtml(_codexPlusSettingsL("实验", "Labs"))}</em>` : "",
-      item.restart === true || codexPlusRestartHint.test(description) ? `<em class="codex-plus-feature-tag">${escapeHtml(_codexPlusSettingsL("需重启", "Restart"))}</em>` : "",
+      item.restart === true || codexPlusRestartHint.test(description) || codexPlusRestartHint.test(sourceDescription) ? `<em class="codex-plus-feature-tag">${escapeHtml(_codexPlusSettingsL("需重启", "Restart"))}</em>` : "",
     ].join("");
     return escapeHtml(displayTitle) + tags;
   }
@@ -14962,6 +18046,9 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       const toggle = `<button type="button" class="codex-plus-toggle" ${binding} role="switch" aria-checked="false" aria-label="${title}"><span></span></button>`;
       const inputs = catalogInputs.map(renderCodexPlusSettingsCatalogInput).join("");
       control = inputs ? `<div class="codex-plus-width-control">${inputs}${toggle}</div>` : toggle;
+    } else if (item.control === "select") {
+      // 下拉行：只放占位容器，菜单由 mountCodexPlusBackendSelectMenus 在插入 DOM 后命令式挂载。
+      control = `<div class="codex-plus-select-host" data-codex-backend-select="${escapeHtml(item.key)}"></div>`;
     }
     // 不认识的控件类型宁可不显示，也不显示一个点了不生效的行。
     if (!control) return "";
@@ -15015,7 +18102,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const binding = localKey ? `data-codex-plus-setting="${escapeHtml(localKey)}"`
       : setting ? `data-codex-backend-setting="${escapeHtml(setting)}"`
         : `data-codex-builtin-extension="${escapeHtml(entry.id)}"`;
-    const entryDesc = _codexPlusSettingsL(entry.description || "", entry.descriptionEn || "");
+    const entryDesc = _codexPlusSettingsL(entry.description || "", entry.descriptionEn || "", entry.descriptionTw || "");
     return `
                 <div class="codex-plus-row" data-codex-plus-builtin="${escapeHtml(entry.id)}">
                   <div><div class="codex-plus-row-title">${renderCodexPlusSettingsCatalogTitle(entry, entryDesc)}</div><div class="codex-plus-row-description">${escapeHtml(entryDesc)}</div></div>
@@ -15107,7 +18194,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       if (group.id === ambientGroupId) rows.push(renderCodexAmbientSuggestionsRow());
       if (index === 0) rows.unshift(renderCodexPlusBackendStatusRow());
       const groupTitle = _codexPlusSettingsL(group.title, group.titleEn || "");
-      const groupDesc = _codexPlusSettingsL(group.description || "", group.descriptionEn || "");
+      const groupDesc = _codexPlusSettingsL(group.description || "", group.descriptionEn || "", group.descriptionTw || "");
       const section = rows.length ? renderCodexPlusSettingsSection(groupTitle, rows.join(""), groupDesc) : "";
       // 听写与 stepwise 的服务配置（46-service-settings.js）紧跟在各自分组后面，和分组同一页。
       const service = typeof renderCodexPlusServiceSettingsAfterGroup === "function" ? renderCodexPlusServiceSettingsAfterGroup(group.id) : "";
@@ -15787,12 +18874,16 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
 
   function createCodexPlusSidebarButton({ template, label, iconMarkup, withStatus, onActivate }) {
     const button = template ? template.cloneNode(false) : document.createElement("button");
+    // 移除选中时的常驻背景，保留 hover 等条件类。
+    button.className = (button.className || "").split(/\s+/).filter(token => !/^(before:)?bg-secondary-ghost-hover$/.test(token)).join(" ");
     if (!button.className) button.className = "h-token-nav-row w-full flex items-center gap-2 px-3 py-2 text-sm";
     button.type = "button";
-    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current",
+    for (const attribute of ["id", "title", "data-state", "data-sidebar-destination", "data-selected", "aria-current", "data-sidebar-cycle-item",
       "data-slate-sidebar-peek-area", "data-slate-sidebar-peek-product-mode", "disabled", "aria-disabled", "aria-expanded",
-      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) {
-      button.removeAttribute(attribute);
+      "aria-controls", "aria-haspopup", "aria-describedby", "tabindex", "data-codex-plus-sidebar-entry"]) button.removeAttribute(attribute);
+    button.removeAttribute("data-testid");
+    for (const key of button.getAttributeNames?.() || []) {
+      if (key.startsWith("data-app-action-")) button.removeAttribute(key);
     }
     button.setAttribute("aria-label", label);
     button.innerHTML = `<span class="flex min-w-0 items-center gap-nav-row-content text-base flex-1"><span class="codex-plus-sidebar-nav-icon" aria-hidden="true">${iconMarkup}</span><span class="truncate">${escapeHtml(label)}</span></span>`
@@ -15803,6 +18894,145 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
       onActivate();
     }, true);
     return button;
+  }
+
+  // 原生只保存认识的 destination。只允许三个可选入口参与编辑，推荐内容始终留在主栏。
+  function syncCodexPlusSidebarCustomization(wrapper, primary) {
+    const key = "codex-plus.sidebar.v1";
+    const specs = codexPlusNavEntrySpecs().filter(item => item.id !== codexPlusRailSponsorId);
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(key)); } catch {}
+    const order = Array.isArray(saved?.order) ? saved.order : [];
+    const byId = new Map(specs.map(item => [item.id, item]));
+    const hidden = new Set((Array.isArray(saved?.hidden) ? saved.hidden : []).filter(id => byId.has(id)));
+    const entries = [...new Set([...order, ...byId.keys()])].map(id => byId.get(id)).filter(Boolean);
+    const apply = () => {
+      const fixed = wrapper.querySelector(`[data-codex-plus-sidebar-entry="${codexPlusRailSponsorId}"]`);
+      if (fixed?.hidden) fixed.hidden = false;
+      if (fixed?.style.order) fixed.style.order = "";
+      for (const [index, { id }] of entries.entries()) {
+        const button = wrapper.querySelector(`[data-codex-plus-sidebar-entry="${id}"]`);
+        if (!button) continue;
+        if (button.hidden !== hidden.has(id)) button.hidden = hidden.has(id);
+        const position = String(index - entries.length);
+        if (button.style.order !== position) button.style.order = position;
+      }
+    };
+    const save = () => {
+      apply();
+      try {
+        localStorage.setItem(key, JSON.stringify({ order: entries.map(item => item.id), hidden: [...hidden] }));
+      } catch (error) { console.warn("Codex++ sidebar preferences", error); }
+    };
+    apply();
+    // 左上角模式切换也使用菜单，不能把入口插进任意打开的浮层。
+    const trigger = Array.from(primary.querySelectorAll('[aria-haspopup="menu"][aria-expanded="true"]'))
+      .find(node => /^(更多|More)$/i.test((node.textContent || node.ariaLabel || "").trim()));
+    const menu = trigger && (document.getElementById(trigger.getAttribute("aria-controls"))
+      || document.querySelector('[role="menuitem"][data-sidebar-destination]')?.closest('[role="menu"]'));
+    if (hidden.size && menu && !menu.querySelector("[data-codex-plus-more]")) {
+      const sample = menu.querySelector('[role="menuitem"][data-sidebar-destination]') || menu.querySelector('[role="menuitem"]');
+      if (!sample) return;
+      // 只在菜单打开时量一次原生图标和文字，沿用当前缩放下的两列起点。
+      const icon = sample.querySelector("svg, img")?.getBoundingClientRect();
+      const bounds = sample.getBoundingClientRect();
+      const zoom = bounds.width / sample.offsetWidth || 1;
+      const walker = document.createTreeWalker(sample, NodeFilter.SHOW_TEXT);
+      const range = document.createRange();
+      let gap;
+      while (icon && walker.nextNode()) {
+        if (!walker.currentNode.textContent.trim()) continue;
+        range.selectNodeContents(walker.currentNode);
+        const start = range.getBoundingClientRect().left;
+        if (start > icon.right) {
+          gap = (start - icon.left) / zoom - 16;
+          break;
+        }
+      }
+      for (const spec of entries) {
+        if (!hidden.has(spec.id)) continue;
+        const item = createCodexPlusSidebarButton({ ...spec, withStatus: false, onActivate() {
+          menu.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+          spec.onActivate();
+        } });
+        item.className = sample.className;
+        if (icon?.width) item.style.setProperty("--plus-menu-inset", `${(icon.left - bounds.left) / zoom}px`);
+        if (gap >= 0) item.style.setProperty("--plus-menu-gap", `${gap}px`);
+        item.dataset.codexPlusExt = "sidebar";
+        item.dataset.codexPlusMore = spec.id;
+        item.setAttribute("role", "menuitem");
+        sample.before(item);
+      }
+    }
+    const list = document.querySelector('.sidebar-navigation[style*="--sidebar-customization-row-count"] [role="list"]');
+    if (!list) return;
+    const dialog = list.closest?.(".sidebar-navigation");
+    if (dialog) {
+      // 原生按行数限高。只在我们的分组存在时增加可见行，保留原生 inline 值。
+      const count = Number(dialog.style.getPropertyValue("--sidebar-customization-row-count"));
+      const total = String(count + entries.length);
+      if (count > 0 && dialog.style.getPropertyValue("--codex-plus-sidebar-rows") !== total) {
+        dialog.style.setProperty("--codex-plus-sidebar-rows", total);
+      }
+    }
+    const previous = list.querySelector("[data-codex-plus-customize]");
+    if (previous?.__codexPlusOwner === wrapper) return;
+    previous?.remove();
+    const group = document.createElement("div");
+    group.__codexPlusOwner = wrapper;
+    group.dataset.codexPlusExt = "sidebar";
+    group.dataset.codexPlusCustomize = "";
+    group.setAttribute("role", "group");
+    group.setAttribute("aria-label", "Codex++");
+    const move = (row, target) => {
+      const index = [...group.children].indexOf(row);
+      if (target < 0 || target >= entries.length || target === index) return;
+      entries.splice(target, 0, ...entries.splice(index, 1));
+      group.insertBefore(row, group.children[target + Number(target > index)] || null);
+      save();
+    };
+    for (const spec of entries) {
+      const row = document.createElement("div");
+      const toggle = createCodexPlusSidebarButton({ ...spec, withStatus: false, onActivate() {
+        if (hidden.has(spec.id)) hidden.delete(spec.id);
+        else hidden.add(spec.id);
+        toggle.setAttribute("aria-checked", String(!hidden.has(spec.id)));
+        save();
+      } });
+      toggle.className = "sidebar-item flex min-w-0 flex-1 items-center gap-2 px-2 text-sm";
+      toggle.setAttribute("role", "checkbox");
+      toggle.setAttribute("aria-checked", String(!hidden.has(spec.id)));
+      const grip = document.createElement("button");
+      grip.type = "button";
+      grip.setAttribute("aria-label", `调整顺序 ${spec.label}`);
+      grip.textContent = "⠿";
+      grip.__codexPlusMove = event => {
+        if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        move(row, entries.indexOf(spec) + (event.key === "ArrowUp" ? -1 : 1));
+        grip.focus();
+      };
+      grip.addEventListener("pointerdown", event => {
+        if (event.button !== 0) return;
+        event.stopPropagation();
+        group.setPointerCapture(event.pointerId);
+        group.onpointermove = e => {
+          const target = [...group.children].findIndex(child => child.getBoundingClientRect().bottom > e.clientY);
+          move(row, target < 0 ? entries.length - 1 : target);
+        };
+        group.onlostpointercapture = () => { group.onpointermove = null; };
+      });
+      for (const node of [row, toggle, grip]) node.dataset.codexPlusExt = "sidebar";
+      row.append(toggle, grip);
+      group.append(row);
+    }
+    // 捕获阶段拦住原生输入框快捷键，按事件目标取当前行，不缓存会重建的 DOM。
+    if (!window.__codexPlusSidebarReorderKey) {
+      window.__codexPlusSidebarReorderKey = event => event.target?.__codexPlusMove?.(event);
+      window.addEventListener("keydown", window.__codexPlusSidebarReorderKey, true);
+    }
+    list.append(group);
   }
 
   function installCodexPlusSidebarNavigation() {
@@ -15853,6 +19083,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         parent.appendChild(wrapper);
       }
     }
+    // 标题栏和入口区都可能带 primary 标记，须在完整导航中查找「更多」。
+    if (navigation.querySelector("[data-sidebar-primary-navigation]")) syncCodexPlusSidebarCustomization(wrapper, navigation);
     const status = wrapper.querySelector(".codex-plus-sidebar-nav-status");
     if (status) status.dataset.status = codexPlusBackendStatus.status || "checking";
     refreshCodexPlusRailNavigation();
@@ -15920,13 +19152,25 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     const wrapper = document.createElement("div");
     wrapper.id = id;
     wrapper.__codexPlusGeneration = codexPlusBackendGeneration;
+    // 慢启动时可能先装上无模板的按钮。记样式值而非 DOM 引用，等原生栏就绪后再对齐。
+    wrapper.__codexPlusTemplateClass = template?.className ?? null;
+    const icon = template?.querySelector?.("svg");
+    if (icon && typeof getComputedStyle === "function") {
+      const width = Number.parseFloat(getComputedStyle(icon).width);
+      if (width >= 12 && width <= 32) wrapper.style.setProperty("--codex-plus-rail-icon-size", width + "px");
+    }
     wrapper.dataset.codexPlusRail = id === codexPlusRailExtensionsId ? "extensions" : id === codexPlusRailProviderId ? "provider" : "home";
     // 模板拿不到时不回退到旧模式，而是自建一个按钮：rail 上 destination 可能在
     // 登录态/接口就绪前还是空的，那只是暂时状态，不该让入口整个消失。
     const button = template
-      ? template.cloneNode(true)
+      ? template.cloneNode(false)
       : document.createElement("button");
     if (!(button instanceof HTMLElement)) return null;
+    for (const key of ["id", "data-sidebar-cycle-item", "aria-controls", "aria-describedby",
+      "aria-haspopup", "tabindex", "data-testid"]) button.removeAttribute(key);
+    for (const key of button.getAttributeNames?.() || []) {
+      if (key.startsWith("data-app-action-")) button.removeAttribute(key);
+    }
     button.type = "button";
     // 留着 data-sidebar-destination 会被 Codex 的自定义/排序逻辑当成真的 destination。
     button.removeAttribute("data-sidebar-destination");
@@ -16170,18 +19414,20 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
     let cursor = anchor;
     specs.forEach((spec) => {
       let wrapper = document.getElementById(spec.id);
-      if (!wrapper || wrapper.parentElement !== host || !codexPlusNavEntryReusable(wrapper)) {
+      if (!wrapper || wrapper.parentElement !== host
+          || (template && wrapper.__codexPlusTemplateClass !== (template.className ?? null))
+          || !codexPlusNavEntryReusable(wrapper)) {
         wrapper?.remove();
         wrapper = createCodexPlusRailButton({ ...spec, template });
         if (!wrapper) return;
       }
       // 顺序：Codex++ 在前，「拓展」在后；紧跟在 primary 区锚点后面。
-      if (cursor?.nextSibling) {
-        host.insertBefore(wrapper, cursor.nextSibling);
-      } else if (cursor) {
-        host.appendChild(wrapper);
-      } else {
-        host.insertBefore(wrapper, host.firstElementChild);
+      // 即使是 insertBefore(node, node)，部分宿主也会触发移除和插入记录。
+      // 顺序没变时不移动按钮，避免丢焦点或在滚动中反复触发布局。
+      const next = cursor ? cursor.nextSibling : host.firstElementChild;
+      if (next !== wrapper) {
+        if (next) host.insertBefore(wrapper, next);
+        else if (wrapper.parentElement !== host || wrapper !== host.lastElementChild) host.appendChild(wrapper);
       }
       cursor = wrapper;
     });
@@ -17020,7 +20266,7 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         close(true);
         if (changed && typeof onChange === "function") onChange(currentValue);
       });
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(popover);
       }
       wrapper.appendChild(popover);
@@ -18042,7 +21288,8 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
   // ── 拓展页分栏到此为止 ──
   async function openCodexPlusExtensionPublish(page, id) {
     const t = codexPlusL;
-    const message = (text) => escapeHtml(codexPlusUiIsEnglish() ? codexPlusTranslatePlainText(text) : text);
+    // codexPlusT 按当前界面语言（en / zh-TW / zh）翻译，简中原样返回。
+    const message = (text) => escapeHtml(codexPlusT(text));
     const mine = codexPlusExtensionSources.mine;
     if (mine.busy) {
       showToast(t("GitHub 操作仍在进行中。", "A GitHub operation is still in progress."), { type: "warn" });
@@ -18372,6 +21619,11 @@ var codexPlusProviderEditing = (() => {
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
     const translate = globalThis.__codexPlusTranslateText;
@@ -18441,6 +21693,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
     const reasons = [];
     if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
     if (profile.protocol !== "responses") reasons.push("协议转换");
     if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
     if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
@@ -18450,7 +21703,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
     if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
     if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
-    if (profile.imageCompress === true) reasons.push("大图压缩");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
     if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
     if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
     if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
@@ -18593,7 +21846,7 @@ var codexPlusProviderEditing = (() => {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function zstdRequestCompressionEnabled(profile) {
     return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
@@ -20001,7 +23254,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-      imageCompress: profile.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
       zstdRequestCompression: profile.zstdRequestCompression === true,
       compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
@@ -20046,6 +23299,7 @@ ${key} = ${value}`]);
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
     canReorderGroupMembers: () => canReorderGroupMembers,
+    codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -20075,6 +23329,7 @@ ${key} = ${value}`]);
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
     groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
     groupsForAgent: () => groupsForAgent,
@@ -20083,9 +23338,11 @@ ${key} = ${value}`]);
     isDirectProxy: () => isDirectProxy,
     isFavoriteModel: () => isFavoriteModel,
     isPattern: () => isPattern,
+    isVsCodeChat: () => isVsCodeChat,
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
@@ -20094,6 +23351,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
@@ -20113,6 +23371,7 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
@@ -20129,6 +23388,7 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
@@ -20459,6 +23719,18 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
+  }
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
   }
@@ -20491,6 +23763,112 @@ ${count + 1}`;
       ordered.push(...remaining.splice(index, 1));
     }
     return ordered;
+  }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
+    const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+    switch (state) {
+      case "off":
+        return {
+          badgeLabel: null,
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "legacyEnabled":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "notConnected":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "ready":
+        return {
+          badgeLabel: "配置已生效",
+          badgeTone: "ok",
+          detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "missingConfig": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "未写入配置",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "explicitlyDisabled": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "配置已禁用",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "改为启用并同步" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "blockedMixedProtocol":
+        return {
+          badgeLabel: "协议池受限",
+          badgeTone: "warn",
+          detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "upstreamHttpFallback":
+        return {
+          badgeLabel: "已回退 HTTP",
+          badgeTone: "warn",
+          detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "unreadableConfig":
+        return {
+          badgeLabel: "配置无法读取",
+          badgeTone: "warn",
+          detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+    }
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -20527,6 +23905,9 @@ ${count + 1}`;
       memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -20626,11 +24007,17 @@ ${count + 1}`;
       memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function isVsCodeChat(agent) {
+    return agent === "vscode" || agent === "vscode-insiders";
+  }
   function groupOwner(agent) {
     return agent === "claude-desktop-local" ? "claude-desktop" : agent;
   }
@@ -20789,8 +24176,17 @@ ${count + 1}`;
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
   var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -20865,6 +24261,13 @@ ${count + 1}`;
     const key = model.trim().toLowerCase();
     const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
     return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -20970,6 +24373,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -20980,6 +24385,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -21173,7 +24580,7 @@ ${count + 1}`;
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -21310,7 +24717,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -21340,9 +24747,10 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-      imageCompress: entry.imageCompress === true,
+      imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -21363,9 +24771,10 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-      imageCompress: draft.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
@@ -25182,7 +28591,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         const hint = row.querySelector('[aria-live="polite"]');
         if (hint) {
           hint.textContent = codexPlusRemoteRoleHints[role];
-          if (codexPlusUiIsEnglish()) codexPlusTranslateInjectedSubtree(hint);
+          if (codexPlusUiWantsTranslation()) codexPlusTranslateInjectedSubtree(hint);
         }
         return;
       }
@@ -27885,6 +31294,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     void codexPlusTaskRun("list");
   }
   function installCodexPlusNavigationEntries() {
+    if (typeof codexPlusInjectionStillCurrent === "function" && !codexPlusInjectionStillCurrent()) return;
     // 插件入口沿用原生按钮，清理旧注入留下的重复商店入口。
     document.getElementById(codexPlusRailPluginMarketId)?.remove();
     document.getElementById(codexPlusSidebarPluginMarketId)?.remove();
@@ -29186,12 +32596,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function currentSessionRef() {
-    const rows = sessionRows();
-    for (const row of rows) {
+    const currentId = locationThreadId();
+    const currentIdentity = normalizedCodexThreadUuid(currentId) || currentId;
+    for (const row of sessionRows()) {
+      // 只跳过 isCurrentSessionRow 一定拒绝的行，避免读整列标题和 React 主机元数据。
+      // 远端、草稿及旧版无 id 行仍走完整解析，不能仅凭路由推断主机。
+      const active = row.getAttribute("data-app-action-sidebar-thread-active");
+      if (active === "false") continue;
+      if (!currentIdentity && active !== "true") {
+        const aria = row.getAttribute("aria-current");
+        if (aria !== "page" && aria !== "true") continue;
+      }
+      if (currentIdentity) {
+        const id = normalizedCodexThreadUuid(row.getAttribute("data-app-action-sidebar-thread-id"));
+        if (id && id !== currentIdentity) continue;
+      }
       const ref = sessionRefFromRow(row);
       if (ref.session_id && isCurrentSessionRow(row, ref)) return ref;
     }
-    return { session_id: locationThreadId(), title: "" };
+    return { session_id: currentId, title: "" };
   }
 
   function currentThreadScrollSessionId() {
@@ -29632,7 +33055,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       runtime.scrollListenerVersion = "";
       listenerReplaced = true;
     }
-    runtime.scrollListener = runtime.scrollListener || (() => {
+    runtime.scrollListener = runtime.scrollListener || ((event) => {
+      // 捕获阶段也会收到侧栏、代码块等嵌套滚动，只有正文自身位移才需要恢复或保存。
+      if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+          && event?.target && event.target !== runtime.activeScroller
+          && !(runtime.scrollListenerUsesWindow && (event.target === document || event.target === window))) return;
       // 原生 footer 的补偿在绘制前触发 scroll，不能等下一轮定时恢复才校正。
       if (document.visibilityState !== "hidden" && !runtime.resumeSessionId && activeThreadScrollRestoreLock()) {
         restoreThreadScrollPosition(runtime.activeSessionId);
@@ -29823,6 +33250,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   function eventTargetsActiveThreadScroller(event) {
+    // 焦点可能仍在正文里。先排除侧栏，避免每个滚轮事件都遍历全部会话并撤销正文恢复（#3858）。
+    if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+        && (event?.type === "wheel" || event?.type === "touchmove")
+        && event.target?.closest?.(selectors.sidebarScrollRoot)) return false;
     if (event?.type === "click") {
       const button = event.target?.closest?.("button");
       const root = currentThreadScroller()?.closest?.("[data-request-input-activity-root]");
@@ -31383,6 +34814,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = Date.now();
         codexModelCatalogRuntime.retryAt = 0;
         codexModelCatalogRuntime.failure = null;
+        if ((previousCatalog.externalApiProvider || nextCatalog.externalApiProvider)
+            && typeof syncOfficialUsagePolicy === "function") syncOfficialUsagePolicy();
         if (changed) {
           refreshCodexNativeModelQueries();
           codexPlusEmitExtensionEvent("sessionContext/changed");
@@ -31416,6 +34849,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         codexModelCatalogLoadedAt = codexModelCatalogRuntime.loadedAt = 0;
         codexModelCatalogRuntime.retryAt = Date.now() + 10000;
         codexModelCatalogRuntime.failure = failure;
+        if (codexModelCatalog.externalApiProvider && typeof syncOfficialUsagePolicy === "function") syncOfficialUsagePolicy();
         scheduleCodexModelCatalogRetry();
         return failure;
       })
@@ -32458,7 +35892,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           { threadId, includeTurns: false },
           codexManagedSessionRecoveryOptions(),
         );
-        if (read?.thread?.status?.type !== "notLoaded") return params;
+        if (read?.thread?.status?.type !== "notLoaded" || read?.thread?.ephemeral === true) return params;
         // 切走后原生线程可能已经卸载，旧签名不能代表本次打开的配置。
         window.__codexPlusThreadContexts?.delete(threadId);
         const modelHint = String(params?.model || read?.thread?.model || "").trim();
@@ -32479,6 +35913,68 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
     }
     return params;
+  }
+
+  // #3837：Codex 26.1201+ 打开已有会话经 capnweb RPC 走 resumeConversation（外层参数不透传 config），
+  // 若不提前以带 context.config + thread_unload_delay_secs: 0 的冷 thread/resume 加载，首轮发送时
+  // refreshCodexThreadModelBeforeTurn 会被迫 thread/unsubscribe 并等待 60 秒空闲卸载。
+  async function preloadCodexThreadColdContext(params, hostId, originalSendRequest) {
+    if (hostId !== "local" || !codexPerModelContextEnabled()
+        || typeof originalSendRequest !== "function"
+        || params?.excludeTurns || params?.config?.model_context_window) return false;
+    const { threadId } = codexThreadModelRequestState("thread/resume", params);
+    if (!threadId) return false;
+    try {
+      const recoveryOptions = codexManagedSessionRecoveryOptions();
+      const read = await originalSendRequest(
+        "thread/read",
+        { threadId, includeTurns: false },
+        recoveryOptions,
+      );
+      if (read?.thread?.status?.type !== "notLoaded" || read?.thread?.ephemeral === true) return false;
+      const managed = typeof codexManagedSessionConnection === "function" && !!codexManagedSessionConnection();
+      const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
+        && !!codexPlusBackendSettings.providerSyncEnabled;
+      const targetProvider = typeof codexRemoteSessionTargetProvider === "function"
+        ? codexRemoteSessionTargetProvider() : "";
+      const sourceProvider = String(read?.thread?.modelProvider || "").trim();
+      // 未开供应商同步且线程归属其他供应商时，不越过原生 modelProviderMismatch 提示强行加载。
+      if (!providerSyncEnabled && !managed && targetProvider && sourceProvider && sourceProvider !== targetProvider) {
+        return false;
+      }
+      window.__codexPlusThreadContexts?.delete(threadId);
+      const modelHint = String(params?.model || read?.thread?.model || "").trim();
+      const context = await codexThreadRuntimeContext(
+        modelHint ? { ...params, threadId, model: modelHint } : { ...params, threadId },
+        true,
+      );
+      if (!context) return false;
+      // 不注入 model / modelProvider（受管聚合连接除外），保留 rollout 持久化模型与推理设置。
+      let resumeParams = {
+        threadId,
+        excludeTurns: true,
+        config: codexThreadContextConfig(params?.config, context),
+      };
+      if (managed && typeof applyCodexManagedSessionConnection === "function") {
+        resumeParams = applyCodexManagedSessionConnection("thread/resume", resumeParams, hostId);
+      }
+      codexColdResumeContexts.set(resumeParams, {
+        threadId,
+        model: context.model,
+        signature: context.signature,
+      });
+      const resumed = await originalSendRequest("thread/resume", resumeParams, recoveryOptions);
+      noteCodexThreadRuntimeContext("thread/resume", resumeParams, resumed, hostId);
+      return true;
+    } catch (error) {
+      if (typeof sendCodexPlusDiagnostic === "function") {
+        sendCodexPlusDiagnostic("thread_cold_context_preload_failed", {
+          threadId,
+          errorMessage: String(error?.message || error),
+        });
+      }
+      return false;
+    }
   }
 
   function noteCodexThreadRuntimeContext(method, params, result, hostId) {
@@ -36507,7 +40003,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           </div>
         </div>
       `;
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(overlay);
       }
       let done = false;
@@ -38769,10 +42265,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       throw Error("旁支历史尚未完整加载，暂不能保存");
     }
     const cached = canonical
-      ? canonical.islands.flatMap(island => island.entries.map(entry => canonical.entitiesByKey[entry.value]).filter(Boolean))
+      ? canonical.islands.flatMap(island => island.entries.map(entry => canonical.entitiesByKey[entry.value]))
       : [];
-    return [...new Map([...cached, ...(conversation.turns || [])]
-      .filter(turn => turn.turnId).map(turn => [turn.turnId, turn])).values()];
+    const turns = [...cached, ...(conversation.turns || [])];
+    if (turns.some(turn => !turn || (!turn.turnId && (turn.items?.length || sideChatRunning(turn))))) {
+      throw Error("旁支历史尚未完整加载，暂不能保存");
+    }
+    return [...new Map(turns.filter(turn => turn.turnId).map(turn => [turn.turnId, turn])).values()];
+  }
+
+  function sideChatRunning(record) {
+    return record.status === "inProgress" || record.status === "in_progress";
   }
 
   function sideChatSaveReady(conversation) {
@@ -38781,11 +42284,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     const turns = sideChatTurns(conversation);
     if (!turns.length) throw Error("旁支还没有可保存的对话");
-    if (conversation.requests?.length || turns.some(turn => turn.status === "inProgress"
-      || turn.items.some(item => item.status === "inProgress"))) {
-      throw Error("请等待旁支本轮回复和工具执行结束后再保存");
-    }
-    return turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items }));
+    return {
+      active: conversation.threadRuntimeStatus?.type === "active" || !!conversation.requests?.length
+        || turns.some(turn => sideChatRunning(turn) || turn.items.some(sideChatRunning)),
+      turns: turns.map(({ turnId, status, error, items }) => ({ turnId, status, error, items })),
+    };
   }
 
   // Codex 26.1201 起（rspack）会话管理器挪到 RPC 另一侧：没有 getForHostId 注册表，渲染进程里拿不到本地 manager。
@@ -38981,9 +42484,25 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     for (const turn of turns) {
       const actual = thread.turns?.find(value => value.id === turn.turnId);
-      if (!actual || actual.status !== turn.status
-        || turn.items.some(item => !actual.items.some(value => value.id === item.id))) {
+      if (!actual || actual.status !== turn.status) {
         throw Error("新会话历史不完整，原旁支已保留");
+      }
+      for (const item of turn.items) {
+        const saved = actual.items.find(value => value.id === item.id);
+        if (!saved || sideChatRunning(saved) || (item.type === "agentMessage" && saved.text !== item.text)) {
+          throw Error("新会话历史不完整，原旁支已保留");
+        }
+        if (item.type !== "userMessage") continue;
+        for (const [index, input] of item.content.entries()) {
+          const part = saved.content?.[index];
+          if (input.type === "text" && part?.text !== input.text) {
+            throw Error("新会话历史不完整，原旁支已保留");
+          }
+          if (!["image", "localImage", "local_image"].includes(input.type)) continue;
+          if (part?.type !== "image" || !part.url || (input.type === "image" && part.url !== input.url)) {
+            throw Error("新会话图片不完整，原旁支已保留");
+          }
+        }
       }
     }
   }
@@ -39072,6 +42591,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   async function saveSideChat(id) {
     let entry = sideChatSaveState.entries.get(id);
     if (!entry) { entry = {}; sideChatSaveState.entries.set(id, entry); }
+    if (entry.waiting) {
+      entry.waiting = false;
+      showToast("已取消自动保存，原旁支未改动");
+      refreshSideChatSaveButtons();
+      return;
+    }
     if (entry.busy) return;
     entry.busy = true;
     refreshSideChatSaveButtons();
@@ -39079,18 +42604,44 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
       const manager = await sideChatManager();
       // 旧版 manager 同步返回；26.1201 的 RPC 适配器返回 Promise，统一 await。
-      const conversation = await manager.getConversation(id);
-      const turns = JSON.parse(JSON.stringify(sideChatSaveReady(conversation)));
-      const fingerprint = JSON.stringify(turns);
+      let conversation = await manager.getConversation(id);
+      let snapshot = sideChatSaveReady(conversation);
+      const deferred = snapshot.active;
+      if (deferred) {
+        const turnIds = snapshot.turns.map(turn => turn.turnId);
+        entry.waiting = true;
+        showToast("本轮结束后将自动保存，请保留旁支标签");
+        refreshSideChatSaveButtons();
+        // 原生 RPC 不一定转发完成事件。只在用户预约后等候，不采集或写入半轮消息。
+        while (snapshot.active) {
+          await new Promise(resolve => setTimeout(resolve, 1500));
+          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
+          if (!sideChatSaveEnabled()) throw Error("旁支保存功能已关闭");
+          conversation = await manager.getConversation(id);
+          if (!entry.waiting || sideChatSaveState.entries.get(id) !== entry) return;
+          snapshot = sideChatSaveReady(conversation);
+        }
+        if (turnIds.some((turnId, index) => snapshot.turns[index]?.turnId !== turnId)) {
+          throw Error("旁支历史尚未完整加载，暂不能保存");
+        }
+        entry.waiting = false;
+        refreshSideChatSaveButtons();
+      }
+      const fingerprint = JSON.stringify(snapshot.turns);
+      const turns = JSON.parse(fingerprint);
       const source = await sideChatSavedSource(conversation, entry);
       const assignment = await manager.getThreadProjectAssignment(source.source_id);
       if (entry.fingerprint !== fingerprint) {
-        entry.fingerprint = fingerprint;
-        entry.saveId = crypto.randomUUID();
-        entry.savedAt = new Date().toISOString();
-        entry.written = null;
-        entry.savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
+        // 初始化全部成功后再提交本次保存缓存，避免 randomUUID 或标题拉取失败后重试跳过初始化。
+        const saveId = crypto.randomUUID();
+        const savedAt = new Date().toISOString();
+        const savedName = sideChatForkTitle(await manager.getConversation(source.source_id),
           await manager.getRecentConversations());
+        entry.fingerprint = fingerprint;
+        entry.saveId = saveId;
+        entry.savedAt = savedAt;
+        entry.written = null;
+        entry.savedName = savedName;
       }
       if (!entry.written) {
         const result = await postJson("/side-chat/save", {
@@ -39112,13 +42663,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (savedName) await manager.setThreadTitle(target.session_id, savedName);
       if (manager.rpc) await manager.refreshRecentConversations();
       else await refreshRecentConversationsForHost();
-      const opened = await openSavedSideChat(target.session_id);
-      // 保存期间若用户又发了一条消息，只保留当前副本，不关闭有新增内容的原旁支。
-      let unchanged = false;
-      try { unchanged = JSON.stringify(sideChatSaveReady(await manager.getConversation(id))) === fingerprint; } catch {}
+      // 自动保存不抢焦点；保存期间新来的消息或审批也不能随标签一起关闭。
+      const unchanged = async () => {
+        const current = await manager.getConversation(id);
+        if (!current) return false;
+        const latest = sideChatSaveReady(current);
+        return !latest.active && JSON.stringify(latest.turns) === fingerprint;
+      };
+      const opened = !deferred && await unchanged() && await openSavedSideChat(target.session_id);
       // 26.1201 起旁支标签属于主会话页面，打开新会话后标签已不在 DOM 里，这里找不到也就不关：
       // 原旁支留在主会话里，由用户自己关（原生关闭会先弹「将被删除」确认）。
-      if (opened && unchanged) {
+      if (opened && await unchanged()) {
         const tab = sideChatTabs().find(tab => tab.getAttribute("data-tab-id") === `sidechat:${id}`);
         const close = [...tab?.querySelectorAll('button[aria-label]') || []]
           .find(button => /^(关闭|Close)/i.test(button.getAttribute("aria-label")));
@@ -39128,6 +42683,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     } catch (error) {
       showToast(error.message || "保存失败，原旁支已保留");
     } finally {
+      entry.waiting = false;
       entry.busy = false;
       refreshSideChatSaveButtons();
     }
@@ -39136,6 +42692,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function refreshSideChatSaveButtons() {
     const tabs = sideChatTabs();
     if (!sideChatSaveEnabled()) {
+      for (const entry of sideChatSaveState.entries.values()) entry.waiting = false;
       document.querySelectorAll(sideChatSaveSelector).forEach(button => button.remove());
       return;
     }
@@ -39175,10 +42732,16 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           });
           tab.insertBefore(button, tab.lastElementChild);
         }
-        const busy = sideChatSaveState.entries.get(id)?.busy === true;
+        const entry = sideChatSaveState.entries.get(id);
+        const waiting = entry?.waiting === true;
+        const busy = entry?.busy === true && !waiting;
         let reason = busy ? "正在保存…" : "保存为普通会话";
-        try { sideChatSaveReady(conversation); button.disabled = busy; } catch (error) { button.disabled = true; reason = error.message; }
-        const label = busy ? "保存中" : "保存";
+        try {
+          if (waiting) reason = "取消本轮结束后的自动保存";
+          else if (!busy && sideChatSaveReady(conversation).active) reason = "本轮结束后自动保存为普通会话";
+          button.disabled = busy;
+        } catch (error) { button.disabled = true; reason = error.message; }
+        const label = waiting ? "取消保存" : busy ? "保存中" : "保存";
         if (button.textContent !== label) {
           button.textContent = label;
           if (busy) {
@@ -39378,7 +42941,24 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     row?.classList?.remove("codex-session-more-open");
     const button = menu.__codexSessionMoreGroup?.querySelector?.(`.${moreButtonClass}`);
     button?.setAttribute("aria-expanded", "false");
-    if (refocus && button?.isConnected) button.focus({ preventScroll: true });
+    if (!refocus || !button?.isConnected) return;
+    button.focus({ preventScroll: true });
+    // 原生 Esc 处理会在下一帧又把焦点移到输入框。只纠正这一次，
+    // 用户已经点击、按键、切窗或者行被重建时，不再主动切回。
+    const guard = new AbortController();
+    const cancel = () => guard.abort();
+    const capture = { capture: true, signal: guard.signal };
+    window.addEventListener("pointerdown", cancel, capture);
+    window.addEventListener("keydown", cancel, capture);
+    window.addEventListener("blur", cancel, { signal: guard.signal });
+    window.setTimeout(() => {
+      if (guard.signal.aborted) return;
+      cancel();
+      if (menu.hidden && menu.isConnected && button.isConnected
+        && document.activeElement?.matches?.('[data-codex-composer-root] .ProseMirror[contenteditable="true"]')) {
+        button.focus({ preventScroll: true });
+      }
+    }, 48);
   }
 
   function disposeSessionMoreMenu(menu) {
@@ -39631,14 +43211,6 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     );
     tooltip.style.left = `${left}px`;
     tooltip.style.top = `${Math.max(8, top)}px`;
-  }
-
-  function refreshActionButton(originalButton, row, onActivate) {
-    if (!originalButton.isConnected) return;
-    const replacement = originalButton.cloneNode(true);
-    installActionButtonEvents(row, replacement, onActivate);
-    originalButton.replaceWith(replacement);
-    return replacement;
   }
 
   // 会话行图标按钮的线性图标统一画在 16 栅格上，线宽 1.05、圆角端点：与 Codex
@@ -39895,9 +43467,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         runCodexPlusExtensionCallback(item.scriptKey, "rowAction.onActivate", () =>
           item.onActivate(sessionRowActionContext(row, { button, event })));
       };
+      // 直接保留 onMount 见到的按钮和监听。逐个定时克隆既会丢掉拓展监听，又让每次替换都清查所有菜单。
       installActionButtonEvents(row, button, activate);
       group.appendChild(button);
-      setTimeout(() => refreshActionButton(button, row, activate), 0);
     });
     row.appendChild(group);
     // 先套上原生按钮外观再量布局，避免尺寸在测量后才变化。
@@ -40734,13 +44306,21 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const cacheKey = windowMs ? codexPlusExtensionCallCacheKey(route, payload) : "";
     if (!windowMs || !cacheKey) return codexPlusExtensionCallOnce(route, payload, options, bridge);
     const now = Date.now();
+    const scheduler = route === "/proxy-status" ? window.__codexPlusReadScheduler : null;
+    const statusVersion = scheduler?.statusVersion?.();
     let entry = codexPlusExtensionCallCache.get(cacheKey);
-    if (!entry || now - entry.at >= windowMs) {
-      const fresh = { at: now, windowMs, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
+    // 活动时 1.2 秒的状态轮询需要新结果。轮次切换和重新可见也只淘汰已完成的旧状态。
+    const staleStatus = scheduler && entry?.settled &&
+      (entry.statusVersion !== statusVersion || (scheduler.active() && now - entry.at >= 1000));
+    if (!entry || now - entry.at >= windowMs || staleStatus) {
+      const fresh = { at: now, windowMs, statusVersion, settled: false, request: codexPlusExtensionBridgeRequest(route, payload, bridge) };
       entry = fresh;
       codexPlusExtensionCallCacheStore(cacheKey, fresh);
       // 失败不留在缓存里：否则一次偶发错误会在一个窗口内被放大给所有轮询者。
-      fresh.request.catch(() => codexPlusExtensionCallCacheDrop(cacheKey, fresh));
+      fresh.request.then(
+        () => { fresh.settled = true; },
+        () => codexPlusExtensionCallCacheDrop(cacheKey, fresh),
+      );
     }
     const shared = entry;
     return codexPlusExtensionAwaitRequest(shared.request, route, options, {
@@ -41272,15 +44852,84 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     };
   }
 
+  /**
+   * `/extensions/history` 只读查询的短窗口合并缓存（不进外部路由白名单，仅服务内置 sessionQuery）。
+   * 列表与标题类变化较慢用 1500ms 窗口，事件增量类用 400ms 窗口（低于 observeSession 最小 500ms 节拍），
+   * 失败立即移出缓存，返回结果拷贝隔离调用方修改。
+   */
+  const codexPlusHistoryCoalesceWindowMs = new Map([
+    ["listSessions", 1500],
+    ["filterSessions", 1500],
+    ["searchSessions", 1500],
+    ["readTitle", 1500],
+    ["readEventsSince", 400],
+    ["listEvents", 400],
+    ["filterEvents", 400],
+    ["readEvent", 400],
+    ["readSession", 400],
+    ["searchEvents", 400],
+  ]);
+  const codexPlusHistoryCallCache = new Map();
+  const codexPlusHistoryCallCacheLimit = 64;
+
+  function codexPlusHistoryCacheKey(method, params) {
+    try {
+      return `${method}\u0000${JSON.stringify(params ?? null)}`;
+    } catch {
+      return "";
+    }
+  }
+
+  function codexPlusHistoryCacheDrop(cacheKey, entry) {
+    if (codexPlusHistoryCallCache.get(cacheKey) === entry) codexPlusHistoryCallCache.delete(cacheKey);
+  }
+
+  function codexPlusHistoryCacheStore(cacheKey, entry) {
+    for (const [key, cached] of codexPlusHistoryCallCache) {
+      if (entry.at - cached.at >= cached.windowMs) codexPlusHistoryCallCache.delete(key);
+    }
+    codexPlusHistoryCallCache.delete(cacheKey);
+    codexPlusHistoryCallCache.set(cacheKey, entry);
+    while (codexPlusHistoryCallCache.size > codexPlusHistoryCallCacheLimit) {
+      codexPlusHistoryCallCache.delete(codexPlusHistoryCallCache.keys().next().value);
+    }
+    const timer = setTimeout(() => codexPlusHistoryCacheDrop(cacheKey, entry), entry.windowMs);
+    if (typeof timer?.unref === "function") timer.unref();
+  }
+
+  function codexPlusHistoryCopyResult(value) {
+    if (!value || typeof value !== "object") return value;
+    if (typeof codexPlusExtensionCopyResult === "function") return codexPlusExtensionCopyResult(value);
+    try {
+      return typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
+    } catch {
+      return value;
+    }
+  }
+
   /** 内置的只读会话查询服务：方法名与参数对齐会话查询接口，经桥接转到 Codex++。 */
   function codexPlusSessionQueryService() {
     const invoke = (method, params) => {
       const bridge = window.__codexSessionDeleteBridge;
       if (typeof bridge !== "function") return Promise.reject(new Error("Codex 页面尚未连接，请稍后重试"));
-      return Promise.resolve(bridge("/extensions/history", { method, params: params ?? null })).then((result) => {
-        if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
-        return result?.result;
-      });
+      const normalized = params ?? null;
+      const send = () =>
+        Promise.resolve(bridge("/extensions/history", { method, params: normalized })).then((result) => {
+          if (result?.status === "failed" || result?.error) throw new Error(result.message || result.error || `${method} 调用失败`);
+          return result?.result;
+        });
+      const windowMs = codexPlusHistoryCoalesceWindowMs.get(method);
+      const cacheKey = windowMs ? codexPlusHistoryCacheKey(method, normalized) : "";
+      if (!windowMs || !cacheKey) return send();
+      const now = Date.now();
+      let entry = codexPlusHistoryCallCache.get(cacheKey);
+      if (!entry || now - entry.at >= windowMs) {
+        const fresh = { at: now, windowMs, request: send() };
+        entry = fresh;
+        codexPlusHistoryCacheStore(cacheKey, fresh);
+        fresh.request.catch(() => codexPlusHistoryCacheDrop(cacheKey, fresh));
+      }
+      return entry.request.then((value) => codexPlusHistoryCopyResult(value));
     };
     const withId = (method) => (id, options) => invoke(method, { id, options: options ?? {} });
     const readSession = (id) => invoke("readSession", { id });
@@ -41322,6 +44971,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const listeners = codexPlusExtensionListeners.get("session/event");
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete("session/event");
+          codexPlusStopUnusedSessionWatcher();
         };
       },
       observeSession(id, handler, options = {}) {
@@ -41867,6 +45517,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
       : "";
     if (pref === "en") return "en-US";
+    // 管理器显式选了繁中就固定 zh-TW，不再看宿主 lang / 系统语言（拓展词条按 zh-TW → zh → en 链回退）。
+    if (pref === "zh-tw" || pref === "zh-hant") return "zh-TW";
     const raw = (typeof document !== "undefined" && document.documentElement?.lang) || globalThis.navigator?.language || codexPlusFallbackLocale;
     return String(raw).trim() || codexPlusFallbackLocale;
   }
@@ -41986,6 +45638,11 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
    */
   const codexPlusSessionWatchEvents = ["session/event", "agent/status", "tools/result", "agent/created", "agent/error"];
   let codexPlusSessionWatcher = null;
+  let cancelCodexPlusSessionWatcher = null;
+
+  function codexPlusStopUnusedSessionWatcher() {
+    if (!codexPlusWantsSessionWatch()) cancelCodexPlusSessionWatcher?.();
+  }
 
   function codexPlusWantsSessionWatch() {
     return codexPlusSessionWatchEvents.some((event) => codexPlusExtensionListeners.get(event)?.size);
@@ -42007,60 +45664,148 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const cursors = new Map();
     // callId → { name, arguments }：tools/result 要带上调用时的工具名与参数。
     const calls = new Map();
-    let primed = false;
+    // 只初始化启动时就存在的会话。尾部读取失败保留待初始化标识，不能从 0 回放旧事件。
+    let initial = null;
+    const subscribedAt = Date.now();
+    const cursorFromTail = async (id, updatedAt, previous) => {
+      let page = await query.listEvents(id, { fromEnd: true, limit: 1 });
+      if (!Array.isArray(page)) throw new Error("invalid event tail");
+      const end = page.length ? page[0].seq + 1 : 0;
+      if (previous && end >= previous.next) return previous;
+      const since = previous?.since ?? subscribedAt;
+      let next = end;
+      // 分批预热或重试期间可能已写入新事件。仅在尾部时间可确认时向前找订阅边界。
+      // 用正向绝对偏移分页，读取期间继续追加也不会推动已读页的位置。
+      while (next > 0 && !stopped && stillCurrent()) {
+        for (let i = page.length - 1; i >= 0; i--) {
+          const event = page[i];
+          if (event.seq !== next - 1) throw new Error("event sequence changed");
+          if (!(Date.parse(event.time) >= since)) break;
+          next--;
+        }
+        if (!next || next !== page[0].seq) break;
+        const limit = Math.min(next, 32);
+        page = await query.listEvents(id, { offset: next - limit, limit });
+        if (!Array.isArray(page) || page.length !== limit) throw new Error("event page changed");
+      }
+      return next === end ? { updatedAt, next, since, checkedAt: Date.now() } : { updatedAt: null, next, since };
+    };
     // 会话列表的变化比会话内容慢一个量级：每轮都拉一次 listSessions 等于两秒一次全量，
-    // 实测把 /extensions/history 顶到 137 次/分钟。这里缓存列表，每 4 轮刷新一次。
+    // 实测把 /extensions/history 顶到 137 次/分钟。活跃时每 6 秒刷新，空闲时再降频。
     let cachedSessions = null;
     let round = 0;
+    const scheduler = window.__codexPlusReadScheduler;
+    let job = null;
+    let idleRounds = 0;
+    let lastListAt = 0;
+    let stopped = false;
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (job) job.stop();
+      else clearTimeout(codexPlusSessionWatcher);
+      codexPlusSessionWatcher = null;
+      cancelCodexPlusSessionWatcher = null;
+    };
+    cancelCodexPlusSessionWatcher = stop;
     const tick = async () => {
-      if (!stillCurrent()) {
-        clearTimeout(codexPlusSessionWatcher);
-        codexPlusSessionWatcher = null;
-        return;
-      }
-      if (!codexPlusWantsSessionWatch()) {
-        codexPlusSessionWatcher = null;
-        return;
-      }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      let changed = false;
+      let failed = false;
+      let warmed = false;
+      let deferred = false;
       try {
-        if (!cachedSessions || round % 4 === 0) {
+        const refreshList = scheduler
+          ? Date.now() - lastListAt >= (idleRounds >= 4 && !scheduler.active() ? 15000 : 6000)
+          : round % 4 === 0;
+        if (!cachedSessions || refreshList) {
           cachedSessions = await query.listSessions({ limit: 20 });
+          lastListAt = Date.now();
+          if (!initial) initial = new Map((cachedSessions || []).map((session) => [session.id, 0]));
         }
         round += 1;
         // 只有正在看的会话需要每轮实时读；其余会话按更新时间变化再读（精度到秒）。
         // 原来对前 3 个会话无条件读，等于每轮固定 3 次桥往返，是空转的大头。
         const activeId = codexPlusCurrentSessionId();
-        for (const session of cachedSessions || []) {
+        // 活跃会话优先。其余旧会话每拍只建立一个游标，避免首次加载连读二十份长日志。
+        const sessions = cachedSessions || [];
+        const ordered = scheduler && initial?.size && activeId
+          ? [...sessions].sort((a, b) => Number(b.id === activeId) - Number(a.id === activeId))
+          : sessions;
+        for (const session of ordered) {
+          if (stopped || !stillCurrent()) return stop();
           let cursor = cursors.get(session.id);
-          if (!cursor) {
-            if (primed) codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
-            let next = 0;
-            if (!primed) {
-              const tail = await query.listEvents(session.id, { fromEnd: true, limit: 1 }).catch(() => []);
-              next = tail.length ? tail[0].seq + 1 : 0;
+          if (!cursor && initial?.has(session.id)) {
+            if (Date.now() < initial.get(session.id)) continue;
+            if (scheduler && warmed) {
+              deferred = true;
+              continue;
             }
-            cursor = { updatedAt: primed ? null : session.updatedAt, next };
+            warmed = true;
+            try {
+              cursor = await cursorFromTail(session.id, session.updatedAt);
+            } catch {
+              initial.set(session.id, Date.now() + 15000);
+              continue;
+            }
+            if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+            initial.delete(session.id);
             cursors.set(session.id, cursor);
-            if (!primed) continue;
+            if (cursor.checkedAt != null) continue;
+          }
+          if (!cursor) {
+            codexPlusEmitExtensionEvent("agent/created", [{ agent: codexPlusAgentDescriptor(session.id), source: "startup" }]);
+            cursor = { updatedAt: null, next: 0 };
+            cursors.set(session.id, cursor);
           }
           const isActive = Boolean(activeId) && session.id === activeId;
           if (!isActive && cursor.updatedAt === session.updatedAt) continue;
-          cursor.updatedAt = session.updatedAt;
-          const events = await query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 }).catch(() => []);
+          if (scheduler && initial?.size && cursor.checkedAt != null
+              && Date.now() - cursor.checkedAt < 1500) continue;
+          let events;
+          try {
+            const read = () => query.readEventsSince({ sessionId: session.id, seq: cursor.next, limit: 200 });
+            events = await read();
+            // 仅当会话更新却读不到增量时检查轮转，避免截短后一直等待旧序号。
+            if (!events?.length && cursor.next > 0 && cursor.updatedAt != null && cursor.updatedAt !== session.updatedAt) {
+              const reset = await cursorFromTail(session.id, session.updatedAt, cursor);
+              if (reset !== cursor) {
+                cursor = reset;
+                cursors.set(session.id, cursor);
+                if (cursor.checkedAt == null) events = await read();
+              }
+            }
+          } catch {
+            failed = true;
+            continue;
+          }
+          if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+          // 读失败或还有下一页时不推进非活跃会话的时间戳，否则会漏掉剩余事件。
+          cursor.checkedAt = Date.now();
+          cursor.updatedAt = events?.length >= 200 ? null : session.updatedAt;
           for (const event of events || []) {
+            if (isActive || !activeId) changed = true;
             cursor.next = event.seq + 1;
+            const time = Date.parse(event.time);
+            if (Number.isFinite(time)) cursor.since = Math.max(cursor.since ?? subscribedAt, time + 1);
             codexPlusEmitExtensionEvent("session/event", [event, { sessionId: session.id }]);
             const status = codexPlusSessionStatusOf(event);
             if (status) codexPlusEmitExtensionEvent("agent/status", [{ sessionId: session.id, ...status }]);
             codexPlusEmitSessionNotices(session.id, event, calls);
           }
         }
-        primed = true;
-      } catch {}
-      // 后台标签页里没人看，降到一个量级更低的节拍，别在用户切走之后继续占桥。
+      } catch { failed = true; }
+      if (stopped || !stillCurrent() || !codexPlusWantsSessionWatch()) return stop();
+      if (scheduler) {
+        if (changed) scheduler.noteTurn();
+        if (deferred && !failed) return 150;
+        idleRounds = changed || scheduler.active() ? 0 : idleRounds + 1;
+        return failed ? { retryMs: 15000 } : idleRounds >= 4 ? 10000 : 1500;
+      }
       codexPlusSessionWatcher = setTimeout(tick, document.hidden ? 30000 : 1500);
     };
-    codexPlusSessionWatcher = setTimeout(tick, 0);
+    if (scheduler) job = scheduler.watch(tick, { hiddenMs: 30000 });
+    codexPlusSessionWatcher = job || setTimeout(tick, 0);
   }
 
   /** 页面通知里的 agent 描述：只有会话 id，不能往会话里插话。 */
@@ -42187,6 +45932,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           return dispatcher.subscribe(method, (params) => {
             // 转发失败（例如内核尚未初始化）不能影响 Codex 自己的通知处理。
             try {
+              if (method === "turn/started" || method === "turn/completed" || method === "item/started") {
+                window.__codexPlusReadScheduler?.noteTurn(method);
+              }
               codexPlusEmitExtensionEvent(`codex/${method}`, [params, { method }]);
             } catch {}
           });
@@ -42738,6 +46486,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           const listeners = codexPlusExtensionListeners.get(event);
           listeners?.delete(listener);
           if (listeners && !listeners.size) codexPlusExtensionListeners.delete(event);
+          if (codexPlusSessionWatchEvents.includes(event)) codexPlusStopUnusedSessionWatcher();
         });
       },
       emit(event, ...args) {
@@ -43624,6 +47373,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   const codexPlusRpcHostReceivers = window.__codexPlusRpcHostReceivers
     ||= new WeakMap();
   const codexPlusRpcTurnPreparations = window.__codexPlusRpcTurnPreparations ||= new Map();
+  const codexPlusRpcColdContextResuming = window.__codexPlusRpcColdContextResuming ||= new Set();
   // 每个端口的 push 计数与待处理的回包；frames 记下要由本层作答的 push（planFrame 可能对同一帧调用多次）。
   const codexPlusRpcAnswers = window.__codexPlusRpcAnswers ||= { trackers: new WeakMap(), frames: new WeakMap(), seq: 0 };
   const codexPlusRpcAnswerTimeoutMs = 15_000;
@@ -43966,9 +47716,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const hostId = codexPlusRpcReceiverHost(port, expr);
       if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
       handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
-    } else if (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork"].includes(expr[3][0])) {
-      // 26.1201+ 侧边聊天分叉 / 新建会话经 sendRequest 发出，回包带回新会话 id；
-      // 必须把发出时注入的上下文配置记到新会话上，避免首轮 turn/start 触发 60 秒卸载等待（#3615）。
+    } else if (
+      (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork", "thread/resume"].includes(expr[3][0]))
+      || expr[2][0] === "resumeThread"
+    ) {
+      // 26.1201+ 侧边聊天分叉 / 新建会话与冷恢复经 sendRequest / resumeThread 发出，
+      // 必须把发出时注入的上下文配置记到会话上，避免首轮 turn/start 触发 60 秒卸载等待（#3615、#3837）。
       const hostId = codexPlusRpcReceiverHost(port, expr);
       if (hostId !== "local" || !codexPlusRpcContextEnabled()) return;
       handler = { extend: (result) => { codexPlusRpcNoteSendRequestContext(frame, result); return null; } };
@@ -44213,51 +47966,104 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return inner ? inner(signal) : null;
       };
     }
-    if (hostId !== "local" || typeof prepareCodexThreadProviderResume !== "function"
+    if (hostId !== "local"
         || (method === "sendRequest" && expr[3][0] !== "thread/resume")
         || !codexPlusRpcIsPlainObject(expr[3][index])) return plan;
     if ([expr[3][index].hostId, expr[3][index].host_id]
         .some((host) => typeof host === "string" && host !== "local")) return plan;
     // 在中间件改写前识别内部恢复；它已持有会话准备锁，不能再次排队等待自己。
     const original = expr[3][index];
+    const threadId = String(original.threadId || original.conversationId || "").trim();
     const preparation = typeof codexThreadProviderPreparations !== "undefined"
       ? codexThreadProviderPreparations.get(original.threadId || original.conversationId) : null;
     const resuming = preparation?.resuming;
     if (method === "sendRequest" && resuming && internalResume === resuming) return plan;
     if (method === "sendRequest" && typeof codexGatewayPreparations !== "undefined"
         && internalResume !== undefined && internalResume === codexGatewayPreparations.get(original.threadId)?.resuming) return plan;
+    if (threadId && (codexPlusRpcColdContextResuming.has(threadId)
+        || (method === "resumeThread" && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
+    const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
+      && !!codexPlusBackendSettings.providerSyncEnabled;
     const managed = typeof codexManagedSessionConnection === "function" && codexManagedSessionConnection();
     const previousManaged = (original.modelProvider ?? original.model_provider
       ?? original.config?.model_provider) === "codex_plus_managed";
     const inspectManaged = typeof codexRemoteSessionActiveProfile === "function" && !!codexRemoteSessionActiveProfile();
-    if (!codexPlusBackendSettings.providerSyncEnabled && !preparation?.tail
-        && !managed && !previousManaged && !inspectManaged) return plan;
+    const needsProvider = typeof prepareCodexThreadProviderResume === "function"
+      && (providerSyncEnabled || !!preparation?.tail || !!managed || previousManaged || inspectManaged);
+    const needsColdContext = codexPlusRpcContextEnabled()
+      && !!threadId
+      && !original.excludeTurns
+      && !original.config?.model_context_window
+      && (method === "resumeConversation"
+        ? typeof preloadCodexThreadColdContext === "function"
+        : typeof prepareCodexThreadContextStart === "function");
+    if (!needsProvider && !needsColdContext) return plan;
     plan ||= async () => null;
     plan.resumeIndex = index;
     plan.before = async (wireParams, dataOnly, _candidate, signal) => {
       signal?.throwIfAborted();
+      let nextWireParams = wireParams;
       const params = codexPlusRpcDecode(wireParams);
-      if (!codexPlusBackendSettings.providerSyncEnabled && !managed && !previousManaged && !inspectManaged) {
-        await preparation.tail;
+      let client = null;
+      const sendRequest = async (reqMethod, reqParams, reqOptions) => {
         signal?.throwIfAborted();
-        return wireParams;
-      }
-      const client = await codexPlusAppServerClient(hostId);
-      signal?.throwIfAborted();
-      const prepared = await prepareCodexThreadProviderResume(params, hostId,
-        (method, params, options) => client.sendRequest(method, params, options), client, null, signal,
-        false, previousManaged || inspectManaged);
-      signal?.throwIfAborted();
-      if (prepared && dataOnly && method === "resumeConversation") {
-        const cached = await client.getConversation(params.conversationId);
+        client ||= await codexPlusAppServerClient(hostId);
         signal?.throwIfAborted();
-        const error = cached?.providerBlock?.error;
-        if (error?.type === "modelProviderMismatch" && error.modelProvider === prepared.sourceProvider
-            && error.currentModelProvider === prepared.targetProvider) {
-          return { ...wireParams, intent: "open" };
+        return client.sendRequest(reqMethod, reqParams, reqOptions);
+      };
+      if (needsProvider) {
+        if (!providerSyncEnabled && !managed && !previousManaged && !inspectManaged) {
+          await preparation.tail;
+          signal?.throwIfAborted();
+        } else {
+          client ||= await codexPlusAppServerClient(hostId);
+          signal?.throwIfAborted();
+          const prepared = await prepareCodexThreadProviderResume(params, hostId,
+            (reqMethod, reqParams, reqOptions) => client.sendRequest(reqMethod, reqParams, reqOptions), client, null, signal,
+            false, previousManaged || inspectManaged);
+          signal?.throwIfAborted();
+          if (prepared && dataOnly && method === "resumeConversation") {
+            const cached = await client.getConversation(params.conversationId);
+            signal?.throwIfAborted();
+            const error = cached?.providerBlock?.error;
+            if (error?.type === "modelProviderMismatch" && error.modelProvider === prepared.sourceProvider
+                && error.currentModelProvider === prepared.targetProvider) {
+              nextWireParams = { ...nextWireParams, intent: "open" };
+            }
+          }
         }
       }
-      return wireParams;
+      if (needsColdContext) {
+        try {
+          if (method === "resumeConversation" || !dataOnly) {
+            if (typeof preloadCodexThreadColdContext === "function") {
+              codexPlusRpcColdContextResuming.add(threadId);
+              try {
+                await preloadCodexThreadColdContext(params, hostId, sendRequest);
+              } finally {
+                codexPlusRpcColdContextResuming.delete(threadId);
+              }
+            }
+          } else if (typeof prepareCodexThreadContextStart === "function") {
+            const nextParams = await prepareCodexThreadContextStart("thread/resume", params, hostId, sendRequest);
+            if (nextParams !== params) {
+              codexPlusRpcStartRecords.set(frame, { method: "thread/resume", params: nextParams });
+              nextWireParams = codexPlusRpcEncode(nextParams);
+            }
+          }
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (typeof sendCodexPlusDiagnostic === "function") {
+            sendCodexPlusDiagnostic("rpc_cold_context_resume_failed", {
+              method,
+              threadId,
+              errorMessage: String(error?.message || error),
+            });
+          }
+        }
+      }
+      signal?.throwIfAborted();
+      return nextWireParams;
     };
     return plan;
   }
@@ -44997,7 +48803,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const elementId = codexPlusExtensionRailElementId(entry);
       let wrapper = document.getElementById(elementId);
       // 注销并立即用同一个 id 注册时，刷新会被合并。旧按钮的点击闭包仍指向旧回调，需按注册项身份重建。
-      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry) {
+      if (!wrapper || wrapper.parentElement !== host || wrapper.__codexPlusNavEntry !== entry
+          || (rail && template && wrapper.__codexPlusTemplateClass !== (template.className ?? null))) {
         wrapper?.remove();
         const spec = {
           id: elementId,
@@ -46496,7 +50303,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         field.value = String(question.input.default ?? "");
         field.placeholder = String(question.input.placeholder ?? "");
       }
-      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusTranslateInjectedSubtree === "function" && codexPlusUiWantsTranslation()) {
         codexPlusTranslateInjectedSubtree(overlay);
       }
       const keyTarget = typeof window !== "undefined" && typeof window.addEventListener === "function" ? window : document;
@@ -47593,6 +51400,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
     // 拓展注册的图标栏入口也在这里补（见 installCodexPlusNavigationEntries）。
     installCodexPlusNavigationEntries();
+    installCodexPlusProjectFolderPicker();
     // 输入区 footer 会随会话切换、首页与对话页切换而重建，拓展的输入区按钮每轮补一次（按指纹幂等）。
     refreshCodexPlusComposerActions();
     // 消息插槽与侧边面板：消息、顶栏都会重建，按指纹幂等补齐；对话内容变化由插槽自己的观察器跟。
@@ -47633,14 +51441,27 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return hasOfficialLogin && hasApiKey;
   }
 
+  function officialUsageExternalProviderSession() {
+    if (!codexPlusBackendSettingsLoaded || codexPlusBackendSettings.relayProfilesEnabled !== false
+        || codexPlusBackendSettings.codexMultiInstance === true || typeof codexModelCatalog === "undefined"
+        || codexModelCatalog?.status !== "ok") return false;
+    if (typeof codexModelCatalogRuntime !== "undefined" && codexModelCatalogRuntime?.failure) return false;
+    const provider = codexModelCatalog.externalApiProvider;
+    return typeof provider === "string" && !!provider && provider === codexModelCatalog.model_provider
+      && !["openai", "codex_plus_managed", "codex-plus-gateway"].includes(provider.toLowerCase())
+      && !(Array.isArray(codexPlusBackendSettings.relayProfiles)
+        && codexPlusBackendSettings.relayProfiles.some(p => p?.id === provider));
+  }
+
   function officialUsagePolicy() {
     // 新一代设置尚未返回时沿用最后一次真实配置，避免重新注入短暂恢复额度锁。
     if (!codexPlusBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway;
-    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true);
+    const external = officialUsageExternalProviderSession();
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || external;
+    const mixed = aggregateMixed || gateway || external || (official && profile?.officialMixApiKey === true);
     const policy = {
       official,
       hideAlerts: mixed,
@@ -48412,6 +52233,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
       kind: "boolean",
       defaultValue: false,
+      hint: "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。",
     },
     {
       group: "模型与推理",
@@ -48420,6 +52242,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
       kind: "efforts",
       defaultValue: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+      hint: "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。",
     },
     {
       group: "模型与推理",
@@ -48974,30 +52797,125 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
   }
 
-  /** 获取 Codex 宿主服务 applicationState（26.1201+ Electron 原生 RPC）。 */
-  async function codexPlusFeatureLabApplicationStateService() {
+  /** 获取 Codex 宿主服务对象（26.1201+ Electron 原生 RPC，含 settings 与 applicationState）。 */
+  async function codexPlusFeatureLabHostServices() {
     if (typeof codexHostServices !== "function") return null;
     try {
-      const host = await codexHostServices();
-      return host?.applicationState || null;
+      return (await codexHostServices()) || null;
     } catch {
       return null;
     }
   }
 
+  /** 判断两个隐藏设置值是否等价（用于判断恢复默认后是否仍属于自定义覆盖）。 */
+  function codexPlusFeatureLabValueEquals(left, right) {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return false;
+      for (let i = 0; i < left.length; i += 1) {
+        if (!codexPlusFeatureLabValueEquals(left[i], right[i])) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** 查找已知隐藏设置的默认值（供 host.settings 恢复默认时通过 schema 校验）。 */
+  function codexPlusFeatureLabDefaultForKey(key) {
+    const spec = codexPlusFeatureLabHiddenSettingSpecs.find((item) => item.key === key);
+    return spec ? spec.defaultValue : undefined;
+  }
+
+  /** 释放订阅句柄（先 unsubscribe 再调用 Symbol.dispose）。 */
+  function codexPlusFeatureLabReleaseSubscription(sub) {
+    if (!sub) return;
+    try {
+      if (typeof sub.unsubscribe === "function") sub.unsubscribe();
+    } catch {}
+    try {
+      const disposeKey = typeof Symbol === "function" ? Symbol.dispose : undefined;
+      if (disposeKey && typeof sub[disposeKey] === "function") sub[disposeKey]();
+    } catch {}
+  }
+
+  /** 通过 applicationState.subscribePersistedAtoms 拉取一次持久化原子快照并立即退订。 */
+  async function codexPlusFeatureLabReadSubscribedPersistedAtoms(appState) {
+    if (!appState || typeof appState.subscribePersistedAtoms !== "function") return null;
+    let snapshot = null;
+    let settleSnapshot = null;
+    const waitSnapshot = new Promise((resolve) => {
+      settleSnapshot = resolve;
+    });
+    let sub = null;
+    let timer = null;
+    try {
+      const onEvent = (payload) => {
+        if (payload && payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)) {
+          snapshot = { ...payload.state };
+          settleSnapshot(snapshot);
+        }
+      };
+      sub = await appState.subscribePersistedAtoms(onEvent);
+      if (snapshot) return snapshot;
+      return await Promise.race([
+        waitSnapshot,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), 900);
+        }),
+      ]);
+    } catch {
+      return snapshot;
+    } finally {
+      if (timer) clearTimeout(timer);
+      codexPlusFeatureLabReleaseSubscription(sub);
+    }
+  }
+
   /**
-   * 读取 Codex 客户端持久化原子状态（electron-persisted-atom-state）。
-   * 优先走 26.1201+ 宿主服务 applicationState.read（避免触发已废弃的 persisted-atom-sync-request），
-   * 不可用时再回退旧版 persisted-atom-sync-request 桥接消息与 getCodexGlobalState。
+   * 读取 Codex 客户端隐藏设置与持久化原子状态。
+   * Codex Desktop 26.1209/26.1212 起将客户端隐藏设置统一迁入宿主服务 settings（config.toml [desktop]），
+   * 且 applicationState.read("electron-persisted-atom-state") 因不在全局状态白名单内固定返回 null；
+   * 因此优先合并 host.settings.readAll() 与 applicationState.subscribePersistedAtoms() 快照，
+   * 均不可用时再回退 applicationState.read、旧版 persisted-atom-sync-request 与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    let merged = null;
+    if (appState && typeof appState.subscribePersistedAtoms === "function") {
+      const subscribed = await codexPlusFeatureLabReadSubscribedPersistedAtoms(appState);
+      if (subscribed) merged = { ...subscribed };
+    }
+
+    if (settingsSvc && typeof settingsSvc.readAll === "function") {
+      try {
+        const all = await codexPlusFeatureLabSettleRpc(settingsSvc.readAll());
+        const configured = all?.configuredValues;
+        if (configured && typeof configured === "object" && !Array.isArray(configured)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(configured)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        } else if (all?.values && typeof all.values === "object" && !Array.isArray(all.values)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(all.values)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        }
+      } catch {
+        // 宿主 settings 读取失败时继续走 persisted-atom 回退链。
+      }
+    }
+
+    if (merged) return merged;
+
     if (appState && typeof appState.read === "function") {
       try {
         const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
         const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
         if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
-        if (raw == null) return {};
       } catch {
         // 宿主服务读取异常时继续走旧桥接与全局状态回退。
       }
@@ -49033,19 +52951,32 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /**
-   * 热写入单个 persisted-atom；deleted=true 时重置为默认值。
-   * 26.1201+ Electron 已移除 message-from-view 的 persisted-atom-update，优先走宿主服务
-   * applicationState.updatePersistedAtom(key, deleted ? undefined : value)，
-   * 不可用时再依次回退旧版桥接消息与全局状态读改写。
+   * 热写入单个客户端隐藏设置；deleted=true 时重置为默认值。
+   * 优先走 26.1209/26.1212 宿主服务 settings.write(key, value)（持久化到 [desktop] 并推送所有窗口；
+   * 恢复默认时传入对应默认值以满足主进程 schema 校验），不可用或主进程不识别该键时再依次回退
+   * applicationState.updatePersistedAtom、旧版桥接消息与全局状态读改写。
    */
-  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false } = {}) {
+  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false, defaultValue } = {}) {
     if (!key || typeof key !== "string") throw new Error("配置键不合法");
-    const nextValue = deleted
-      ? undefined
-      : (typeof structuredClone === "function" ? structuredClone(value) : value);
+    const clone = (input) => (typeof structuredClone === "function" ? structuredClone(input) : input);
+    const nextValue = deleted ? undefined : clone(value);
     const errors = [];
 
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    if (settingsSvc && typeof settingsSvc.write === "function") {
+      const fallbackDefault = defaultValue !== undefined ? defaultValue : codexPlusFeatureLabDefaultForKey(key);
+      const settingsValue = deleted ? (fallbackDefault !== undefined ? clone(fallbackDefault) : undefined) : nextValue;
+      try {
+        await codexPlusFeatureLabSettleRpc(settingsSvc.write(key, settingsValue));
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
     if (appState && typeof appState.updatePersistedAtom === "function") {
       try {
         await codexPlusFeatureLabSettleRpc(appState.updatePersistedAtom(key, nextValue));
@@ -49095,7 +53026,100 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     }
 
     if (errors.length) throw errors[0];
-    throw new Error("当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）");
+    throw new Error("当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）");
+  }
+
+  /** 从 Statsig 上下文识别当前窗口是否处于账号登录态（含虚拟账号 acc-local 与真实 ChatGPT 账号）。 */
+  function codexPlusFeatureLabDetectAccountId() {
+    const root = (typeof window !== "undefined" && window.__STATSIG__) || (typeof globalThis !== "undefined" && globalThis.__STATSIG__) || null;
+    if (!root || typeof root !== "object") return null;
+    const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+    if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
+    for (const client of clients) {
+      if (!client || typeof client.getContext !== "function") continue;
+      try {
+        const accountId = client.getContext()?.user?.customIDs?.account_id;
+        if (typeof accountId === "string" && accountId.trim()) return accountId.trim();
+      } catch {}
+    }
+    return null;
+  }
+
+  /** 读取虚拟账号兼容后端当前实际生效的 model_picker_reasoning_effort_visibility。 */
+  async function codexPlusFeatureLabReadAccountReasoningEffortVisibility() {
+    if (typeof postJson !== "function") return null;
+    try {
+      const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/get", {});
+      if (!result || result.status !== "ok") return null;
+      return {
+        active: result.active === true,
+        visibility: result.visibility && typeof result.visibility === "object" ? result.visibility : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 局部更新或重置虚拟账号兼容后端的 model_picker_reasoning_effort_visibility 并返回回读结果。 */
+  async function codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch = null, reset = false } = {}) {
+    if (typeof postJson !== "function") {
+      throw new Error("当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）");
+    }
+    const body = reset ? { reset: true } : { patch };
+    const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/set", body);
+    if (!result || result.status !== "ok" || !Array.isArray(result.visibility?.enabled)) {
+      throw new Error(result?.message || "写入兼容账号推理偏好失败");
+    }
+    return result.visibility;
+  }
+
+  /**
+   * 判定「可用推理强度档位」实际受哪份存储控制：
+   * 1. 虚拟账号生效时：读写兼容账号偏好（model_picker_reasoning_effort_visibility），不写无效的本地 atom；
+   * 2. 真实 ChatGPT 登录态：新会话同样走账号偏好而非本地 atom，禁用此处本地开关并引导至原生设置；
+   * 3. 纯 API Key / 非登录态：沿用本地 persisted-atom / host.settings。
+   */
+  function codexPlusFeatureLabResolveReasoningEffortControl({ atoms, spec, accountVisibility, accountId }) {
+    const hasLocal = atoms && Object.prototype.hasOwnProperty.call(atoms, spec.key) && atoms[spec.key] !== undefined;
+    const localValue = hasLocal ? atoms[spec.key] : spec.defaultValue;
+    if (accountVisibility?.active === true && Array.isArray(accountVisibility.visibility?.enabled)) {
+      return {
+        mode: "virtual-account",
+        value: accountVisibility.visibility.enabled,
+        custom: accountVisibility.visibility.source === "user",
+        disabled: false,
+        badge: "虚拟账号偏好",
+        hint: "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
+      };
+    }
+    if (accountId && accountId !== "acc-local") {
+      return {
+        mode: "real-account",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。",
+      };
+    }
+    if (codexPlusStatsigLabBackendSettings().chatgptCompatEnabled === true && accountId === "acc-local") {
+      return {
+        mode: "virtual-account-unavailable",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
+      };
+    }
+    return {
+      mode: "local",
+      value: localValue,
+      custom: hasLocal,
+      disabled: false,
+      badge: "",
+      hint: spec.hint || "",
+    };
   }
 
   /** 查询 Mini / 刘海浮窗当前是否打开。 */
@@ -49175,6 +53199,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         border-color: var(--codex-plus-switch-on) !important;
         background: color-mix(in srgb, var(--codex-plus-switch-on) 14%, transparent) !important;
         color: var(--codex-plus-text) !important; font-weight: 500;
+      }
+      .codex-plus-feature-lab .cpl-chip:disabled {
+        opacity: .48; cursor: not-allowed;
       }
       .codex-plus-feature-lab p { margin: 0; }
       .codex-plus-feature-lab .cpl-sub { color: var(--codex-plus-text-secondary); }
@@ -49886,7 +53913,14 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const status = root.querySelector(".cpl-status");
     const groupsEl = root.querySelector(".cpl-hidden-groups");
 
-    const state = { atoms: {}, query: "", loading: false, miniOpen: null };
+    const state = {
+      atoms: {},
+      query: "",
+      loading: false,
+      miniOpen: null,
+      accountVisibility: null,
+      accountId: null,
+    };
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -49930,15 +53964,37 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
 
     const readSpecValue = (spec) => {
       if (Object.prototype.hasOwnProperty.call(state.atoms, spec.key) && state.atoms[spec.key] !== undefined) {
-        return { value: state.atoms[spec.key], custom: true };
+        const value = state.atoms[spec.key];
+        return { value, custom: !codexPlusFeatureLabValueEquals(value, spec.defaultValue) };
       }
       return { value: spec.defaultValue, custom: false };
+    };
+
+    const updateAccountReasoningEfforts = async ({ patch = null, reset = false } = {}) => {
+      setStatus("正在更新虚拟账号推理档位偏好…");
+      try {
+        const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch, reset });
+        state.accountVisibility = { active: true, visibility };
+        setStatus(
+          reset
+            ? "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
+            : "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
+          "ok",
+        );
+      } catch (error) {
+        setStatus(`写入失败：${error?.message || error}`, "error");
+      } finally {
+        draw();
+      }
     };
 
     const updateAtom = async (spec, nextValue, { deleted = false } = {}) => {
       setStatus(`正在写入 ${spec.key}…`);
       try {
-        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, { deleted });
+        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, {
+          deleted,
+          defaultValue: spec.defaultValue,
+        });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
         setStatus(
@@ -49981,7 +54037,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         list.className = "cpl-list";
 
         for (const spec of specs) {
-          const { value, custom } = readSpecValue(spec);
+          const base = readSpecValue(spec);
+          const effortsControl = spec.kind === "efforts"
+            ? codexPlusFeatureLabResolveReasoningEffortControl({
+                atoms: state.atoms,
+                spec,
+                accountVisibility: state.accountVisibility,
+                accountId: state.accountId,
+              })
+            : null;
+          const value = effortsControl ? effortsControl.value : base.value;
+          const custom = effortsControl ? effortsControl.custom : base.custom;
+          const effectiveHint = effortsControl ? effortsControl.hint : (spec.hint || "");
           const row = document.createElement("div");
           row.className = "cpl-row";
           row.dataset.atomKey = spec.key;
@@ -49996,6 +54063,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           keyEl.className = "cpl-name";
           keyEl.textContent = spec.key;
           head.append(titleEl, keyEl);
+          if (effortsControl?.badge) {
+            const scopeTag = document.createElement("span");
+            scopeTag.className = "cpl-stage";
+            scopeTag.dataset.tone = effortsControl.disabled ? "dev" : "stable";
+            scopeTag.textContent = effortsControl.badge;
+            head.appendChild(scopeTag);
+          }
           if (custom) {
             const tag = document.createElement("span");
             tag.className = "cpl-stage";
@@ -50009,10 +54083,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           desc.textContent = spec.description;
           main.append(head, desc);
 
-          if (spec.hint) {
+          if (effectiveHint) {
             const hint = document.createElement("div");
             hint.className = "cpl-hint";
-            hint.textContent = spec.hint;
+            hint.textContent = effectiveHint;
             main.appendChild(hint);
           }
 
@@ -50020,6 +54094,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             const chips = document.createElement("div");
             chips.className = "cpl-chips";
             const active = new Set(Array.isArray(value) ? value : spec.defaultValue);
+            const visibleActiveCount = codexPlusFeatureLabReasoningEfforts.filter((item) => active.has(item.id)).length;
             for (const effort of codexPlusFeatureLabReasoningEfforts) {
               const pressed = active.has(effort.id);
               const chip = document.createElement("button");
@@ -50027,10 +54102,20 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
               chip.className = "cpl-chip";
               chip.textContent = effort.label;
               chip.setAttribute("aria-pressed", pressed ? "true" : "false");
-              chip.addEventListener("click", () => {
-                const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
-                void updateAtom(spec, next);
-              });
+              if (effortsControl?.disabled) {
+                chip.disabled = true;
+                chip.setAttribute("aria-disabled", "true");
+              } else {
+                chip.addEventListener("click", () => {
+                  if (effortsControl?.mode === "virtual-account") {
+                    if (pressed && visibleActiveCount <= 1) return;
+                    void updateAccountReasoningEfforts({ patch: { [effort.id]: !pressed } });
+                    return;
+                  }
+                  const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
+                  void updateAtom(spec, next);
+                });
+              }
               chips.appendChild(chip);
             }
             main.appendChild(chips);
@@ -50070,7 +54155,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
             const reset = document.createElement("button");
             reset.type = "button";
             reset.textContent = "恢复默认";
-            reset.addEventListener("click", () => void updateAtom(spec, undefined, { deleted: true }));
+            reset.addEventListener("click", () => {
+              if (effortsControl?.mode === "virtual-account") {
+                void updateAccountReasoningEfforts({ reset: true });
+                return;
+              }
+              void updateAtom(spec, undefined, { deleted: true });
+            });
             actions.appendChild(reset);
           }
 
@@ -50089,12 +54180,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       setStatus("正在读取客户端隐藏设置…");
       draw();
       try {
-        const [atoms, miniOpen] = await Promise.all([
+        const [atoms, miniOpen, accountVisibility] = await Promise.all([
           codexPlusFeatureLabReadPersistedAtoms(),
           codexPlusFeatureLabQueryMiniState(),
+          codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
         state.miniOpen = miniOpen;
+        state.accountVisibility = accountVisibility;
+        state.accountId = codexPlusFeatureLabDetectAccountId();
         state.loading = false;
         setStatus("");
       } catch (error) {
@@ -52889,7 +56983,376 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     return cancel;
   }
 
+  // 只采用客户端正在订阅的账号与主额度查询，不读取供应商池、图片额度或账号凭据。
+  function dailyUiCurrentAccount(cache) {
+    const ids = new Set();
+    for (const q of cache?.findAll?.({ queryKey: ["accounts"] }) || []) {
+      const [scope, kind, id] = q.queryKey || [];
+      if (scope === "accounts" && (kind === "optimized" || kind === "settings") && q.isActive?.()
+          && typeof id === "string" && id && id !== "acc-local") ids.add(id);
+    }
+    return ids.size === 1 ? [...ids][0] : "";
+  }
+
+  function dailyUiQuotaReading(query, account, now) {
+    const state = query?.state;
+    if (!account || state?.status !== "success" || !query.isActive?.() || query.queryKey?.length !== 1
+        || query.queryKey[0] !== "rate-limit-status" || !Number.isFinite(state.dataUpdatedAt)
+        || state.dataUpdatedAt > now || now - state.dataUpdatedAt > 600000) return [];
+    const data = state.data?.data ?? state.data;
+    if (data?.account_id !== account) return [];
+    const windows = new Map();
+    for (const key of ["primary_window", "secondary_window"]) {
+      const w = data.rate_limit?.[key];
+      const seconds = w?.limit_window_seconds;
+      if (![18000, 604800].includes(seconds) || !Number.isFinite(w.used_percent) || w.used_percent < 0 || w.used_percent > 100) continue;
+      const reset = Number.isSafeInteger(w.reset_at) ? w.reset_at * 1000
+        : Number.isSafeInteger(w.reset_after_seconds) ? state.dataUpdatedAt + w.reset_after_seconds * 1000 : null;
+      if (reset !== null && (!Number.isSafeInteger(reset) || reset <= now)) continue;
+      windows.set(seconds, { seconds, left: Math.round((100 - w.used_percent) * 10) / 10, reset });
+    }
+    return [...windows.values()].sort((a,b) => a.seconds - b.seconds);
+  }
+
+  function dailyUiQuotaPanel(ctx) {
+    let cache, release, clock, cooldown = 0, lastAccount = "", disposed = false;
+    const clear = () => document.querySelector?.("[data-codex-plus-quota]")?.remove();
+    const stop = () => {
+      release?.(); release = cache = undefined;
+      if (clock) clearInterval(clock);
+      clock = undefined; clear();
+    };
+    const query = () => cache?.find?.({ queryKey: ["rate-limit-status"], exact: true });
+    const refresh = () => {
+      const q = query();
+      if (disposed || document.hidden || !dailyUiCurrentAccount(cache) || !q?.isActive?.() || q.state.fetchStatus === "fetching"
+          || typeof q.fetch !== "function" || cooldown > Date.now()) return;
+      cooldown = Date.now() + 15000;
+      try { void Promise.resolve(q.fetch()).catch(() => {}); } catch {}
+    };
+    const draw = () => {
+      if (disposed) return;
+      const account = dailyUiCurrentAccount(cache);
+      const position = ctx.storage.get("quotaPosition", "sidebar");
+      const top = position === "toolbar" && innerWidth >= 700 ? codexPlusSidePanelToolbar() : null;
+      const composer = position === "composer" ? [...document.querySelectorAll("[data-codex-composer-root]")]
+        .find(node => node.offsetWidth >= 220 && !node.closest('[data-app-shell-active-page="false"]')) : null;
+      const nav = document.querySelector?.('nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], aside.app-shell-left-panel nav:not([data-app-navigation-rail])');
+      const sidebar = nav?.parentElement?.classList.contains("sidebar-navigation") && nav.getBoundingClientRect().width >= 190 ? nav : null;
+      const host = top?.host || composer || sidebar?.parentElement;
+      if (!account || !host) return clear();
+      const slot = top?.host ? "toolbar" : composer ? "composer" : "sidebar";
+      const compact = slot === "toolbar" || ctx.storage.get("quotaCompact", false) === true;
+      const warn = ctx.storage.get("quotaWarning", true) === true;
+      if (account !== lastAccount) { lastAccount = account; cooldown = 0; clear(); }
+      const now = Date.now(), items = dailyUiQuotaReading(query(), account, now);
+      // 轻量双语入口：英文界面用英文，繁中按词典转换（未命中回退简中），简中用原文。
+      const l = typeof codexPlusL === "function" ? codexPlusL : (zh) => zh;
+      const lang = typeof codexPlusUiLanguage === "function" ? codexPlusUiLanguage() : "";
+      const rows = items.map(w => {
+        const duration = w.seconds === 18000 ? l("5 小时", "5h") : l("每周", "Week");
+        const minutes = w.reset == null ? null : Math.ceil((w.reset - now) / 60000);
+        const remaining = minutes == null ? "" : minutes >= 1440 ? `${Math.floor(minutes/1440)}d ${Math.floor(minutes%1440/60)}h`
+          : minutes >= 60 ? `${Math.floor(minutes/60)}h ${minutes%60}m` : `${minutes}m`;
+        return { ...w, duration, remaining };
+      });
+      const key = JSON.stringify([rows, lang, slot, compact, warn]);
+      let panel = document.querySelector("[data-codex-plus-quota]");
+      if (panel && panel.parentElement !== host) { panel.remove(); panel = null; }
+      if (panel?.__quotaKey === key) return;
+      if (!panel) {
+        panel = dailyUiElement("button", "codex-plus-quota");
+        panel.type = "button";
+        panel.dataset.codexPlusQuota = "true";
+        panel.addEventListener("click", refresh);
+        const before = top?.before || (slot === "sidebar" ? sidebar.nextElementSibling : null);
+        host.insertBefore(panel, before?.parentNode === host ? before : null);
+      }
+      panel.__quotaKey = key;
+      panel.dataset.slot = slot;
+      panel.dataset.compact = String(compact || !rows.length);
+      const label = l("ChatGPT 剩余额度 · 点击刷新", "ChatGPT remaining · Click to refresh");
+      panel.title = [label, ...rows.map(row => `${row.duration} ${row.left}%${row.reset ? ` · ${l("重置", "Resets")} ${new Date(row.reset).toLocaleString()}` : ""}`)].join("\n");
+      panel.setAttribute("aria-label", panel.title);
+      panel.replaceChildren();
+      if (!rows.length) panel.textContent = l("额度暂不可用 · 刷新", "Quota unavailable · Refresh");
+      for (const { duration, remaining, left } of rows) {
+        const meter = dailyUiElement("span", "codex-plus-quota-track");
+        const fill = dailyUiElement("span");
+        fill.style.width = `${left}%`;
+        meter.appendChild(fill);
+        const value = dailyUiElement("span", "", `${left}%`);
+        if (warn && left <= 10) {
+          value.dataset.low = "true";
+          value.textContent = `! ${left}%`;
+        }
+        panel.append(dailyUiElement("span", "", duration));
+        if (!compact) panel.append(meter);
+        panel.append(value);
+        if (!compact) panel.append(dailyUiElement("span", "", remaining));
+      }
+    };
+    const sync = () => {
+      if (disposed || !ctx.storage.get("quotaPanel", false)) { if (cache) stop(); return; }
+      const next = findCodexQueryClient()?.getQueryCache?.();
+      if (next !== cache) {
+        stop(); cache = next;
+        release = cache?.subscribe?.(({ query }) => {
+          if (["rate-limit-status", "accounts"].includes(query?.queryKey?.[0])) draw();
+        });
+        if (next) clock = setInterval(() => {
+          if (document.hidden) return;
+          draw();
+          const minutes = Number(ctx.storage.get("quotaRefresh", "5"));
+          const interval = [1, 5, 10].includes(minutes) ? minutes : 5;
+          if (Date.now() - (query()?.state?.dataUpdatedAt || 0) >= interval * 60000) refresh();
+        }, 60000);
+      }
+      draw();
+    };
+    ctx.on?.("codex/turn/completed", () => { if (cache) refresh(); });
+    return { sync, dispose() { disposed = true; stop(); } };
+  }
+
+  // 项目索引独立于原生项目注册表。仅读取本机项目及会话元信息，不创建、移动或信任目录。
+  function dailyUiIndexProjects(projects, threads) {
+    const result = new Map(), roots = new Map(), seen = new Set();
+    const normalize = raw => {
+      if (typeof raw !== "string" || !/^(?:\/|[A-Za-z]:[\\/])/.test(raw) || /[\x00-\x1f]/.test(raw)) return "";
+      const path = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!path || path.startsWith("//") || path.split("/").some(p => p === ".." || p === ".")) return "";
+      return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path;
+    };
+    for (const p of projects) {
+      const id = p?.projectId || p?.id;
+      if (typeof id !== "string" || !id || p.archived || (p.hostId && p.hostId !== "local")) continue;
+      const paths = (Array.isArray(p.rootPaths) ? p.rootPaths : [p.cwd]).map(normalize).filter(Boolean);
+      if (!paths.length) continue;
+      const key = "p:" + id;
+      for (const path of paths) roots.set(path, roots.has(path) && roots.get(path) !== key ? null : key);
+      result.set(key, { key, label: String(p.name || p.label || paths[0].split("/").at(-1)), path: paths[0], threads: [] });
+    }
+    for (const t of threads) {
+      const thread = normalizedCodexThreadUuid(t?.id);
+      if (!thread || seen.has(thread) || t.ephemeral || t.parentThreadId || t.attachedToThreadId || t.archived
+          || (t.hostId && t.hostId !== "local") || typeof t.source === "object") continue;
+      const path = normalize(t.cwd);
+      if (!path) continue;
+      const known = result.has("p:" + t.projectId) ? "p:" + t.projectId : roots.get(path);
+      // 原生无项目会话可能各有一个自动生成的工作目录，不将它们变成几百个空项目。
+      if (!known && (known === null || (t.source === "vscode" && t.originator === "Codex Desktop"))) continue;
+      const key = known || "d:" + path;
+      if (!result.has(key)) result.set(key, { key, label: path.split("/").at(-1), path, threads: [] });
+      const title = String(t.name || t.preview || "").trim().split(/\r?\n/)[0].slice(0, 100);
+      result.get(key).threads.push({ thread, title: title || thread.slice(0, 8) });
+      seen.add(thread);
+    }
+    return [...result.values()];
+  }
+
+  function dailyUiMoveEntry(ids, id, target) {
+    const next = ids.filter(value => value !== id);
+    const index = next.indexOf(target);
+    next.splice(index < 0 ? next.length : index, 0, id);
+    return next;
+  }
+
+  function dailyUiProjectIndex(ctx) {
+    let open = false, generation = 0, loaded = false, busy = false, partial = false;
+    let items = [], owner = "", storageKey = "", query = "", dragged, error = "";
+    const expanded = new Set();
+    const empty = () => ({ groups: [], assignments: {}, order: [], folded: [], marked: [] });
+    let prefs = empty();
+    const account = () => dailyUiCurrentAccount(findCodexQueryClient()?.getQueryCache?.());
+    const digest = async text => Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))))
+      .map(byte => byte.toString(16).padStart(2, "0")).join("");
+    const panel = () => document.querySelector?.("[data-codex-plus-project-index]");
+    const button = (text, title, action) => {
+      const el = dailyUiElement("button", "", text);
+      el.type = "button"; el.title = title; el.setAttribute("aria-label", title);
+      el.addEventListener("click", e => { e.stopPropagation(); action(); });
+      return el;
+    };
+    const save = next => {
+      if (owner !== account()) return reset();
+      try { if (storageKey) ctx.storage.set(storageKey, next); prefs = next; render(); }
+      catch { showToast("保存设置失败，请重试", { type: "error" }); }
+    };
+    const toggle = (key, id) => save({ ...prefs, [key]: prefs[key].includes(id) ? prefs[key].filter(v => v !== id) : [...prefs[key], id] });
+    const movable = (el, key, group) => {
+      el.draggable = Boolean(key);
+      el.addEventListener("dragstart", e => {
+        e.stopPropagation(); dragged = { key, group }; e.dataTransfer.effectAllowed = "move";
+        e.dataTransfer.setData("text/plain", "Codex++");
+      });
+      el.addEventListener("dragend", () => { dragged = null; });
+      el.addEventListener("dragover", e => { if (dragged) { e.preventDefault(); e.stopPropagation(); } });
+      el.addEventListener("drop", e => {
+        if (!dragged) return;
+        e.preventDefault(); e.stopPropagation();
+        const from = dragged; dragged = null;
+        if (from.key === key) return;
+        if (from.key.startsWith("g:")) {
+          if (group === from.key) return;
+          const ids = dailyUiMoveEntry(prefs.groups.map(g => g.id), from.key, group);
+          save({ ...prefs, groups: ids.map(id => prefs.groups.find(g => g.id === id)) });
+        } else {
+          const order = [...new Set([...prefs.order, ...items.map(item => item.id)])];
+          save({ ...prefs, assignments: { ...prefs.assignments, [from.key]: group }, order: dailyUiMoveEntry(order, from.key, key) });
+        }
+      });
+    };
+    const show = (box, node, id, name, group) => {
+      const marked = prefs.marked.includes(id);
+      node.className = "cpp-index-row";
+      node.dataset.marked = String(marked);
+      if (id) {
+        const star = button(marked ? "★" : "☆", `${marked ? "取消标记" : "标记"} ${name}`, () => toggle("marked", id));
+        star.setAttribute("aria-pressed", String(marked)); node.append(star);
+      }
+      movable(node, id, group); box.append(node);
+    };
+    const redraw = box => {
+      box.replaceChildren();
+      if (busy || error) { box.append(dailyUiElement("div", "cpp-index-hint", error || "读取中…")); return; }
+      const search = query.trim().toLowerCase();
+      const rank = id => { const i = prefs.order.indexOf(id); return i < 0 ? Number.MAX_SAFE_INTEGER : i; };
+      const sorted = [...items].sort((a,b) => rank(a.id) - rank(b.id));
+      const groups = [...prefs.groups, { id: "", label: "未分组" }];
+      for (const group of groups) {
+        const members = sorted.filter(item => (prefs.assignments[item.id] || "") === group.id
+          && (!search || `${group.label} ${item.label} ${item.path}`.toLowerCase().includes(search)));
+        if (search && !members.length) continue;
+        const collapsed = !search && prefs.folded.includes(group.id);
+        const row = dailyUiElement("div");
+        const header = button(`${collapsed ? "›" : "⌄"} ${group.label} (${members.length})`, group.label, () => toggle("folded", group.id));
+        header.setAttribute("aria-expanded", String(!collapsed)); row.append(header);
+        if (group.id && !items.some(item => prefs.assignments[item.id] === group.id)) {
+          row.append(button("×", "移除空分组", () => save({ ...prefs, groups: prefs.groups.filter(g => g !== group),
+            assignments: Object.fromEntries(Object.entries(prefs.assignments).filter(([,v]) => v !== group.id)) })));
+        }
+        show(box, row, group.id, group.label, group.id);
+        if (collapsed) continue;
+        for (const item of members) {
+          const project = dailyUiElement("div");
+          const title = button(`${expanded.has(item.id) ? "⌄" : "›"} ${item.label} (${item.threads.length})`, item.path, () => {
+            if (expanded.has(item.id)) expanded.delete(item.id); else expanded.add(item.id);
+            redraw(box);
+          });
+          title.setAttribute("aria-expanded", String(expanded.has(item.id))); project.append(title);
+          if (prefs.groups.length) project.append(button("⋯", `移动 ${item.label}`, () => {
+            if (project.nextElementSibling?.classList.contains("cpp-index-choices")) { project.nextElementSibling.remove(); return; }
+            const choices = dailyUiElement("div", "cpp-index-choices");
+            for (const g of groups) choices.append(button(g.label, g.label, () => save({ ...prefs, assignments: { ...prefs.assignments, [item.id]: g.id } })));
+            project.after(choices);
+          }));
+          show(box, project, item.id, item.label, group.id);
+          if (!expanded.has(item.id)) continue;
+          for (const t of item.threads) box.append(button(t.title, t.title, () => {
+            if (account() !== owner) return reset();
+            const native = sessionRows().find(n => { const ref = sessionRefFromRow(n); return ref?.session_id === t.thread && ref.host_id === "local"; });
+            if (native) native.click(); else dailyUiNavigateToMark({ thread: t.thread, host: "local" });
+          }));
+          if (!item.threads.length) box.append(dailyUiElement("div", "cpp-index-hint", "暂无本地会话"));
+        }
+      }
+      if (!box.childElementCount) box.append(dailyUiElement("div", "cpp-index-hint", "没有匹配的项目"));
+      if (partial) box.append(dailyUiElement("div", "cpp-index-hint", "仅显示最近 1,000 个会话"));
+    };
+    function render() {
+      const root = panel(); if (!root) return;
+      root.replaceChildren();
+      const header = dailyUiElement("div", "cpp-index-row");
+      const trigger = button(open ? "⌄ 项目分组" : "› 项目分组", "项目分组", () => {
+        open = !open;
+        if (open && !loaded && !busy) void load(); else render();
+      });
+      trigger.setAttribute("aria-expanded", String(open)); header.append(trigger); root.append(header);
+      if (!open) return;
+      const refresh = button("↻", "刷新本地项目", load); refresh.disabled = busy; header.append(refresh);
+      const input = dailyUiElement("input", "cpp-index-search"); input.placeholder = "搜索项目或分组"; input.value = query;
+      input.setAttribute("aria-label", input.placeholder);
+      const box = dailyUiElement("div", "cpp-index-items");
+      input.addEventListener("input", () => { query = input.value; redraw(box); });
+      const add = button("+", "新建分组", () => {
+        const form = dailyUiElement("form", "cpp-index-row");
+        const name = dailyUiElement("input", "cpp-index-search");
+        name.placeholder = "输入新分组名"; name.maxLength = 40; name.setAttribute("aria-label", name.placeholder);
+        const create = () => {
+          const label = name.value.trim();
+          if (!label || label === "未分组" || prefs.groups.some(g => g.label === label)) { name.focus(); name.select(); return; }
+          query = ""; save({ ...prefs, groups: [...prefs.groups, { id: "g:" + crypto.randomUUID(), label }] });
+        };
+        form.addEventListener("submit", e => { e.preventDefault(); create(); });
+        form.append(name, button("✓", "保存分组", create), button("×", "取消", render));
+        input.replaceWith(form); name.focus(); add.disabled = true;
+      });
+      add.disabled = !loaded || busy; header.append(add);
+      if (!busy && !error) root.append(input);
+      root.append(box); redraw(box);
+    }
+    async function load() {
+      if (busy || !open) return;
+      const stamp = ++generation;
+      owner = account(); busy = true; error = ""; render();
+      const current = () => stamp === generation && account() === owner;
+      try {
+        const response = await codexPlusRemoteSession("projects", {});
+        if (!Array.isArray(response?.value)) throw Error();
+        const threads = [], cursors = new Set();
+        let cursor = null;
+        do {
+          if (!current()) return;
+          const page = (await codexPlusRemoteSession("list", { cursor }))?.value;
+          if (!Array.isArray(page?.data)) throw Error();
+          threads.push(...page.data); cursor = page.nextCursor;
+          if (cursor && cursors.has(cursor)) throw Error();
+          cursors.add(cursor);
+        } while (cursor && cursors.size < 20 && threads.length < 1000);
+        const projects = dailyUiIndexProjects(response.value, threads);
+        const next = await Promise.all(projects.map(async item => ({ ...item, id: await digest(item.key) })));
+        const key = owner ? `projects:${await digest(owner)}` : "";
+        if (!current()) return;
+        const saved = key ? ctx.storage.get(key, null) : null;
+        if (key) prefs = saved && ["groups", "folded", "order", "marked"].every(field => Array.isArray(saved[field])) && saved.assignments ? saved : empty();
+        storageKey = key; items = next; partial = !!cursor; loaded = true;
+      } catch { if (current()) error = "本地项目暂不可用，请刷新"; }
+      finally { if (stamp === generation) { busy = false; if (current()) render(); else reset(); } }
+    }
+    function reset() {
+      generation++; open = loaded = busy = false; dragged = null; items = []; owner = query = storageKey = error = "";
+      expanded.clear(); prefs = empty(); panel()?.remove();
+    }
+    function sync() {
+      if (!ctx.storage.get("projectIndex", false)) { if (busy || open || loaded || panel()) reset(); return; }
+      if ((busy || loaded) && owner !== account()) reset();
+      const section = document.querySelector('[data-app-action-sidebar-section-heading="Projects"], [data-app-action-sidebar-section-heading="项目"], [data-app-action-sidebar-section-heading="專案"]');
+      if (!section || !section.offsetWidth || panel()?.parentElement === section.parentElement) return;
+      panel()?.remove();
+      const node = dailyUiElement("div", "codex-plus-project-index");
+      node.dataset.codexPlusProjectIndex = "true";
+      section.before(node); render();
+    }
+    ctx.listen(window, "keydown", e => {
+      if (!e.target?.closest?.("[data-codex-plus-project-index] input")) return;
+      e.stopPropagation();
+      if (e.isComposing) return;
+      if (e.key === "Enter" && e.target.form) { e.preventDefault(); e.target.form.requestSubmit(); }
+      if (e.key === "Escape") { if (!e.target.form) open = false; render(); }
+    }, { capture: true });
+    // 从外部 CLI 返回桌面时不一定会收到 thread/started，按焦点补一次只读刷新。
+    let focusedAt = 0;
+    ctx.listen(window, "focus", () => {
+      if (!open || busy || Date.now() - focusedAt < 15000 || panel()?.contains(document.activeElement)) return;
+      focusedAt = Date.now(); void load();
+    });
+    ctx.on?.("codex/thread/started", () => { if (open && !busy) void load(); else loaded = false; });
+    return { sync, dispose: reset };
+  }
+
   function codexPlusDailyUiExtension(ctx) {
+    const projects = dailyUiProjectIndex(ctx);
+    const quota = dailyUiQuotaPanel(ctx);
     let hidden = ctx.storage.get("hiddenSidebar", {});
     const sidebarStyle = dailyUiElement("style");
     function syncSidebar() {
@@ -52975,6 +57438,29 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       root.appendChild(generalCard);
       dailyUiRow(generalCard, "新任务默认 Plan 模式", "在空白的新任务中开启计划模式，可在输入框里随时切换。",
         dailyUiSwitch("新任务默认 Plan 模式", ctx.storage.get("defaultPlan", false) === true, (enabled) => { ctx.storage.set("defaultPlan", enabled); plan(); }));
+      const quotaOptions = dailyUiElement("div", "codex-plus-quota-options");
+      const quotaEnabled = ctx.storage.get("quotaPanel", false) === true;
+      dailyUiRow(generalCard, "显示 ChatGPT 剩余额度", "按当前登录显示 5 小时和每周余量，点击可刷新。",
+        dailyUiSwitch("显示 ChatGPT 剩余额度", quotaEnabled, enabled => {
+          ctx.storage.set("quotaPanel", enabled); quotaOptions.hidden = !enabled; quota.sync();
+        }));
+      const selectQuota = (key, label, options, fallback) => codexPlusCreateSelectMenu({
+        value: ctx.storage.get(key, fallback), ariaLabel: label, options,
+        onChange: value => { ctx.storage.set(key, value); quota.sync(); },
+      }).element;
+      quotaOptions.hidden = !quotaEnabled;
+      dailyUiRow(quotaOptions, "额度位置", "顶部工具栏使用精简模式，当前位置不可用时回到侧栏。",
+        selectQuota("quotaPosition", "额度位置", [["sidebar", "侧栏底部"], ["composer", "输入框下方"], ["toolbar", "顶部工具栏"]], "sidebar"));
+      dailyUiRow(quotaOptions, "额度刷新间隔", "会话完成时也会更新。",
+        selectQuota("quotaRefresh", "额度刷新间隔", [["1", "1 分钟"], ["5", "5 分钟"], ["10", "10 分钟"]], "5"));
+      for (const [key, label, initial] of [["quotaCompact", "精简额度显示", false], ["quotaWarning", "余量不超过 10% 时提醒", true]]) {
+        dailyUiRow(quotaOptions, label, "", dailyUiSwitch(label, ctx.storage.get(key, initial) === true, enabled => {
+          ctx.storage.set(key, enabled); quota.sync();
+        }));
+      }
+      generalCard.appendChild(quotaOptions);
+      dailyUiRow(generalCard, "本地项目分组", "按工作目录归类本机外部会话。拖动分组或项目可排序，不改动原目录。",
+        dailyUiSwitch("本地项目分组", ctx.storage.get("projectIndex", false) === true, enabled => { ctx.storage.set("projectIndex", enabled); projects.sync(); }));
       void dailyUiProjectControl(generalCard);
 
       const navSection = dailyUiElement("section", "codex-plus-daily-section");
@@ -53007,12 +57493,12 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       root.appendChild(bookmarkSection);
       bookmarks(saved);
     } });
-    ctx.onScan(plan, { phase: "light" });
-    ctx.listen(window, "storage", () => { syncSidebar(); syncActions(); plan(); });
+    ctx.onScan(() => { plan(); quota.sync(); projects.sync(); }, { phase: "light" });
+    ctx.listen(window, "storage", () => { syncSidebar(); syncActions(); plan(); quota.sync(); projects.sync(); });
     ctx.listen(window, "wheel", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "touchstart", () => pendingJump?.(), { capture: true, passive: true });
     ctx.listen(window, "keydown", () => pendingJump?.(), { capture: true });
-    ctx.effect(() => { syncSidebar(); syncActions(); plan(); return () => { sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
+    ctx.effect(() => { syncSidebar(); syncActions(); plan(); quota.sync(); projects.sync(); return () => { quota.dispose(); projects.dispose(); sidebarStyle.remove(); pendingJump?.(); clearAllPendingPlans(); }; });
   }
   /**
    * Codex++ 设置页里的「皮肤」分区（内置拓展「梦皮主题」注册，见 96-builtin-extensions.js）。
@@ -53079,7 +57565,17 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   /** 命令结果里带回的开关与主题库直接并进状态，页面一次刷新完。 */
   function codexPlusSkinMerge(result) {
     if (!result || !Array.isArray(result.themes)) return;
-    codexPlusSkinState.data = { ...(codexPlusSkinState.data || {}), ...result };
+    const state = codexPlusSkinState;
+    if (result.moduleInstalled === false) {
+      // 不把卸载前的预览、编辑草稿和市场内容留在页面里，迟到的缩略图也不能写回来。
+      Object.assign(state, {
+        data: result, previews: {}, tab: "local", editing: null, market: null, community: null,
+        checks: null, pendingRestart: false, transparencyQueued: null,
+      });
+      if (typeof detachCodexPlusDreamSkinRuntime === "function") detachCodexPlusDreamSkinRuntime();
+      return;
+    }
+    state.data = { ...(state.data || {}), ...result };
   }
 
   async function codexPlusSkinLoad() {
@@ -53097,10 +57593,13 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   /** 预览图逐个取（有的主题图很大，不并发）；取到就地换进卡片，不重绘整页。 */
   async function codexPlusSkinLoadPreviews() {
     const state = codexPlusSkinState;
+    const previews = state.previews;
     for (const theme of state.data?.themes || []) {
-      if (!theme.hasPreview || theme.key in state.previews) continue;
+      if (!(theme.hasPreview || (theme.builtin && state.data?.sampleInstalled)) || theme.key in previews) continue;
       state.previews[theme.key] = "";
       const result = await codexPlusSkinRequest("preview", { key: theme.key });
+      // 卸载、换图或关闭页面后，不允许迟到的旧预览重新展示。
+      if (previews !== state.previews || !state.root?.isConnected) return;
       const safeUrl = codexPlusSkinSafePreviewUrl(result?.url);
       state.previews[theme.key] = safeUrl;
       if (!safeUrl) continue;
@@ -53365,6 +57864,41 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     await codexPlusSkinRun(`delete:${theme.key}`, "delete", { id: theme.id });
   }
 
+  async function codexPlusSkinChangeModule() {
+    const state = codexPlusSkinState;
+    const install = state.data?.moduleInstalled === false;
+    const action = install ? "installModule" : "uninstallModule";
+    const answer = await codexPlusAsk({
+      title: install ? "安装皮肤拓展" : "卸载皮肤拓展",
+      message: install
+        ? "安装后仍保持 Codex 原始外观。你可以再选择启用皮肤，人物壁纸需单独安装。"
+        : "恢复 Codex 原始外观，卸载皮肤拓展及已安装的旧版示例壁纸。个人主题和素材会保留。",
+      options: [{ value: action, label: install ? "安装" : "卸载" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    if ((state.data?.moduleInstalled === false) !== install) return;
+    await codexPlusSkinRun("module", action, { confirmed: true }, { reloadPreviews: true });
+  }
+
+  async function codexPlusSkinChangeSample() {
+    const state = codexPlusSkinState;
+    const installed = state.data?.sampleInstalled === true;
+    const action = installed ? "uninstallSample" : "installSample";
+    const answer = await codexPlusAsk({
+      title: installed ? "卸载旧版示例壁纸" : "安装旧版示例壁纸",
+      message: installed
+        ? "移除旧版人物壁纸，保留自定义主题及图片。"
+        : "从 GitHub 下载旧版人物壁纸并校验。安装不会自动开启皮肤，已启用的默认主题会使用这张壁纸。",
+      options: [{ value: action, label: installed ? "卸载" : "安装" }],
+    });
+    if (answer?.value !== action || state.busy || !state.root?.isConnected) return;
+    const result = await codexPlusSkinRun("sample", action, { confirmed: true }, { reloadPreviews: true });
+    if (result?.savedForNextLaunch) {
+      state.pendingRestart = true;
+      codexPlusSkinRender();
+    }
+  }
+
   async function codexPlusSkinCheck() {
     const state = codexPlusSkinState;
     state.busy = "status";
@@ -53413,7 +57947,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       const using = theme.active && enabled;
       const badges = [
         using ? '<span class="codex-plus-skin-badge" data-tone="active">使用中</span>' : theme.active ? '<span class="codex-plus-skin-badge">当前主题</span>' : "",
-        theme.builtin ? '<span class="codex-plus-skin-badge">内置</span>' : "",
+        theme.builtin ? '<span class="codex-plus-skin-badge">模板</span>' : "",
         theme.kind === "activeUnsaved" ? '<span class="codex-plus-skin-badge" data-tone="warn">未存进主题库</span>' : "",
         theme.modified ? '<span class="codex-plus-skin-badge" data-tone="warn">已修改</span>' : "",
       ].join("");
@@ -53572,6 +58106,15 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
           ${state.pendingRestart ? codexPlusSkinButton("restart", "重启 Codex", "", "restart") : ""}
         </div>`
       : "";
+    if (data.moduleInstalled === false) {
+      root.innerHTML = `<div class="codex-plus-skin">
+        ${banner}
+        <div class="codex-plus-settings-card">
+          ${codexPlusSkinRow("皮肤拓展", "按需安装，可自定义壁纸和窗口外观。安装后需手动启用。", codexPlusSkinButton("module", "安装", "", "module"))}
+        </div>
+      </div>`;
+      return;
+    }
     const checks = state.checks
       ? (state.checks.checks || []).map((check) => `<div class="codex-plus-skin-check" data-level="${escapeHtml(check.level)}"><strong>${escapeHtml(check.label)}</strong>${escapeHtml(check.message)}</div>`).join("") || escapeHtml(state.checks.message || "")
       : "确认 Codex 里的皮肤有没有装上、素材有没有加载。";
@@ -53592,8 +58135,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         ${codexPlusSkinRow("启用皮肤", stateText, `<button type="button" class="codex-plus-toggle" role="switch" aria-label="启用皮肤" aria-checked="${String(enabled)}" data-enabled="${String(enabled)}" data-pending="${String(Boolean(state.busy))}" data-skin-action="toggle" ${state.busy ? "disabled" : ""}><span></span></button>`)}
         ${codexPlusSkinTransparencyRow()}
         ${codexPlusSkinWallpaperAdjustRows()}
+        ${codexPlusSkinRow("旧版示例壁纸", data.sampleInstalled ? "已安装人物壁纸，可单独卸载。" : "未安装。也可以使用自己的图片或视频。", codexPlusSkinButton("sample", data.sampleInstalled ? "卸载" : "安装", "", "sample"))}
         ${codexPlusSkinRow("恢复 Codex 原始外观", "关掉皮肤并清掉当前窗口里的皮肤，主题库不受影响。", codexPlusSkinButton("restore", "恢复", "", "restore"))}
         ${codexPlusSkinRow("检查运行状态", checks, codexPlusSkinButton("check", "检查", "", "status"))}
+        ${codexPlusSkinRow("皮肤拓展", "卸载后保留个人主题和素材。", codexPlusSkinButton("module", "卸载", "", "module"))}
       </div>
       ${tabs}
       ${body}
@@ -53707,6 +58252,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
         return active ? codexPlusSkinActivate(active.key) : undefined;
       }
       case "restore": return codexPlusSkinRestore();
+      case "module": return event.isTrusted ? codexPlusSkinChangeModule() : undefined;
+      case "sample": return event.isTrusted ? codexPlusSkinChangeSample() : undefined;
       case "check": return codexPlusSkinCheck();
       case "transparency-follow": return codexPlusSkinSetTransparency(null);
       case "wallpaper-adjust-reset":
@@ -53830,7 +58377,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },
-      { id: "force-chinese-locale", name: "强制中文界面" },
+      { id: "force-chinese-locale", name: "Codex 界面语言" },
       { id: "native-browser-identification", name: "原生 Edge / Chrome 请求标识兼容" },
       { id: "standalone-quota-unlock", name: "官方额度解锁" },
     ];
@@ -53949,8 +58496,36 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   }
 
   /** 梦皮主题：主界面重建时补皮肤，设置变了就重装或清理；Codex++ 设置页里的「皮肤」分区也由它登记。 */
+  let detachCodexPlusDreamSkinRuntime = null;
   function codexPlusDreamSkinExtension(ctx) {
-    codexPlusAlignWith(ctx, refreshDreamSkin, { settings: "heartbeat", scan: "deferred" });
+    // 未安装时只留下本地安装入口。运行时是宿主按设置拼入的独立模块。
+    if (typeof refreshDreamSkin === "function") {
+      const run = () => {
+        if (typeof codexPlusBackendSettings !== "undefined" && codexPlusBackendSettings.codexAppDreamSkinInstalled === false
+            && !codexPlusBackendSettings.codexAppDreamSkinEnabled) {
+          detachCodexPlusDreamSkinRuntime?.();
+          return;
+        }
+        runScanStep(refreshDreamSkin);
+      };
+      const off = [ctx.onScan(refreshDreamSkin), ctx.on("settings/loaded", run), ctx.on("settings/changed", run)];
+      detachCodexPlusDreamSkinRuntime = () => {
+        for (const stop of off.splice(0)) stop();
+        detachCodexPlusDreamSkinRuntime = null;
+        if (typeof cleanupDreamSkin !== "function" || window.__CODEX_PLUS_CLEAR_DREAM_SKIN__ !== cleanupDreamSkin) return;
+        runScanStep(cleanupDreamSkin);
+        delete window.__CODEX_PLUS_CLEAR_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_APPLY_DREAM_SKIN__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_RUNTIME_REVISION__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__;
+        delete window.__CODEX_PLUS_DREAM_SKIN_THEME__;
+      };
+      ctx.effect(() => {
+        run();
+        return () => { if (off.length) run(); };
+      });
+    }
     ctx.registerSettingsSection({ id: "dream-skin", title: "皮肤", order: 40, render: codexPlusDreamSkinPageRender });
   }
 
@@ -54223,6 +58798,131 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       if (next && next !== title) await sessions.rename(sessionId, next.slice(0, 120));
     } catch (error) {
       codexPlusMarkExtensionFailure("builtin:session-title-hook", String(error?.stack || error?.message || error));
+    }
+  }
+  // Windows 的桌面文件夹选择器偶尔确认后没有回传目录（#3795）。
+  // 只在本机新建项目的空白来源区提供备选项，仍由 Codex 自己展示、确认和创建。
+  function codexPlusLocalProjectPickerTarget(dialog) {
+    const input = dialog.querySelector("input[aria-label]");
+    const name = input?.getAttribute("aria-label")?.trim();
+    if (!/^(项目名称|專案名稱|項目名稱|Project name)$/i.test(name || "")) return null;
+    const buttons = Array.from(dialog.querySelectorAll("button"));
+    if (!buttons.some((b) => b.type === "submit" && /^(创建项目|建立專案|建立項目|Create project)$/i.test(b.textContent.trim()))) return null;
+    const local = buttons.find((b) => /^(在此电脑上添加文件夹|在這台電腦上新增資料夾|在此電腦上新增資料夾|Add (?:a )?folders? on this computer)$/i.test(b.textContent.trim()));
+    if (!local || local.disabled) return null;
+    const add = buttons.find((b) => b.parentElement === local.parentElement && !b.disabled
+      && /^(添加|新增|Add|Add folder)$/i.test(b.textContent.trim()));
+    return add ? { input, add } : null;
+  }
+
+  const codexPlusSystemProjectPicks = new WeakSet();
+  function codexPlusProjectFormCurrent(dialog, input) {
+    return dialog.isConnected && codexPlusInjectionStillCurrent()
+      && codexPlusLocalProjectPickerTarget(dialog)?.input === input;
+  }
+
+  function codexPlusWindowsProjectRoot(root) {
+    return typeof root === "string" && !/[\0\r\n]/.test(root)
+      && /^(?:[a-z]:[\\/]|\\\\(?![.?]\\|wsl(?:\$|\.localhost)\\)[^\\/]+\\[^\\/]+)/i.test(root);
+  }
+
+  function dispatchCodexPlusProjectRoot(root) {
+    // 与 desktopWorkspace.pickRoot 相同，只通知原生来源列表，不修改项目名、提交表单或确认信任。
+    window.dispatchEvent(new MessageEvent("message", {
+      source: window, origin: location.origin, data: { type: "workspace-root-option-picked", root },
+    }));
+  }
+
+  // 用户点过原生「添加」才短暂观察其回包。正常回填会卸载空列表，此时绝不重发。
+  // 选取时 React 可能重挂按钮，按弹窗和项目名输入框核对同一张表单，不能只比较旧按钮。
+  window.__codexPlusProjectPickerCleanup?.();
+  if (codexPlusIsWindowsPlatform) {
+    let stopWaiting;
+    const watchNativePick = (event) => {
+      if (!event.isTrusted) return;
+      stopWaiting?.();
+      const button = event.target?.closest?.("button");
+      const dialog = button && event.target.closest('[role="dialog"]');
+      const target = dialog && codexPlusLocalProjectPickerTarget(dialog);
+      if (!target || button !== target.add || codexPlusSystemProjectPicks.has(dialog)) return;
+      const roots = new Set();
+      let timer;
+      const stop = () => {
+        clearTimeout(timer);
+        window.removeEventListener("message", onPicked, true);
+        stopWaiting = null;
+      };
+      const onPicked = (message) => {
+        if (message.source !== window || message.origin !== location.origin
+            || message.data?.type !== "workspace-root-option-picked") return;
+        const root = message.data.root;
+        if (!codexPlusWindowsProjectRoot(root) || !codexPlusProjectFormCurrent(dialog, target.input)) return stop();
+        roots.add(root);
+        clearTimeout(timer);
+        timer = setTimeout(() => {
+          stop();
+          if (codexPlusProjectFormCurrent(dialog, target.input)) roots.forEach(dispatchCodexPlusProjectRoot);
+        }, 400);
+      };
+      stopWaiting = stop;
+      window.addEventListener("message", onPicked, true);
+      timer = setTimeout(stop, 120000);
+    };
+    window.addEventListener("click", watchNativePick, true);
+    window.__codexPlusProjectPickerCleanup = () => {
+      stopWaiting?.();
+      window.removeEventListener("click", watchNativePick, true);
+    };
+  }
+
+  function installCodexPlusProjectFolderPicker() {
+    if (!codexPlusIsWindowsPlatform) return;
+    for (const dialog of document.querySelectorAll('[role="dialog"]')) {
+      const target = codexPlusLocalProjectPickerTarget(dialog);
+      const add = target?.add;
+      // 只让当前本机项目对话框参与来源区重建扫描，其他对话框不扩大扫描范围。
+      dialog.toggleAttribute("data-codex-plus-project-form", !!add);
+      const old = dialog.querySelector("[data-codex-plus-project-picker]");
+      if (old && old.__codexPlusGeneration === codexPlusRuntimeGeneration && add && old.parentElement === add.parentElement) continue;
+      old?.remove();
+      if (!add) continue;
+      const fallback = document.createElement("button");
+      fallback.type = "button";
+      fallback.className = add.className;
+      fallback.__codexPlusGeneration = codexPlusRuntimeGeneration;
+      fallback.dataset.codexPlusExt = "project-picker";
+      fallback.dataset.codexPlusProjectPicker = "true";
+      fallback.textContent = "使用系统选择器";
+      fallback.disabled = codexPlusSystemProjectPicks.has(dialog);
+      fallback.addEventListener("click", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!event.isTrusted || fallback.disabled || !fallback.isConnected || codexPlusSystemProjectPicks.has(dialog)) return;
+        const input = codexPlusLocalProjectPickerTarget(dialog)?.input;
+        const sameForm = () => codexPlusProjectFormCurrent(dialog, input);
+        if (!input || !sameForm()) return;
+        codexPlusSystemProjectPicks.add(dialog);
+        fallback.disabled = true;
+        try {
+          const result = await postJson("/task-board", { action: "pickLocalFolder" });
+          if (!sameForm()) return;
+          if (result?.status !== "ok") throw new Error();
+          if (result.picked == null) return;
+          const root = result.picked;
+          if (!codexPlusWindowsProjectRoot(root)) throw new Error();
+          dispatchCodexPlusProjectRoot(root);
+          setTimeout(() => {
+            if (sameForm()) showToast("未能添加文件夹，请将目录拖入源文件夹区域。", null);
+          }, 1000);
+        } catch {
+          if (sameForm()) showToast("未能打开系统选择器，请将目录拖入源文件夹区域。", null);
+        } finally {
+          codexPlusSystemProjectPicks.delete(dialog);
+          const current = dialog.querySelector("[data-codex-plus-project-picker]");
+          if (current?.__codexPlusGeneration === codexPlusRuntimeGeneration) current.disabled = false;
+        }
+      });
+      add.after(fallback);
     }
   }
   /**
@@ -55938,6 +60638,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   function scanRelevantSelector() {
     return [
       selectors.sidebarThread,
+      ...(typeof codexPlusIsWindowsPlatform !== "undefined" && codexPlusIsWindowsPlatform ? ['[role="dialog"] input[aria-label]', '[role="dialog"][data-codex-plus-project-form]'] : []),
       '[data-app-action-sidebar-section-heading="Chats"]',
       '[data-app-action-sidebar-section-heading="Projects"]',
       '[data-codex-archive-page-row="true"]',
@@ -55956,6 +60657,8 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       'aside.app-shell-left-panel nav',
       'nav[aria-label="聊天历史记录"]',
       'nav[aria-label="Chat history"]',
+      '.sidebar-navigation[style*="--sidebar-customization-row-count"]',
+      '[role="menuitem"][data-sidebar-destination]',
       'nav[data-app-navigation-rail]',
       // 审批卡片出现时补上拓展的 approval 插槽。
       "[data-codex-approval-surface]",
@@ -56025,9 +60728,18 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       window.__codexSessionDeleteScanPending = true;
       return;
     }
+    // 只合并滚动期间现有会话行内的悬停 / 标题变化。持续滚动也有上限，保留拓展的完整扫描。
+    if (sidebarScanDeadline) {
+      const remaining = Math.min(sidebarScanDeadline, lastSidebarScrollAt + 120) - Date.now();
+      if (remaining > 0) {
+        window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, remaining);
+        return;
+      }
+      sidebarScanDeadline = 0;
+    }
     window.__codexSessionDeleteScanPending = false;
     scan();
-    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
       codexPlusRefreshInjectedLocale();
     }
   }
@@ -56048,15 +60760,39 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     const sessionActionsNeedScan = pruneRemovedSessionActions(mutations);
     const slotsNeedScan = pruneRemovedCodexPlusUiSlots(mutations);
     window.__codexSessionDeleteLastMutations = mutations;
-    if (window.__codexSessionDeleteScanPending) return;
+    if (window.__codexSessionDeleteScanPending) {
+      // 新行、身份变化、审批、弹窗及宿主按钮补挂仍按原有时序运行。
+      if (sidebarScanDeadline && (sessionActionsNeedScan || slotsNeedScan || !sidebarRowContentOnly(mutations))) {
+        sidebarScanDeadline = 0;
+      }
+      return;
+    }
     // 原生页面可能只移除带归属标记的按钮组或插槽；宿主仍在时需要补回。
     if (!sessionActionsNeedScan && !slotsNeedScan && !shouldScheduleScan(mutations)) return;
     window.__codexSessionDeleteScanPending = true;
     if (document.hidden) return;
+    const now = Date.now();
+    if (!sessionActionsNeedScan && !slotsNeedScan && now - lastSidebarScrollAt < 120 && sidebarRowContentOnly(mutations)) {
+      sidebarScanDeadline = now + 800;
+    }
     window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, 200);
   }
 
+  let lastSidebarScrollAt = -Infinity;
+  let sidebarScanDeadline = 0;
+  // 独立于只读轮询开关，供同一构建在不同 GPU 上采集侧栏对照。
+  const optimizeSidebarScroll = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+  function sidebarRowContentOnly(mutations) {
+    return optimizeSidebarScroll && mutations?.length > 0 && mutations.every(({ type, target }) =>
+      type === "childList" && target?.closest?.(selectors.sidebarThread));
+  }
+  function onSidebarScroll(event) {
+    if (!document.hidden && event.target?.closest?.(selectors.sidebarScrollRoot)) lastSidebarScrollAt = Date.now();
+  }
+
   const onScanVisibilityChange = () => {
+    sidebarScanDeadline = 0;
+    lastSidebarScrollAt = -Infinity;
     if (document.hidden) {
       clearTimeout(window.__codexSessionDeleteScanTimer);
       window.__codexSessionDeleteScanTimer = null;
@@ -56071,8 +60807,10 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
+  if (optimizeSidebarScroll) document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
+    document.removeEventListener("scroll", onSidebarScroll, true);
     clearTimeout(window.__codexSessionDeleteScanTimer);
     cancelAnimationFrame(window.__codexSessionDeleteDeferredRaf);
     window.__codexSessionDeleteScanPending = false;
@@ -56107,7 +60845,7 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
       }
       try {
         installCodexPlusNavigationEntries();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
       } catch {}
@@ -56212,7 +60950,9 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
     // 先同步藏起已删会话的重建行（首帧前生效，#2791），再按原规则排扫描。
     runScanStep(() => hideDeletedSessionRowsInMutations(mutations));
     // 挂载后的微任务内对齐阅读位置，避免等待轻量扫描期间先绘制原生恢复位置。
-    runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    if (!sidebarRowContentOnly(mutations)) {
+      runScanStep(() => { if (threadScrollRestoreEnabled()) syncThreadScrollState(); });
+    }
     scheduleScan(mutations);
   });
   const startSessionDeleteObserver = () => {

@@ -206,3 +206,40 @@ test("the five-hour band uses real bounds for a fixed or rolling window", () => 
   assert.equal(quotaShortWindowBand(rolling, 300, end), undefined);
   assert.equal(quotaShortWindowBand({ ...cycle, current: undefined }, 300, now), undefined);
 });
+
+
+test("跨设备的额度跳变仍显示，推算只采用后续有本机请求的区间", () => {
+  const now = 180_000_000, minute = 60_000;
+  const points = [5, 10, 70, 75, 80].map((usedPercent, i) => ({
+    windowMinutes: 300, observedAtMs: now - (4 - i) * 15 * minute, usedPercent, resetsAtMs: now + 120 * minute,
+  }));
+  const quota = { updatedAtMs: now, windows: [points[4]] };
+  const interval = (i: number): [number, number, number] => [300, points[i - 1].observedAtMs, points[i].observedAtMs];
+  const local = quotaTrend(points, 300, now, quota, 600, [interval(1), interval(3), interval(4)]);
+  assert.equal(local.segments[0].length, 5);
+  assert.equal(local.forecast?.perHour, 20);
+  assert.equal(local.forecast?.endAt, now + 60 * minute);
+  for (const evidence of [[], [interval(3)], [interval(3), [10080, ...interval(4).slice(1)] as [number, number, number]]]) {
+    assert.equal(quotaTrend(points, 300, now, quota, 600, evidence).reason, "unattributed");
+  }
+});
+
+test("本地历史领先当前快照且同周期重置时间微漂时仍保留当前周期，未来读数仍拦截", () => {
+  const hour = 3_600_000;
+  const now = 1000 * hour;
+  const reset = now + 2 * hour;
+  const earlier = { windowMinutes: 300, usedPercent: 14, observedAtMs: now - 30 * 60_000, resetsAtMs: reset };
+  const snapshot = { windowMinutes: 300, usedPercent: 20, observedAtMs: now - 5_000, resetsAtMs: reset };
+  const newerInSameCycle = { windowMinutes: 300, usedPercent: 24, observedAtMs: now - 1_000, resetsAtMs: reset + 1_000 };
+  const cycle = quotaCycle([earlier, newerInSameCycle], snapshot, snapshot.observedAtMs, now);
+  assert.ok(cycle.current, "同周期历史领先快照 1 秒漂移时不应清空当前周期");
+  assert.deepEqual(cycle.points.map(sample => sample.usedPercent), [14, 20, 24]);
+  assert.equal(cycle.end, reset + 1_000);
+
+  // 未来时间戳且历史只有旧周期时仍应拦截，不能把旧周期误当当前周期。
+  const oldCyclePoint = { windowMinutes: 300, usedPercent: 80, observedAtMs: now - 6 * hour, resetsAtMs: reset - 5 * hour };
+  const futureWindow = { windowMinutes: 300, usedPercent: 10, observedAtMs: now + 60_000, resetsAtMs: reset };
+  const blocked = quotaCycle([oldCyclePoint], futureWindow, futureWindow.observedAtMs, now);
+  assert.equal(blocked.current, undefined);
+  assert.deepEqual(blocked.points, []);
+});

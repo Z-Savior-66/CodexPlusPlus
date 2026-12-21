@@ -1,4 +1,5 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
+import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
 import { Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
@@ -16,7 +17,7 @@ import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
 import { Menu, MenuItem } from "./ManagementPages";
-import { t, tf } from "@/i18n";
+import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
 import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
@@ -144,9 +145,9 @@ export function SharedServiceSettings({
         </CxRow>
       ))}
       <CxRow
-        detail={t("长上下文会话超过上限会报 413；调大会增加本地服务的内存占用。")}
+        detail={t("仅限制 Codex++ 本地代理；上游中转返回的 413 与此无关。调大会增加本地服务的内存占用。")}
         title={t("请求体上限")}
-        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。")}
+        tooltip={t("默认 128 MiB，可填 32~512。长上下文会话（1M 窗口 + 截图历史）的请求体会超过旧的 32 MiB 硬上限并触发 413；调大后本地代理处理单次请求的内存占用也会增加。保存后立即对本地代理生效；环境变量 CODEX_PLUS_MAX_HTTP_BODY_BYTES（字节）优先于本设置。此项只控制 Codex++ 本地代理，不影响上游中转自身的体积限制；若请求日志里是上游中转返回的 413，请在该供应商的「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact。")}
       >
         <ClampedUnitNumberInput
           ariaLabel={t("请求体上限")}
@@ -286,7 +287,7 @@ export function RequestRetrySettings({
       <CxCard>
         <CxRow
           detail={retry
-            ? t("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 120 秒后把错误交给 Agent。")
+            ? tf("上游返回所选状态码或在流里报过载时，由 Codex++ 在本地退避后重发当前这个模型；次数用尽或累计等待达到 {0} 秒后把错误交给 Agent。", [form.protocolProxyAutoRetryTotalWaitSeconds])
             : t("默认关闭：上游出错时由 Codex 自己重试（request_max_retries / stream_max_retries）或直接报错。")}
           title={t("启用请求避震")}
           tooltip={t("开启后，经本地服务和旧版本地协议代理的请求遇到所选 HTTP 状态码、或 200 之后在流里报过载时，Codex++ 先在本地退避，再对同一个供应商的同一个模型重发；有 Retry-After 时取它和退避间隔里较长的那个。上游明说额度耗尽或登录失效、要求等待超过 30 秒、这个模型或 Key 已在冷却时不重试；聚合里还有别的候选时先换候选，最后一个才在本地退避。这是在 Codex 自己的重试之外又加的一层：重试用尽后 Codex 还会按 request_max_retries / stream_max_retries 再试，两层次数相乘。开启时建议把 Codex 的这两项保持默认或调低。")}
@@ -301,17 +302,17 @@ export function RequestRetrySettings({
                 {[form.protocolProxyAutoRetryMaxAttempts === 0
                   ? t("不限次数")
                   : tf("最多 {0} 次", [form.protocolProxyAutoRetryMaxAttempts]),
-                t("累计等待上限 120 秒"),
+                tf("累计等待上限 {0} 秒", [form.protocolProxyAutoRetryTotalWaitSeconds]),
                 tf("间隔 {0} 秒", [form.protocolProxyAutoRetryIntervalSeconds]),
                 retryModeLabel].join(" · ")}
               </span>
             </summary>
             <CxRow
               detail={form.protocolProxyAutoRetryMaxAttempts === 0
-                ? t("不限制次数；仍受 120 秒累计等待上限、可重试错误分类和取消操作约束。")
+                ? t("不限制次数；仍受累计等待上限、可重试错误分类和取消操作约束。")
                 : t("最多 20 次；次数用尽后把错误交给 Agent。")}
               title={t("最多自动重试次数")}
-              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待最多 120 秒，之后立即把错误交给 Agent。")}
+              tooltip={t("0 表示不限制重试次数。重试仍遵循指数退避、随机抖动、Retry-After、可重试错误分类和用户取消；累计退避等待达到下方上限后会停止。")}
             >
               <ClampedUnitNumberInput
                 ariaLabel={t("最多自动重试次数")}
@@ -320,6 +321,20 @@ export function RequestRetrySettings({
                 onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryMaxAttempts: next })}
                 unit={t("次")}
                 value={form.protocolProxyAutoRetryMaxAttempts}
+              />
+            </CxRow>
+            <CxRow
+              detail={t("只累计重试之间的退避等待，不含每次上游请求耗时；达到上限后把错误交给 Agent。范围 1～3600 秒。")}
+              title={t("累计退避等待上限")}
+              tooltip={t("累计计算代理每次重试前的退避等待（包括 Retry-After），不计算请求上游本身的耗时。设置范围为 1～3600 秒。")}
+            >
+              <ClampedUnitNumberInput
+                ariaLabel={t("累计退避等待上限")}
+                max={3600}
+                min={1}
+                onCommit={(next) => onFormChange({ ...form, protocolProxyAutoRetryTotalWaitSeconds: next })}
+                unit={t("秒")}
+                value={form.protocolProxyAutoRetryTotalWaitSeconds}
               />
             </CxRow>
             <CxRow detail={t("之后按 2 倍指数退避并加入 50%~100% 随机抖动，单次最长 30 秒；Retry-After 更长时按它等，超过 30 秒就不重试。")} title={t("首次重试间隔")}>
@@ -417,8 +432,57 @@ export function RequestRetrySettings({
             </div>
           </details>
         ) : null}
+        <GatewayRequestPolicyRow />
       </CxCard>
     </CxSection>
+  );
+}
+
+// 本机授权单独保存，普通设置草稿、导入和云同步不能代替风险确认。
+function GatewayRequestPolicyRow() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    void invoke<boolean>("gateway_request_policy_mode")
+      .then((value) => { if (active) setEnabled(value === true); })
+      .catch((reason) => { if (active) setError(stringifyError(reason)); });
+    return () => { active = false; };
+  }, []);
+
+  async function toggle() {
+    if (enabled === null || pending) return;
+    setPending(true);
+    try {
+      const next = !enabled;
+      if (next && !(await appConfirm(
+        t("当前和以后启用的所有网关请求拓展都能限制并发、缩短等待时间、减少或禁止重试。限制过严可能中断对话，上游仍可能计费。请只启用可信拓展。关闭后从下一次请求起恢复原设置。"),
+        { title: t("开启网关拓展开发者模式？"), confirmText: t("了解风险并开启"), danger: true },
+      ))) return;
+      const saved = await invoke<boolean>("gateway_request_policy_mode", { enabled: next, confirmed: next });
+      setEnabled(saved === true);
+      setError("");
+    } catch (reason) {
+      setError(stringifyError(reason));
+    } finally {
+      setPending(false);
+    }
+  }
+
+  return (
+    <CxRow
+      title={t("网关拓展开发者模式")}
+      detail={error || t("允许网关请求拓展限制并发、缩短等待时间、减少重试。仅在本机生效，默认关闭。")}
+    >
+      <Switch
+        key={pending ? "confirming" : "ready"}
+        label={t("网关拓展开发者模式")}
+        disabled={enabled === null || pending}
+        on={enabled === true}
+        onToggle={() => void toggle()}
+      />
+    </CxRow>
   );
 }
 
@@ -1125,7 +1189,8 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
 function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsResult | null; actions: Actions }) {
   // 先列关键信息，完整报告（反馈问题时复制给开发者）收在下面。
   const report = diagnostics?.report ?? "";
-  const facts = useMemo(() => diagnosticFacts(report), [report]);
+  const language = getLanguage();
+  const facts = useMemo(() => diagnosticFacts(report, t), [report, language]);
   return (
     <CxSection
       aside={
@@ -1144,9 +1209,9 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
     >
       <CxCard className="cx-set-mono-card cx-diagnostic-card">
         {facts.map((fact) => (
-          <CxRow key={fact.label} title={t(fact.label)}>
+          <CxRow key={fact.label} title={fact.label}>
             <span className="cx-diagnostic-value" data-tone={fact.tone} title={fact.value}>
-              {[fact.status ? t(fact.status) : "", fact.value ?? ""].filter(Boolean).join(" · ")}
+              {[fact.status, fact.value].filter(Boolean).join(" · ")}
             </span>
           </CxRow>
         ))}

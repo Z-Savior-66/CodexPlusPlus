@@ -233,6 +233,13 @@ impl UsageStore {
             );
         }
         let mut dated_counts = BTreeMap::new();
+        // 登录账号的短 ID 可以复用，保留历史记录的名称，避免把旧账号的用量显示在新账号名下。
+        let current_names: BTreeMap<_, _> = gateway.providers.iter()
+            .filter(|provider| !provider.source.starts_with("login:")
+                && crate::gateway::accounts::relay_account_kind(&provider.relay).is_none())
+            .map(|provider| (provider.relay.id.as_str(), provider.relay.name.trim()))
+            .filter(|(_, name)| !name.is_empty())
+            .collect();
         // 公开价格表兜底的按模型查询缓存：多天多行重复模型不再反复线性扫全表。
         let mut fallback_price_cache: std::collections::HashMap<&str, Option<ProviderPrice>> =
             std::collections::HashMap::new();
@@ -283,6 +290,9 @@ impl UsageStore {
                 };
                 let effective_price = price.and_then(|p| p.for_service_tier(Some(&row.service_tier)));
                 let price = effective_price.as_ref();
+                let provider_label = current_names.get(row.provider_id.as_str())
+                    .copied()
+                    .unwrap_or(row.provider.as_str());
                 add_group(
                     &mut summary.by_agent,
                     &row.agent,
@@ -293,7 +303,7 @@ impl UsageStore {
                 add_group(
                     &mut summary.by_provider,
                     &row.provider_id,
-                    &row.provider,
+                    provider_label,
                     &row.counts,
                     price,
                 );
@@ -314,7 +324,7 @@ impl UsageStore {
                     date: day.clone(),
                     agent: row.agent.clone(),
                     provider_id: row.provider_id.clone(),
-                    provider: row.provider.clone(),
+                    provider: provider_label.to_string(),
                     model: row.model.clone(),
                     counts: row.counts,
                 });
@@ -923,6 +933,7 @@ mod tests {
         RequestLogEntry {
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: "id".to_string(),
             timestamp_ms: 1_790_000_000_000,
@@ -950,6 +961,10 @@ mod tests {
             phase: None,
             error: None,
             stream_outcome: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
             usage: Some(RequestUsage {
                 input_tokens: input,
                 output_tokens: output,
@@ -1138,5 +1153,74 @@ mod tests {
         gateway.providers[0] = provider;
         let fast_cost = entry_cost(&fast_entry, &gateway).unwrap();
         assert!((fast_cost.amount - 80.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summary_resolves_current_provider_name_and_falls_back_for_deleted_provider() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = UsageStore::at(temp.path().join("gateway-usage.json"));
+        let day = local_day(1_790_000_000_000);
+        let text = serde_json::json!({
+            "version": 1,
+            "days": {
+                day.clone(): [
+                    {
+                        "agent": "codex",
+                        "providerId": "old-provider",
+                        "provider": "旧供应商名",
+                        "model": "gpt-6-sol",
+                        "calls": 3,
+                        "inputTokens": 300,
+                        "outputTokens": 100
+                    },
+                    {
+                        "agent": "codex",
+                        "providerId": "gone-provider",
+                        "provider": "已删旧站",
+                        "model": "gpt-6-sol",
+                        "calls": 1,
+                        "inputTokens": 100,
+                        "outputTokens": 50
+                    }
+                ]
+            }
+        });
+        std::fs::write(&store.path, text.to_string()).unwrap();
+
+        let mut gateway = GatewaySettings::default();
+        gateway.providers.push(GatewayProvider::new(
+            RelayProfile {
+                id: "old-provider".to_string(),
+                name: "新供应商名".to_string(),
+                ..RelayProfile::default()
+            },
+            "custom",
+        ));
+
+        let summary = store.summary(&day, None, &gateway).unwrap();
+        let renamed = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "old-provider")
+            .unwrap();
+        assert_eq!(renamed.label, "新供应商名");
+        let gone = summary
+            .by_provider
+            .iter()
+            .find(|group| group.key == "gone-provider")
+            .unwrap();
+        assert_eq!(gone.label, "已删旧站");
+        let renamed_route = summary
+            .daily_routes
+            .iter()
+            .find(|route| route.provider_id == "old-provider")
+            .unwrap();
+        assert_eq!(renamed_route.provider, "新供应商名");
+
+        // 登录账号的短 ID 可在删除后复用，历史账单不能套用新账号名。
+        gateway.providers[0].source = "login:chatgpt".into();
+        let history = store.summary(&day, None, &gateway).unwrap();
+        let previous = history.by_provider.iter().find(|group| group.key == "old-provider").unwrap();
+        assert_eq!(previous.label, "旧供应商名");
     }
 }

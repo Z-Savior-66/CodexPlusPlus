@@ -334,6 +334,7 @@
       description: "在输入框模型推理滑块里露出 Ultra 档位选项。",
       kind: "boolean",
       defaultValue: false,
+      hint: "Codex 26.1212+ 模型选择器已改由 Statsig 开关 1186680773 与「可用推理强度档位」控制 Ultra 档位露出。",
     },
     {
       group: "模型与推理",
@@ -342,6 +343,7 @@
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
       kind: "efforts",
       defaultValue: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
+      hint: "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。",
     },
     {
       group: "模型与推理",
@@ -896,30 +898,125 @@
     }
   }
 
-  /** 获取 Codex 宿主服务 applicationState（26.1201+ Electron 原生 RPC）。 */
-  async function codexPlusFeatureLabApplicationStateService() {
+  /** 获取 Codex 宿主服务对象（26.1201+ Electron 原生 RPC，含 settings 与 applicationState）。 */
+  async function codexPlusFeatureLabHostServices() {
     if (typeof codexHostServices !== "function") return null;
     try {
-      const host = await codexHostServices();
-      return host?.applicationState || null;
+      return (await codexHostServices()) || null;
     } catch {
       return null;
     }
   }
 
+  /** 判断两个隐藏设置值是否等价（用于判断恢复默认后是否仍属于自定义覆盖）。 */
+  function codexPlusFeatureLabValueEquals(left, right) {
+    if (Object.is(left, right)) return true;
+    if (Array.isArray(left) && Array.isArray(right)) {
+      if (left.length !== right.length) return false;
+      for (let i = 0; i < left.length; i += 1) {
+        if (!codexPlusFeatureLabValueEquals(left[i], right[i])) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  /** 查找已知隐藏设置的默认值（供 host.settings 恢复默认时通过 schema 校验）。 */
+  function codexPlusFeatureLabDefaultForKey(key) {
+    const spec = codexPlusFeatureLabHiddenSettingSpecs.find((item) => item.key === key);
+    return spec ? spec.defaultValue : undefined;
+  }
+
+  /** 释放订阅句柄（先 unsubscribe 再调用 Symbol.dispose）。 */
+  function codexPlusFeatureLabReleaseSubscription(sub) {
+    if (!sub) return;
+    try {
+      if (typeof sub.unsubscribe === "function") sub.unsubscribe();
+    } catch {}
+    try {
+      const disposeKey = typeof Symbol === "function" ? Symbol.dispose : undefined;
+      if (disposeKey && typeof sub[disposeKey] === "function") sub[disposeKey]();
+    } catch {}
+  }
+
+  /** 通过 applicationState.subscribePersistedAtoms 拉取一次持久化原子快照并立即退订。 */
+  async function codexPlusFeatureLabReadSubscribedPersistedAtoms(appState) {
+    if (!appState || typeof appState.subscribePersistedAtoms !== "function") return null;
+    let snapshot = null;
+    let settleSnapshot = null;
+    const waitSnapshot = new Promise((resolve) => {
+      settleSnapshot = resolve;
+    });
+    let sub = null;
+    let timer = null;
+    try {
+      const onEvent = (payload) => {
+        if (payload && payload.state && typeof payload.state === "object" && !Array.isArray(payload.state)) {
+          snapshot = { ...payload.state };
+          settleSnapshot(snapshot);
+        }
+      };
+      sub = await appState.subscribePersistedAtoms(onEvent);
+      if (snapshot) return snapshot;
+      return await Promise.race([
+        waitSnapshot,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(null), 900);
+        }),
+      ]);
+    } catch {
+      return snapshot;
+    } finally {
+      if (timer) clearTimeout(timer);
+      codexPlusFeatureLabReleaseSubscription(sub);
+    }
+  }
+
   /**
-   * 读取 Codex 客户端持久化原子状态（electron-persisted-atom-state）。
-   * 优先走 26.1201+ 宿主服务 applicationState.read（避免触发已废弃的 persisted-atom-sync-request），
-   * 不可用时再回退旧版 persisted-atom-sync-request 桥接消息与 getCodexGlobalState。
+   * 读取 Codex 客户端隐藏设置与持久化原子状态。
+   * Codex Desktop 26.1209/26.1212 起将客户端隐藏设置统一迁入宿主服务 settings（config.toml [desktop]），
+   * 且 applicationState.read("electron-persisted-atom-state") 因不在全局状态白名单内固定返回 null；
+   * 因此优先合并 host.settings.readAll() 与 applicationState.subscribePersistedAtoms() 快照，
+   * 均不可用时再回退 applicationState.read、旧版 persisted-atom-sync-request 与 getCodexGlobalState。
    */
   async function codexPlusFeatureLabReadPersistedAtoms() {
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    let merged = null;
+    if (appState && typeof appState.subscribePersistedAtoms === "function") {
+      const subscribed = await codexPlusFeatureLabReadSubscribedPersistedAtoms(appState);
+      if (subscribed) merged = { ...subscribed };
+    }
+
+    if (settingsSvc && typeof settingsSvc.readAll === "function") {
+      try {
+        const all = await codexPlusFeatureLabSettleRpc(settingsSvc.readAll());
+        const configured = all?.configuredValues;
+        if (configured && typeof configured === "object" && !Array.isArray(configured)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(configured)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        } else if (all?.values && typeof all.values === "object" && !Array.isArray(all.values)) {
+          if (!merged) merged = {};
+          for (const [k, v] of Object.entries(all.values)) {
+            if (v !== undefined) merged[k] = v;
+          }
+        }
+      } catch {
+        // 宿主 settings 读取失败时继续走 persisted-atom 回退链。
+      }
+    }
+
+    if (merged) return merged;
+
     if (appState && typeof appState.read === "function") {
       try {
         const result = await codexPlusFeatureLabSettleRpc(appState.read("electron-persisted-atom-state"));
         const raw = result && Object.prototype.hasOwnProperty.call(result, "value") ? result.value : result;
         if (raw && typeof raw === "object" && !Array.isArray(raw)) return { ...raw };
-        if (raw == null) return {};
       } catch {
         // 宿主服务读取异常时继续走旧桥接与全局状态回退。
       }
@@ -955,19 +1052,32 @@
   }
 
   /**
-   * 热写入单个 persisted-atom；deleted=true 时重置为默认值。
-   * 26.1201+ Electron 已移除 message-from-view 的 persisted-atom-update，优先走宿主服务
-   * applicationState.updatePersistedAtom(key, deleted ? undefined : value)，
-   * 不可用时再依次回退旧版桥接消息与全局状态读改写。
+   * 热写入单个客户端隐藏设置；deleted=true 时重置为默认值。
+   * 优先走 26.1209/26.1212 宿主服务 settings.write(key, value)（持久化到 [desktop] 并推送所有窗口；
+   * 恢复默认时传入对应默认值以满足主进程 schema 校验），不可用或主进程不识别该键时再依次回退
+   * applicationState.updatePersistedAtom、旧版桥接消息与全局状态读改写。
    */
-  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false } = {}) {
+  async function codexPlusFeatureLabWritePersistedAtom(key, value, { deleted = false, defaultValue } = {}) {
     if (!key || typeof key !== "string") throw new Error("配置键不合法");
-    const nextValue = deleted
-      ? undefined
-      : (typeof structuredClone === "function" ? structuredClone(value) : value);
+    const clone = (input) => (typeof structuredClone === "function" ? structuredClone(input) : input);
+    const nextValue = deleted ? undefined : clone(value);
     const errors = [];
 
-    const appState = await codexPlusFeatureLabApplicationStateService();
+    const host = await codexPlusFeatureLabHostServices();
+    const settingsSvc = host?.settings || null;
+    const appState = host?.applicationState || null;
+
+    if (settingsSvc && typeof settingsSvc.write === "function") {
+      const fallbackDefault = defaultValue !== undefined ? defaultValue : codexPlusFeatureLabDefaultForKey(key);
+      const settingsValue = deleted ? (fallbackDefault !== undefined ? clone(fallbackDefault) : undefined) : nextValue;
+      try {
+        await codexPlusFeatureLabSettleRpc(settingsSvc.write(key, settingsValue));
+        return;
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+
     if (appState && typeof appState.updatePersistedAtom === "function") {
       try {
         await codexPlusFeatureLabSettleRpc(appState.updatePersistedAtom(key, nextValue));
@@ -1017,7 +1127,100 @@
     }
 
     if (errors.length) throw errors[0];
-    throw new Error("当前页面未连接到 Codex 桌面桥接（applicationState / electronBridge 均不可用）");
+    throw new Error("当前页面未连接到 Codex 桌面桥接（settings / applicationState / electronBridge 均不可用）");
+  }
+
+  /** 从 Statsig 上下文识别当前窗口是否处于账号登录态（含虚拟账号 acc-local 与真实 ChatGPT 账号）。 */
+  function codexPlusFeatureLabDetectAccountId() {
+    const root = (typeof window !== "undefined" && window.__STATSIG__) || (typeof globalThis !== "undefined" && globalThis.__STATSIG__) || null;
+    if (!root || typeof root !== "object") return null;
+    const clients = [root.firstInstance, typeof root.instance === "function" ? root.instance() : null];
+    if (root.instances && typeof root.instances === "object") clients.push(...Object.values(root.instances));
+    for (const client of clients) {
+      if (!client || typeof client.getContext !== "function") continue;
+      try {
+        const accountId = client.getContext()?.user?.customIDs?.account_id;
+        if (typeof accountId === "string" && accountId.trim()) return accountId.trim();
+      } catch {}
+    }
+    return null;
+  }
+
+  /** 读取虚拟账号兼容后端当前实际生效的 model_picker_reasoning_effort_visibility。 */
+  async function codexPlusFeatureLabReadAccountReasoningEffortVisibility() {
+    if (typeof postJson !== "function") return null;
+    try {
+      const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/get", {});
+      if (!result || result.status !== "ok") return null;
+      return {
+        active: result.active === true,
+        visibility: result.visibility && typeof result.visibility === "object" ? result.visibility : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** 局部更新或重置虚拟账号兼容后端的 model_picker_reasoning_effort_visibility 并返回回读结果。 */
+  async function codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch = null, reset = false } = {}) {
+    if (typeof postJson !== "function") {
+      throw new Error("当前页面未连接到 Codex++ 桥接（无法更新兼容账号推理偏好）");
+    }
+    const body = reset ? { reset: true } : { patch };
+    const result = await postJson("/chatgpt-compat/reasoning-effort-visibility/set", body);
+    if (!result || result.status !== "ok" || !Array.isArray(result.visibility?.enabled)) {
+      throw new Error(result?.message || "写入兼容账号推理偏好失败");
+    }
+    return result.visibility;
+  }
+
+  /**
+   * 判定「可用推理强度档位」实际受哪份存储控制：
+   * 1. 虚拟账号生效时：读写兼容账号偏好（model_picker_reasoning_effort_visibility），不写无效的本地 atom；
+   * 2. 真实 ChatGPT 登录态：新会话同样走账号偏好而非本地 atom，禁用此处本地开关并引导至原生设置；
+   * 3. 纯 API Key / 非登录态：沿用本地 persisted-atom / host.settings。
+   */
+  function codexPlusFeatureLabResolveReasoningEffortControl({ atoms, spec, accountVisibility, accountId }) {
+    const hasLocal = atoms && Object.prototype.hasOwnProperty.call(atoms, spec.key) && atoms[spec.key] !== undefined;
+    const localValue = hasLocal ? atoms[spec.key] : spec.defaultValue;
+    if (accountVisibility?.active === true && Array.isArray(accountVisibility.visibility?.enabled)) {
+      return {
+        mode: "virtual-account",
+        value: accountVisibility.visibility.enabled,
+        custom: accountVisibility.visibility.source === "user",
+        disabled: false,
+        badge: "虚拟账号偏好",
+        hint: "当前为虚拟账号模式：新会话模型选择器读取兼容账号偏好（model_picker_reasoning_effort_visibility），此处仅读写该账号偏好；如当前窗口未立即生效，可重新加载 Codex 页面或使用原生「设置 → 常规 → 持续模式」。",
+      };
+    }
+    if (accountId && accountId !== "acc-local") {
+      return {
+        mode: "real-account",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前已登录 ChatGPT 账号：新会话模型选择器采用账号级偏好而非本地隐藏设置，请前往 Codex 原生「设置 → 常规 → 持续模式」或推理档位菜单调整。",
+      };
+    }
+    if (codexPlusStatsigLabBackendSettings().chatgptCompatEnabled === true && accountId === "acc-local") {
+      return {
+        mode: "virtual-account-unavailable",
+        value: localValue,
+        custom: false,
+        disabled: true,
+        badge: "账号偏好控制",
+        hint: "当前为虚拟账号模式，但未能读取兼容账号偏好；请前往 Codex 原生「设置 → 常规 → 持续模式」调整，避免修改无效的本地隐藏设置。",
+      };
+    }
+    return {
+      mode: "local",
+      value: localValue,
+      custom: hasLocal,
+      disabled: false,
+      badge: "",
+      hint: spec.hint || "",
+    };
   }
 
   /** 查询 Mini / 刘海浮窗当前是否打开。 */
@@ -1097,6 +1300,9 @@
         border-color: var(--codex-plus-switch-on) !important;
         background: color-mix(in srgb, var(--codex-plus-switch-on) 14%, transparent) !important;
         color: var(--codex-plus-text) !important; font-weight: 500;
+      }
+      .codex-plus-feature-lab .cpl-chip:disabled {
+        opacity: .48; cursor: not-allowed;
       }
       .codex-plus-feature-lab p { margin: 0; }
       .codex-plus-feature-lab .cpl-sub { color: var(--codex-plus-text-secondary); }
@@ -1808,7 +2014,14 @@
     const status = root.querySelector(".cpl-status");
     const groupsEl = root.querySelector(".cpl-hidden-groups");
 
-    const state = { atoms: {}, query: "", loading: false, miniOpen: null };
+    const state = {
+      atoms: {},
+      query: "",
+      loading: false,
+      miniOpen: null,
+      accountVisibility: null,
+      accountId: null,
+    };
 
     const setStatus = (message, tone = "") => {
       if (!status.isConnected) return;
@@ -1852,15 +2065,37 @@
 
     const readSpecValue = (spec) => {
       if (Object.prototype.hasOwnProperty.call(state.atoms, spec.key) && state.atoms[spec.key] !== undefined) {
-        return { value: state.atoms[spec.key], custom: true };
+        const value = state.atoms[spec.key];
+        return { value, custom: !codexPlusFeatureLabValueEquals(value, spec.defaultValue) };
       }
       return { value: spec.defaultValue, custom: false };
+    };
+
+    const updateAccountReasoningEfforts = async ({ patch = null, reset = false } = {}) => {
+      setStatus("正在更新虚拟账号推理档位偏好…");
+      try {
+        const visibility = await codexPlusFeatureLabUpdateAccountReasoningEffortVisibility({ patch, reset });
+        state.accountVisibility = { active: true, visibility };
+        setStatus(
+          reset
+            ? "已将虚拟账号「可用推理强度档位」恢复默认并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。"
+            : "已更新虚拟账号「可用推理强度档位」并回读（如当前窗口新会话未立即生效，可重新加载 Codex 页面）。",
+          "ok",
+        );
+      } catch (error) {
+        setStatus(`写入失败：${error?.message || error}`, "error");
+      } finally {
+        draw();
+      }
     };
 
     const updateAtom = async (spec, nextValue, { deleted = false } = {}) => {
       setStatus(`正在写入 ${spec.key}…`);
       try {
-        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, { deleted });
+        await codexPlusFeatureLabWritePersistedAtom(spec.key, nextValue, {
+          deleted,
+          defaultValue: spec.defaultValue,
+        });
         if (deleted) delete state.atoms[spec.key];
         else state.atoms[spec.key] = nextValue;
         setStatus(
@@ -1903,7 +2138,18 @@
         list.className = "cpl-list";
 
         for (const spec of specs) {
-          const { value, custom } = readSpecValue(spec);
+          const base = readSpecValue(spec);
+          const effortsControl = spec.kind === "efforts"
+            ? codexPlusFeatureLabResolveReasoningEffortControl({
+                atoms: state.atoms,
+                spec,
+                accountVisibility: state.accountVisibility,
+                accountId: state.accountId,
+              })
+            : null;
+          const value = effortsControl ? effortsControl.value : base.value;
+          const custom = effortsControl ? effortsControl.custom : base.custom;
+          const effectiveHint = effortsControl ? effortsControl.hint : (spec.hint || "");
           const row = document.createElement("div");
           row.className = "cpl-row";
           row.dataset.atomKey = spec.key;
@@ -1918,6 +2164,13 @@
           keyEl.className = "cpl-name";
           keyEl.textContent = spec.key;
           head.append(titleEl, keyEl);
+          if (effortsControl?.badge) {
+            const scopeTag = document.createElement("span");
+            scopeTag.className = "cpl-stage";
+            scopeTag.dataset.tone = effortsControl.disabled ? "dev" : "stable";
+            scopeTag.textContent = effortsControl.badge;
+            head.appendChild(scopeTag);
+          }
           if (custom) {
             const tag = document.createElement("span");
             tag.className = "cpl-stage";
@@ -1931,10 +2184,10 @@
           desc.textContent = spec.description;
           main.append(head, desc);
 
-          if (spec.hint) {
+          if (effectiveHint) {
             const hint = document.createElement("div");
             hint.className = "cpl-hint";
-            hint.textContent = spec.hint;
+            hint.textContent = effectiveHint;
             main.appendChild(hint);
           }
 
@@ -1942,6 +2195,7 @@
             const chips = document.createElement("div");
             chips.className = "cpl-chips";
             const active = new Set(Array.isArray(value) ? value : spec.defaultValue);
+            const visibleActiveCount = codexPlusFeatureLabReasoningEfforts.filter((item) => active.has(item.id)).length;
             for (const effort of codexPlusFeatureLabReasoningEfforts) {
               const pressed = active.has(effort.id);
               const chip = document.createElement("button");
@@ -1949,10 +2203,20 @@
               chip.className = "cpl-chip";
               chip.textContent = effort.label;
               chip.setAttribute("aria-pressed", pressed ? "true" : "false");
-              chip.addEventListener("click", () => {
-                const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
-                void updateAtom(spec, next);
-              });
+              if (effortsControl?.disabled) {
+                chip.disabled = true;
+                chip.setAttribute("aria-disabled", "true");
+              } else {
+                chip.addEventListener("click", () => {
+                  if (effortsControl?.mode === "virtual-account") {
+                    if (pressed && visibleActiveCount <= 1) return;
+                    void updateAccountReasoningEfforts({ patch: { [effort.id]: !pressed } });
+                    return;
+                  }
+                  const next = codexPlusFeatureLabNextReasoningEfforts([...active], effort.id, !pressed);
+                  void updateAtom(spec, next);
+                });
+              }
               chips.appendChild(chip);
             }
             main.appendChild(chips);
@@ -1992,7 +2256,13 @@
             const reset = document.createElement("button");
             reset.type = "button";
             reset.textContent = "恢复默认";
-            reset.addEventListener("click", () => void updateAtom(spec, undefined, { deleted: true }));
+            reset.addEventListener("click", () => {
+              if (effortsControl?.mode === "virtual-account") {
+                void updateAccountReasoningEfforts({ reset: true });
+                return;
+              }
+              void updateAtom(spec, undefined, { deleted: true });
+            });
             actions.appendChild(reset);
           }
 
@@ -2011,12 +2281,15 @@
       setStatus("正在读取客户端隐藏设置…");
       draw();
       try {
-        const [atoms, miniOpen] = await Promise.all([
+        const [atoms, miniOpen, accountVisibility] = await Promise.all([
           codexPlusFeatureLabReadPersistedAtoms(),
           codexPlusFeatureLabQueryMiniState(),
+          codexPlusFeatureLabReadAccountReasoningEffortVisibility(),
         ]);
         state.atoms = atoms || {};
         state.miniOpen = miniOpen;
+        state.accountVisibility = accountVisibility;
+        state.accountId = codexPlusFeatureLabDetectAccountId();
         state.loading = false;
         setStatus("");
       } catch (error) {

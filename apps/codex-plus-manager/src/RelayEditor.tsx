@@ -84,6 +84,9 @@ import {
   modelFastSupportMode,
   synchronizeModelMetadataImageSupport,
   modelMultiAgentMode,
+  modelToolMode,
+  synchronizeModelMetadataToolMode,
+  type ModelToolMode,
   synchronizeModelMetadataLiteSupport,
   synchronizeModelMetadataFastSupport,
   synchronizeModelMetadataMultiAgentVersion,
@@ -132,7 +135,7 @@ import { aggregateMemberCandidates, isOfficialLoginMemberProfile } from "./aggre
 import { relayAuthForLiveDraft } from "./relay-live-files";
 import { Avatar } from "./gateway-ui";
 import { RelayHeaderRows } from "./RelayHeaderRows";
-import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, type RelayApiKey } from "./provider-api-keys";
+import { apiKeyPreview, createRelayApiKey, normalizeRelayApiKeys, relayProfileForCatalog, type RelayApiKey } from "./provider-api-keys";
 import { relayHeadersValidationMessage, serializeRelayHeaders } from "./relay-headers";
 import { CompatToggles } from "./CompatToggles";
 import { CxLoading } from "./cx-layout";
@@ -1210,7 +1213,7 @@ function RelayProfileEditor({
     profile.stripImageGenerationTool === true,
     profile.stripResponsesImageDetail === true,
     profile.stripResponsesOutputEncryptedContent === true,
-    profile.imageCompress === true,
+    Boolean(profile.imageCompress),
     profile.zstdRequestCompression === true,
     profile.disableToolSearch === true,
     profile.pureApiImageGeneration === true,
@@ -1701,6 +1704,49 @@ function RelayProfileEditor({
   // 「从上游获取」先列出来勾选（#3338）：已在列表的默认勾上，取消勾选才移除；新增的默认不勾。
   // 留下的行连同窗口、压缩、图片处理原样保留。
   const [upstreamPicker, setUpstreamPicker] = useState<PickerState | null>(null);
+  const [catalogKeyId, setCatalogKeyId] = useState("");
+  const [catalogBusy, setCatalogBusy] = useState(false);
+  const catalogRequest = useRef(0);
+  const latestCatalogRows = useRef(modelWindowRows);
+  useEffect(() => { latestCatalogRows.current = modelWindowRows; }, [modelWindowRows]);
+  const catalogOptions = showApiFields && !profile.noAuth && normalizedApiKeys.apiKeys.length > 1
+    ? normalizedApiKeys.apiKeys.flatMap((entry, i) => entry.apiKey.trim()
+      ? [{ value: entry.id, label: tf("第 {0} 个 Key", [i + 1]) }] : [])
+    : [];
+  const lookupKey = catalogOptions.some(option => option.value === catalogKeyId) ? catalogKeyId : "";
+  const lookupValue = normalizedApiKeys.apiKeys.find(entry =>
+    entry.id === (lookupKey || normalizedApiKeys.activeApiKeyId))?.apiKey;
+  useEffect(() => {
+    setCatalogKeyId("");
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth]);
+  // 旧站点或旧凭据的迟到结果不能覆盖刚切换的供应商。
+  useEffect(() => {
+    setUpstreamPicker(null);
+    setCatalogBusy(false);
+    return () => { catalogRequest.current++; };
+  }, [profile.id, profile.baseUrl, profile.upstreamBaseUrl, profile.protocol, profile.relayMode, profile.noAuth,
+    lookupKey, lookupValue]);
+  const fetchCatalog = async () => {
+    if (catalogBusy) return;
+    const lookup = relayProfileForCatalog(profile, lookupKey);
+    if (!lookup) return;
+    const request = ++catalogRequest.current;
+    setCatalogBusy(true);
+    try {
+      const serialized = serializeModelWindowRows(modelWindowRows);
+      const models = await actions.fetchRelayProfileModels({
+        ...lookup,
+        modelList: serialized.modelList,
+        modelWindows: serialized.modelWindows,
+        modelAutoCompact: serialized.modelAutoCompact,
+      });
+      if (request !== catalogRequest.current || !models?.length) return;
+      const existing = latestCatalogRows.current.map(row => row.model.trim()).filter(Boolean);
+      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
+    } finally {
+      if (request === catalogRequest.current) setCatalogBusy(false);
+    }
+  };
   useEffect(() => {
     onPendingUpstreamModelsChange?.(pendingPickerModels(upstreamPicker));
     return () => {
@@ -2016,19 +2062,8 @@ function RelayProfileEditor({
                 </button>
                 <button
                   className="pf-action"
-                  onClick={async () => {
-                    const serializedRows = serializeModelWindowRows(modelWindowRows);
-                    const models = await actions.fetchRelayProfileModels({
-                      ...profile,
-                      modelList: serializedRows.modelList,
-                      modelWindows: serializedRows.modelWindows,
-                      modelAutoCompact: serializedRows.modelAutoCompact,
-                    });
-                    if (models?.length) {
-                      const existing = modelWindowRows.map((row) => row.model.trim()).filter(Boolean);
-                      setUpstreamPicker({ rows: pickerRows(existing, models), selected: new Set(existing), query: "", fetched: models.length });
-                    }
-                  }}
+                  disabled={catalogBusy}
+                  onClick={() => void fetchCatalog()}
                   type="button"
                 >
                   <Download />
@@ -2057,6 +2092,18 @@ function RelayProfileEditor({
                 </button>
               </span>
             </h4>
+            {catalogOptions.length ? (
+              <div className="pf-field">
+                <span>{t("获取模型使用的 Key")}</span>
+                <AppSelect
+                  ariaLabel={t("获取模型使用的 Key")}
+                  disabled={catalogBusy || upstreamPicker !== null}
+                  options={[{ value: "", label: t("当前选中的 Key") }, ...catalogOptions]}
+                  value={lookupKey}
+                  onChange={setCatalogKeyId}
+                />
+              </div>
+            ) : null}
             {upstreamPicker ? (
               <ModelPicker onApply={(models) => applyPickedModels(models)} picker={upstreamPicker} setPicker={setUpstreamPicker} />
             ) : null}
@@ -2354,6 +2401,28 @@ function RelayProfileEditor({
                               />
                               <p className="field-hint">{t("按当前供应商逐模型声明。仅在上游支持 service_tier=priority 时选择支持；继承会清除自定义声明，取消不会保存修改。")}</p>
                             </Field>
+                            {profile.protocol === "responses" ? (
+                              <Field label={t("工具模式")}>
+                                <AppSelect
+                                  ariaLabel={t("工具模式")}
+                                  value={modelToolMode(metadataImportPreview?.metadata)}
+                                  options={[
+                                    { value: "inherit", label: t("默认") },
+                                    { value: "direct", label: t("直接调用") },
+                                    { value: "code_mode_only", label: "Code Mode" },
+                                  ]}
+                                  onChange={(value) => {
+                                    const changed = synchronizeModelMetadataToolMode(metadataImportDocument, slug, value as ModelToolMode);
+                                    if (!changed) { setMetadataImportError(t("请先修正当前模型的 JSON 配置。")); return; }
+                                    setMetadataImportDocument(changed.document);
+                                    setMetadataImportPreview(changed.preview);
+                                    setImportPrefillSource(changed.document === builtinDocument ? "builtin" : "existing");
+                                    setMetadataImportError("");
+                                  }}
+                                />
+                                <p className="field-hint">{t("Code Mode 只提供 exec 工具，需原生 Responses 上游支持。不会改动 tool_search 设置。")}</p>
+                              </Field>
+                            ) : null}
                             <div className="form-row">
                               <Field label={t("Responses Lite 支持")}>
                                 <AppSelect value={metadataImportPreview?.metadata.use_responses_lite === true ? "supported" : metadataImportPreview?.metadata.use_responses_lite === false ? "unsupported" : "inherit"}
@@ -2836,7 +2905,7 @@ function RelayProfileEditor({
                     />
                     <span>
                       <strong>{t("本地压缩缓存复用（实验）")}</strong>
-                      <small>{t("仅支持直连供应商，暂不支持经本地服务。实测可改善压缩请求的缓存命中概率，但不保证每次命中，也不保证后置压缩提示不影响摘要质量。缓存按 Key 隔离，切换或轮换 Key 可能降低命中率。未命中供应商缓存时，补回的工具声明会增加输入 token 开销；上游若忽略禁用工具调用要求，可能返回空摘要。默认关闭。")}</small>
+                      <small>{t("实测可改善压缩请求的缓存命中概率，但不保证每次命中，也不保证后置压缩提示不影响摘要质量。缓存按 Key 隔离，切换或轮换 Key 可能降低命中率。未命中供应商缓存时，补回的工具声明会增加输入 token 开销；上游若忽略禁用工具调用要求，可能返回空摘要。默认关闭。")}</small>
                     </span>
                     <ToggleVisual />
                   </label>

@@ -12,6 +12,8 @@
 //! `*.openai.com` / `chatgpt.com` 会附带登录 token），不能改。
 
 pub mod account_settings;
+#[cfg(any(windows, test))]
+mod native_images;
 pub mod plugins;
 mod recordings;
 
@@ -219,13 +221,9 @@ fn reply_for_with_store(
     }
     // 账号级设置（强调色、可用推理级别 / 持续模式等）：改的时候存下来、原样回写（见 [`account_settings`]）。
     if path_only.ends_with("/settings/account_user_setting") {
-        let settings_user = recordings()
-            .get(&format!("GET {SETTINGS_USER_PATH}"))
-            .map(|recording| recording.body)
-            .unwrap_or("{}");
         let (status, body) = account_settings::account_user_setting_reply(
             path,
-            settings_user,
+            settings_user_baseline_body(),
             &store(),
         );
         return (
@@ -442,6 +440,14 @@ const JSON: &str = "application/json";
 
 /// 账号设置（强调色等）的接口路径。
 const SETTINGS_USER_PATH: &str = "/backend-api/settings/user";
+
+/// 录制的 `GET /backend-api/settings/user` 基线响应正文，供兼容后端与本地桥接共读同一份基线。
+pub fn settings_user_baseline_body() -> &'static str {
+    recordings()
+        .get(&format!("GET {SETTINGS_USER_PATH}"))
+        .map(|recording| recording.body)
+        .unwrap_or("{}")
+}
 
 /// 本地假登录 JWT 需要携带的 OAuth scope：与 `gateway::accounts::CHATGPT_SCOPES` 一致，
 /// 桌面端会校验 `api.connectors.read` / `api.connectors.invoke` 判定登录态（#2908 / #3515）。
@@ -773,6 +779,18 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
     let path_only = path.split('?').next().unwrap_or(&path);
+    #[cfg(windows)]
+    if native_images::candidate(&method, path_only, &body)
+        && native_images::allowed_headers_for(&method, path_only, &request)
+        && native_images::enabled()
+        && let Some(session) = native_images::Session::capture(
+            stream.get_ref().0.peer_addr()?, stream.get_ref().0.local_addr()?,
+        )
+        && native_images::handle(&session, &mut stream, &method, &path, &body, req.body_too_large).await?
+    {
+        stream.shutdown().await?;
+        return Ok(());
+    }
     // 原生语音听写（`POST /backend-api/transcribe`）：复用 Codex++ 语音转写后端
     // （同时支持云端 OpenAI 兼容 ASR 与本地 SenseVoice 多格式解码）。音频与文本不落日志。
     if method.eq_ignore_ascii_case("POST") && path_only.ends_with("/transcribe") {
@@ -1002,6 +1020,11 @@ async fn read_request(
     }
     let headers = String::from_utf8_lossy(&buffer[..header_end]).into_owned();
     let limit = body_limit_for_headers(&headers);
+    #[cfg(windows)]
+    let limit = if native_images::upload_headers(&headers) && native_images::enabled()
+        && native_images::Session::capture(stream.get_ref().0.peer_addr()?, stream.get_ref().0.local_addr()?).is_some() {
+        20 * 1024 * 1024
+    } else { limit };
     let initial = buffer[header_end.min(buffer.len())..].to_vec();
     let is_chunked = request_header(&headers, "transfer-encoding")
         .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"));

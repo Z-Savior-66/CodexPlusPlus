@@ -24,6 +24,7 @@
   function scanRelevantSelector() {
     return [
       selectors.sidebarThread,
+      ...(typeof codexPlusIsWindowsPlatform !== "undefined" && codexPlusIsWindowsPlatform ? ['[role="dialog"] input[aria-label]', '[role="dialog"][data-codex-plus-project-form]'] : []),
       '[data-app-action-sidebar-section-heading="Chats"]',
       '[data-app-action-sidebar-section-heading="Projects"]',
       '[data-codex-archive-page-row="true"]',
@@ -42,6 +43,8 @@
       'aside.app-shell-left-panel nav',
       'nav[aria-label="聊天历史记录"]',
       'nav[aria-label="Chat history"]',
+      '.sidebar-navigation[style*="--sidebar-customization-row-count"]',
+      '[role="menuitem"][data-sidebar-destination]',
       'nav[data-app-navigation-rail]',
       // 审批卡片出现时补上拓展的 approval 插槽。
       "[data-codex-approval-surface]",
@@ -111,9 +114,18 @@
       window.__codexSessionDeleteScanPending = true;
       return;
     }
+    // 只合并滚动期间现有会话行内的悬停 / 标题变化。持续滚动也有上限，保留拓展的完整扫描。
+    if (sidebarScanDeadline) {
+      const remaining = Math.min(sidebarScanDeadline, lastSidebarScrollAt + 120) - Date.now();
+      if (remaining > 0) {
+        window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, remaining);
+        return;
+      }
+      sidebarScanDeadline = 0;
+    }
     window.__codexSessionDeleteScanPending = false;
     scan();
-    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+    if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
       codexPlusRefreshInjectedLocale();
     }
   }
@@ -134,15 +146,39 @@
     const sessionActionsNeedScan = pruneRemovedSessionActions(mutations);
     const slotsNeedScan = pruneRemovedCodexPlusUiSlots(mutations);
     window.__codexSessionDeleteLastMutations = mutations;
-    if (window.__codexSessionDeleteScanPending) return;
+    if (window.__codexSessionDeleteScanPending) {
+      // 新行、身份变化、审批、弹窗及宿主按钮补挂仍按原有时序运行。
+      if (sidebarScanDeadline && (sessionActionsNeedScan || slotsNeedScan || !sidebarRowContentOnly(mutations))) {
+        sidebarScanDeadline = 0;
+      }
+      return;
+    }
     // 原生页面可能只移除带归属标记的按钮组或插槽；宿主仍在时需要补回。
     if (!sessionActionsNeedScan && !slotsNeedScan && !shouldScheduleScan(mutations)) return;
     window.__codexSessionDeleteScanPending = true;
     if (document.hidden) return;
+    const now = Date.now();
+    if (!sessionActionsNeedScan && !slotsNeedScan && now - lastSidebarScrollAt < 120 && sidebarRowContentOnly(mutations)) {
+      sidebarScanDeadline = now + 800;
+    }
     window.__codexSessionDeleteScanTimer = setTimeout(runScheduledScan, 200);
   }
 
+  let lastSidebarScrollAt = -Infinity;
+  let sidebarScanDeadline = 0;
+  // 独立于只读轮询开关，供同一构建在不同 GPU 上采集侧栏对照。
+  const optimizeSidebarScroll = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+  function sidebarRowContentOnly(mutations) {
+    return optimizeSidebarScroll && mutations?.length > 0 && mutations.every(({ type, target }) =>
+      type === "childList" && target?.closest?.(selectors.sidebarThread));
+  }
+  function onSidebarScroll(event) {
+    if (!document.hidden && event.target?.closest?.(selectors.sidebarScrollRoot)) lastSidebarScrollAt = Date.now();
+  }
+
   const onScanVisibilityChange = () => {
+    sidebarScanDeadline = 0;
+    lastSidebarScrollAt = -Infinity;
     if (document.hidden) {
       clearTimeout(window.__codexSessionDeleteScanTimer);
       window.__codexSessionDeleteScanTimer = null;
@@ -157,8 +193,10 @@
     } else if (window.__codexSessionDeleteDeferredPending) scheduleDeferredScan();
   };
   document.addEventListener("visibilitychange", onScanVisibilityChange);
+  if (optimizeSidebarScroll) document.addEventListener("scroll", onSidebarScroll, { capture: true, passive: true });
   window.__codexPlusScanScheduleCleanup = () => {
     document.removeEventListener("visibilitychange", onScanVisibilityChange);
+    document.removeEventListener("scroll", onSidebarScroll, true);
     clearTimeout(window.__codexSessionDeleteScanTimer);
     cancelAnimationFrame(window.__codexSessionDeleteDeferredRaf);
     window.__codexSessionDeleteScanPending = false;
@@ -193,7 +231,7 @@
       }
       try {
         installCodexPlusNavigationEntries();
-        if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiIsEnglish()) {
+      if (typeof codexPlusRefreshInjectedLocale === "function" && codexPlusUiWantsTranslation()) {
           codexPlusRefreshInjectedLocale();
         }
       } catch {}

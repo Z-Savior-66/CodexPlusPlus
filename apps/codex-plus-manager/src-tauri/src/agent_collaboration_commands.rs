@@ -61,10 +61,24 @@ pub async fn agent_collaboration_request(
                     store.save_config(config)?;
                     None
                 }
-                "submit" => {
+                "submit" | "submit_by_role" => {
                     let request: TaskRequest =
                         serde_json::from_value(payload).context("任务参数格式无效")?;
-                    Some(store.submit(request)?.id)
+                    let task = if action == "submit_by_role" {
+                        store.submit_by_role(request)?
+                    } else {
+                        store.submit(request)?
+                    };
+                    // 待批准任务只写入记录，批准时才启动 CLI。
+                    (!task.requires_approval).then_some(task.id)
+                }
+                "approve_model" => {
+                    let field = |key: &str| payload.get(key).and_then(Value::as_str);
+                    Some(store.approve_model(
+                        field("id").context("缺少任务 ID")?,
+                        field("agentId").context("缺少目标 Agent")?,
+                        field("model").context("缺少模型 ID")?,
+                    )?.id)
                 }
                 "approve" => {
                     let id = payload

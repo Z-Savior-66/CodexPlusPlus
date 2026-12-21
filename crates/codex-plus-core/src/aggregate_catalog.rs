@@ -86,7 +86,12 @@ pub fn resolve_active_model(
         return Ok(None);
     }
     let Some(aggregate) = active_model_aggregation(settings) else {
-        if is_aggregate_model(catalog_model) {
+        // 托管网关发布的供应商限定名也可能长得像旧聚合 ID（如 #3832 的
+        // cpx-route-…/model）。仅让当前目录中的完整 ID 原样进入网关。
+        if is_aggregate_model(catalog_model)
+            && !(settings.active_relay_id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                && crate::model_catalog::active_published_model_ids(settings).contains(catalog_model))
+        {
             anyhow::bail!("聚合模型不存在、已被移除或按模型聚合未开启：{catalog_model}");
         }
         return Ok(None);
@@ -725,7 +730,11 @@ pub fn build_catalog_json(
             } else if let Some(model) = model.as_object_mut() {
                 model.remove("codex_plus_default");
             }
-            model["comp_hash"] = json!("codex-plus-aggregate");
+            model["comp_hash"] = if model["tool_mode"] == "code_mode_only" {
+                json!("codex-plus-aggregate-code-mode")
+            } else {
+                json!("codex-plus-aggregate")
+            };
             // 聚合会切换上游；经典子代理任务使用明文，避免跨成员解密失败。
             model["multi_agent_version"] = json!("v1");
             model["use_responses_lite"] = json!(false);
@@ -798,7 +807,11 @@ fn append_hidden_memory_catalog_entries(
         entry["slug"] = json!(slug);
         entry["display_name"] = json!(format!("{upstream}（{}）", relay.name));
         entry["description"] = json!(format!("{upstream} · {}", relay.name));
-        entry["comp_hash"] = json!("codex-plus-aggregate");
+        entry["comp_hash"] = if entry["tool_mode"] == "code_mode_only" {
+            json!("codex-plus-aggregate-code-mode")
+        } else {
+            json!("codex-plus-aggregate")
+        };
         entry["multi_agent_version"] = json!("v1");
         entry["use_responses_lite"] = json!(false);
         entry["visibility"] = json!("hide");
@@ -1155,10 +1168,11 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     let catalog_json = build_model_catalog_json_with_capabilities(
         &entries,
         fallback,
-        None,
+        |_| None,
         Some(false),
         false,
         provider_multi_agent,
+        profile.protocol == crate::settings::RelayProtocol::ChatCompletions,
     );
     let mut metadata = crate::relay_config::parse_model_metadata_map(&profile.model_metadata)?;
     // 官方池成员同步的是模型 ID，不一定有同版本的本机目录。只补已知型号的
@@ -1189,6 +1203,13 @@ pub(crate) fn build_member_catalog(profile: &RelayProfile) -> anyhow::Result<Val
     // 放在元数据覆盖之后，已保存的整份元数据不能把它重新打开。
     let catalog_json = if crate::relay_config::upstream_rejects_tool_search(profile) {
         crate::relay_config::disable_search_tool_in_catalog(&catalog_json)?
+    } else {
+        catalog_json
+    };
+    // 成员开启「移除 Responses 图片 detail 字段」时同样在目录里关闭 supports_image_detail_original，
+    // 让网关单供应商与多成员能力交集同步生效（#3878）。
+    let catalog_json = if profile.strips_responses_image_detail() {
+        crate::relay_config::disable_image_detail_original_in_catalog(&catalog_json)?
     } else {
         catalog_json
     };

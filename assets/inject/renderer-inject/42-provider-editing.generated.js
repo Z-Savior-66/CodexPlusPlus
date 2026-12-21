@@ -126,6 +126,11 @@ var codexPlusProviderEditing = (() => {
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/compat-toggle-options.ts
+  function imageCompressionForProtocol(mode, protocol) {
+    return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
   // scripts/provider-editing-i18n-shim.mjs
   function t(zh) {
     const translate = globalThis.__codexPlusTranslateText;
@@ -195,6 +200,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "official" && !profile.officialMixApiKey) return [];
     const reasons = [];
     if (legacyProxy) reasons.push("旧版独立代理");
+    if (profile.sessionProvider === "openai") reasons.push("OpenAI 会话身份");
     if (profile.protocol !== "responses") reasons.push("协议转换");
     if (profileHasModelRoutes(profile.modelRoutes)) reasons.push("模型路由");
     if (profile.relayMode === "pureApi" && profile.noAuth) reasons.push("免 Key 转发");
@@ -204,7 +210,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
     if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
     if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
-    if (profile.imageCompress === true) reasons.push("大图压缩");
+    if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
     if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
     if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
     if (profile.strictResponsesReasoning === true) reasons.push("严格推理兼容");
@@ -347,7 +353,7 @@ var codexPlusProviderEditing = (() => {
     return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function imageCompressEnabled(profile) {
-    return profile.imageCompress === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
   }
   function zstdRequestCompressionEnabled(profile) {
     return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
@@ -1755,7 +1761,7 @@ ${key} = ${value}`]);
       stripImageGenerationTool: profile.stripImageGenerationTool === true,
       stripResponsesImageDetail: profile.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: profile.stripResponsesOutputEncryptedContent === true,
-      imageCompress: profile.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(profile.imageCompress, profile.protocol),
       zstdRequestCompression: profile.zstdRequestCompression === true,
       compactionModel: profile.compactionModel?.trim() || "",
       disableToolSearch: profile.disableToolSearch === true,
@@ -1800,6 +1806,7 @@ ${key} = ${value}`]);
     blankBinding: () => blankBinding,
     cacheHitRate: () => cacheHitRate,
     canReorderGroupMembers: () => canReorderGroupMembers,
+    codexWebsocketPresentation: () => codexWebsocketPresentation,
     compactionNote: () => compactionNote,
     connectedAgents: () => connectedAgents,
     costText: () => costText,
@@ -1829,6 +1836,7 @@ ${key} = ${value}`]);
     groupModeLabel: () => groupModeLabel,
     groupModelId: () => groupModelId,
     groupOwner: () => groupOwner,
+    groupShareConflict: () => groupShareConflict,
     groupStickyDescription: () => groupStickyDescription,
     groupStickyLabel: () => groupStickyLabel,
     groupsForAgent: () => groupsForAgent,
@@ -1837,9 +1845,11 @@ ${key} = ${value}`]);
     isDirectProxy: () => isDirectProxy,
     isFavoriteModel: () => isFavoriteModel,
     isPattern: () => isPattern,
+    isVsCodeChat: () => isVsCodeChat,
     keyLabel: () => keyLabel,
     maskAccountName: () => maskAccountName,
     maskAccountText: () => maskAccountText,
+    matchesGatewayAgent: () => matchesGatewayAgent,
     memberLabel: () => memberLabel,
     memberStatus: () => memberStatus,
     memberTarget: () => memberTarget,
@@ -1848,6 +1858,7 @@ ${key} = ${value}`]);
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
     niceCeiling: () => niceCeiling,
+    orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
     ownPickerSection: () => ownPickerSection,
     parseCompactionNote: () => parseCompactionNote,
@@ -1867,6 +1878,7 @@ ${key} = ${value}`]);
     prettyModelName: () => prettyModelName,
     priceFromDraft: () => priceFromDraft,
     protocolLabel: () => protocolLabel,
+    providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
     providerEnabled: () => providerEnabled,
@@ -1883,6 +1895,7 @@ ${key} = ${value}`]);
     relayFilterArgs: () => relayFilterArgs,
     relayFilterFromFocus: () => relayFilterFromFocus,
     rememberAgentNames: () => rememberAgentNames,
+    rememberGatewayAgentOrder: () => rememberGatewayAgentOrder,
     routeNarrative: () => routeNarrative,
     servingProviders: () => servingProviders,
     shortDate: () => shortDate,
@@ -2213,6 +2226,18 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
+  function groupShareConflict(views, owner, id, name, targets) {
+    for (const view of views) {
+      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      for (const group of view.groups) {
+        if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+          return { agent: view.name, group };
+        }
+      }
+    }
+  }
   function canReorderGroupMembers({ mode, members }) {
     return (mode === "inOrder" || mode === "rotate") && members.length > 1;
   }
@@ -2245,6 +2270,112 @@ ${count + 1}`;
       ordered.push(...remaining.splice(index, 1));
     }
     return ordered;
+  }
+  function matchesGatewayAgent(agent, text) {
+    const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
+    const query = normalize(text);
+    return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
+    const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+    switch (state) {
+      case "off":
+        return {
+          badgeLabel: null,
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "legacyEnabled":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "notConnected":
+        return {
+          badgeLabel: "网关已开启",
+          badgeTone: "neutral",
+          detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "ready":
+        return {
+          badgeLabel: "配置已生效",
+          badgeTone: "ok",
+          detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "missingConfig": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "未写入配置",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "explicitlyDisabled": {
+        const blockedByRelaySwitch = relayProfilesEnabled === false;
+        const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+        return {
+          badgeLabel: "配置已禁用",
+          badgeTone: "warn",
+          detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+          summaryAlert: true,
+          canSync,
+          syncButtonLabel: canSync ? "改为启用并同步" : null,
+          blockedByRelaySwitch
+        };
+      }
+      case "blockedMixedProtocol":
+        return {
+          badgeLabel: "协议池受限",
+          badgeTone: "warn",
+          detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "upstreamHttpFallback":
+        return {
+          badgeLabel: "已回退 HTTP",
+          badgeTone: "warn",
+          detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+          summaryAlert: false,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+      case "unreadableConfig":
+        return {
+          badgeLabel: "配置无法读取",
+          badgeTone: "warn",
+          detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+          summaryAlert: true,
+          canSync: false,
+          syncButtonLabel: null,
+          blockedByRelaySwitch: false
+        };
+    }
   }
   function imageModelLabel(model, vendorPicks) {
     return vendorPicks ? "GPT Image" : model;
@@ -2281,6 +2412,9 @@ ${count + 1}`;
       memoryConsolidationTarget: source.memoryConsolidationTarget,
       contextWindow: source.contextWindow ? String(source.contextWindow) : "",
       claudeEnableEffort: source.claudeEnableEffort,
+      claudeModelPicker: source.claudeModelPicker === true,
+      claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+      claudeAutoModeTarget: source.claudeAutoModeTarget,
       poolExclude: [...source.poolExclude ?? []],
       autoJoinProviders: source.autoJoinProviders !== false
     };
@@ -2380,11 +2514,17 @@ ${count + 1}`;
       memoryConsolidationTarget: draft.memoryConsolidationTarget,
       contextWindow: window && Number.isFinite(window) ? window : null,
       claudeEnableEffort: draft.claudeEnableEffort,
+      claudeModelPicker: draft.claudeModelPicker,
+      claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+      claudeAutoModeTarget: draft.claudeAutoModeTarget,
       poolExclude: [...draft.poolExclude],
       autoJoinProviders: draft.autoJoinProviders
     };
   }
   var GROUP_MODEL_PREFIX = "group/";
+  function isVsCodeChat(agent) {
+    return agent === "vscode" || agent === "vscode-insiders";
+  }
   function groupOwner(agent) {
     return agent === "claude-desktop-local" ? "claude-desktop" : agent;
   }
@@ -2543,8 +2683,17 @@ ${count + 1}`;
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
   var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
+  var agentDisplayOrder = /* @__PURE__ */ new Map();
+  function rememberGatewayAgentOrder(ids) {
+    agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+  }
+  function orderGatewayAgents(agents) {
+    if (!agentDisplayOrder.size) return agents;
+    const rank = (item) => ("enabled" in item ? item.enabled : item.connected) ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size : agentDisplayOrder.size + 1;
+    return [...agents].sort((a, b) => rank(a) - rank(b));
+  }
   function glanceAgents(agents) {
-    return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+    return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
   }
   function agentName(agent) {
     return GATEWAY_AGENT_NAMES[agent] ?? agent;
@@ -2619,6 +2768,13 @@ ${count + 1}`;
     const key = model.trim().toLowerCase();
     const found = (groups) => groups.find((group) => groupModelId(group.id).toLowerCase() === key)?.name;
     return found(payload?.groups ?? []) ?? found(allGroups(payload));
+  }
+  function providerDisplayName(payload, relayId) {
+    const id = relayId?.trim();
+    if (!id) return void 0;
+    const provider = payload?.pool.find((entry) => entry.id === id);
+    if (provider?.account || provider?.source?.startsWith("login:")) return void 0;
+    return provider?.name?.trim() || void 0;
   }
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -2724,6 +2880,8 @@ ${count + 1}`;
   }
   function groupStickyLabel(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "整个会话固定（重启保留）";
       case "session":
         return "整个会话固定";
       case "off":
@@ -2734,6 +2892,8 @@ ${count + 1}`;
   }
   function groupStickyDescription(sticky) {
     switch (sticky) {
+      case "sessionPersistent":
+        return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
       case "session":
         return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
       case "off":
@@ -2927,7 +3087,7 @@ ${count + 1}`;
     return lines;
   }
   function connectedAgents(payload) {
-    return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+    return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
   }
   function modelDispatch(payload) {
     const connected = connectedAgents(payload);
@@ -3064,7 +3224,7 @@ ${count + 1}`;
     const target = normalizeUrl(preset.baseUrl);
     return Boolean(payload?.pool.some((entry) => entry.source === `preset:${preset.key}` || normalizeUrl(entry.baseUrl) === target));
   }
-  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
+  var NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
   function providerDraftFromPreset(preset) {
     if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
     return {
@@ -3094,9 +3254,10 @@ ${count + 1}`;
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
       stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-      imageCompress: entry.imageCompress === true,
+      imageCompress: entry.imageCompress ?? false,
       zstdRequestCompression: entry.zstdRequestCompression === true,
       disableToolSearch: entry.disableToolSearch === true,
+      localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
       multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
       compactionModel: entry.compactionModel?.trim() ?? "",
       customHeaders: providerHeaderRows(entry.customHeaders)
@@ -3117,9 +3278,10 @@ ${count + 1}`;
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-      imageCompress: draft.imageCompress === true,
+      imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
       zstdRequestCompression: draft.zstdRequestCompression === true,
       disableToolSearch: draft.disableToolSearch === true,
+      localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
       compactionModel: draft.compactionModel?.trim() ?? "",
       ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}

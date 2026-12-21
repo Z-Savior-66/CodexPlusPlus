@@ -4,6 +4,7 @@
  * 模型名三种写法：裸模型名（池里提供它的供应商依次尝试）、`<供应商 id>/<模型>`、`group/<组 id>`。
  */
 import { PRESETS, type ProviderPreset } from "./presets.ts";
+import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
 import { modelSlugFromRowName } from "./model-metadata.ts";
 import { normalizeSubscriptionPolicy, type SubscriptionPolicy, type SubscriptionPolicyInput } from "./subscription-policy.ts";
 import { providerHeaderInputs, providerHeaderRows, providerHeadersValidationMessage, type ProviderHeaderRow, type ProviderHeaderView } from "./relay-headers.ts";
@@ -14,7 +15,7 @@ export type UnknownModelPolicy = "mapToDefault" | "passthrough";
 export type KeyRotationMode = "sticky" | "roundRobin";
 export type GroupMode = "inOrder" | "rotate" | "weighted" | "usage" | "fast" | "manual";
 /** 同一会话在组里固定用哪个成员：缓存有效期内（默认）/ 整个会话 / 不固定。 */
-export type GroupSticky = "cache" | "session" | "off";
+export type GroupSticky = "cache" | "session" | "sessionPersistent" | "off";
 
 export type ClaudeRoleModels = { opus: string; sonnet: string; haiku: string; subagent: string };
 
@@ -26,6 +27,8 @@ export type MemoryTarget =
 
 export type AgentBinding = {
   enabled: boolean;
+  officialContextPreset?: number;
+  subscriptionResetPriority?: boolean;
   model: string;
   defaultModelSelection?: DefaultModelSelection | null;
   extraModels: string[];
@@ -47,6 +50,9 @@ export type AgentBinding = {
   memoryConsolidationTarget?: MemoryTarget;
   contextWindow?: number | null;
   claudeEnableEffort: boolean;
+  claudeModelPicker?: boolean;
+  claudeAutoModeModel?: string;
+  claudeAutoModeTarget?: MemoryTarget;
   /** 这个 Agent 不用的池内供应商（「挑选」里取消勾选的）。 */
   poolExclude?: string[];
   /** 往池里添加供应商时默认也给它用（旧版后端没有这个字段，视为开）。 */
@@ -144,13 +150,14 @@ export type GatewayPoolEntry = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。旧版后端没有。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。旧版后端没有。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）：发往上游前以 Zstd 无损压缩 JSON 请求体。旧版后端没有。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。旧版后端没有。 */
   compactionModel?: string;
   /** 不向该上游发送 `tool_search`（#2868）。旧版后端没有。 */
   disableToolSearch?: boolean;
+  localCompactionPromptAtEnd?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。旧版后端没有。 */
   multiAgent?: string;
   /** 归哪个 Agent 的页面：codex（引用 Codex 直连供应商的）、claude（Claude 页添加或导入的）；本地服务页加的为空。旧版后端没有。 */
@@ -164,6 +171,7 @@ export type GatewayPoolEntry = {
   subscriptionBlockReason?: string | null;
   /** 订阅账号的套餐，如「ChatGPT Pro」「Copilot Pro+」。 */
   plan?: string;
+  subscriptionUntilMs?: number | null;
   /** 后台检查时上游有、列表里没有的模型。 */
   upstreamNew?: string[];
   /** 后台检查时列表里有、上游已经没有的模型。 */
@@ -184,6 +192,7 @@ export type GatewayPoolEntry = {
   newapiAccess?: NewApiAccessView | null;
   /** 自定义请求头（#3075）：敏感头只有打码后的 `masked`；订阅账号等不开放编辑的为空。旧版后端没有。 */
   responsesFiles?: boolean;
+  responsesFilesDefault?: boolean;
   customHeaders?: ProviderHeaderView[];
   /** 这家的全部 Key / 登录账号（打码），各自的设置和额度。旧版后端没有。 */
   credentials?: CredentialView[];
@@ -266,6 +275,8 @@ export type ProviderPrice = {
 export type GroupMember = { model: string; weight: number };
 export type GatewayGroupEntry = {
   id: string;
+  /** 源组显式选中的接收端，不含源 Agent 自己。 */
+  sharedWith?: string[];
   name: string;
   disabled?: boolean;
   mode: GroupMode;
@@ -289,10 +300,28 @@ export type AgentGroupsView = {
   connected: boolean;
   /** 单独配置过；否则沿用共用的那份（第一次改时复制过来）。 */
   customized: boolean;
+  /** 接收到的组 id → 源 Agent。旧后端没有此字段。 */
+  sharedFrom?: Record<string, string>;
   groups: GatewayGroupEntry[];
   /** 组成员（和图像输入模型）→ 对这个 Agent 用不了的原因。成员保留，只是不参与调用。 */
   unavailable: Record<string, string>;
 };
+
+export function groupShareConflict(
+  views: AgentGroupsView[], owner: string, id: string, name: string, targets: string[],
+): { agent: string; group: GatewayGroupEntry } | undefined {
+  for (const view of views) {
+    if (view.agent !== owner && !targets.includes(view.agent)) continue;
+    for (const group of view.groups) {
+      // 已经共享过去的这份允许原地改名。旧版复制出的同 ID 组仍算冲突。
+      if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
+      if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+      if ((id && group.id.toLowerCase() === id.toLowerCase()) || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
+        return { agent: view.name, group };
+      }
+    }
+  }
+}
 
 export function canReorderGroupMembers({ mode, members }: GroupOrder): boolean {
   return (mode === "inOrder" || mode === "rotate") && members.length > 1;
@@ -339,6 +368,7 @@ export type AutoGroupEntry = GatewayGroupEntry & { hidden: boolean; customized: 
 /** 订阅账号的一个额度窗口：windowMinutes 300 是 5 小时、10080 是每周，null 是按月（Copilot 高级请求）。 */
 export type QuotaWindow = { windowMinutes: number | null; usedPercent: number; resetsAtMs: number | null; observedAtMs?: number | null };
 export type ProviderQuota = {
+  planType?: string | null;
   windows: QuotaWindow[];
   updatedAtMs: number;
   windowsComplete?: boolean;
@@ -404,6 +434,13 @@ export type GatewayDisconnectPreview = {
   /** 没法逐项预览时（Codex 接入前没留下实时存档等）：断开会完整切换到这个直连供应商，确认后走「完整切换并断开」。 */
   fullSwitch?: { relayId: string; name: string } | null;
 };
+
+/** 搜索不受页面折叠状态影响。保留命令别名，例如 dsh、vscode-insiders。 */
+export function matchesGatewayAgent(agent: { agent: string; name: string }, text: string): boolean {
+  const normalize = (value: string) => value.toLowerCase().replace(/[\s._-]+/g, "");
+  const query = normalize(text);
+  return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+}
 
 export type GatewayAgentView = {
   agent: GatewayAgentId;
@@ -488,12 +525,157 @@ export type AgentActivityView = {
   last?: RouteRecordView | null;
 };
 
+export type CodexWebsocketEffectiveState =
+  | "off"
+  | "notConnected"
+  | "ready"
+  | "missingConfig"
+  | "explicitlyDisabled"
+  | "blockedMixedProtocol"
+  | "upstreamHttpFallback"
+  | "unreadableConfig";
+
+export interface CodexWebsocketStatus {
+  gatewayEnabled: boolean;
+  codexConnected: boolean;
+  activeProvider: string;
+  customProviderSupportsWebsockets?: boolean | null;
+  customPointsToGateway: boolean;
+  blockReason?: string | null;
+  effectiveState: CodexWebsocketEffectiveState;
+  canSyncConfig: boolean;
+}
+
+export type CodexWebsocketPresentation = {
+  badgeLabel: string | null;
+  badgeTone: "neutral" | "ok" | "warn";
+  detail: string;
+  summaryAlert: boolean;
+  canSync: boolean;
+  syncButtonLabel: string | null;
+  blockedByRelaySwitch: boolean;
+};
+
+/**
+ * Codex Responses WebSocket 设置行展示模型（#3881）。
+ * 根据网关开关、后端诊断状态与直连供应商切换开关，给出状态标签、详细说明及是否允许一键同步配置。
+ */
+export function codexWebsocketPresentation(
+  gatewayEnabled: boolean,
+  status?: CodexWebsocketStatus | null,
+  relayProfilesEnabled?: boolean,
+): CodexWebsocketPresentation {
+  const state: CodexWebsocketEffectiveState | "legacyEnabled" =
+    !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
+  switch (state) {
+    case "off":
+      return {
+        badgeLabel: null,
+        badgeTone: "neutral",
+        detail: "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "legacyEnabled":
+      return {
+        badgeLabel: "网关已开启",
+        badgeTone: "neutral",
+        detail: "Codex 与 Codex++ 之间已开启 WebSocket 长连接。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "notConnected":
+      return {
+        badgeLabel: "网关已开启",
+        badgeTone: "neutral",
+        detail: "网关已开启 WebSocket 支持，但 Codex 尚未接入本地网关；接入后再重启或重新加载 Codex 会话即可生效。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "ready":
+      return {
+        badgeLabel: "配置已生效",
+        badgeTone: "ok",
+        detail: "本地网关与 Codex 配置均已启用 WebSocket。已在运行中的 Codex 会话需要重启或重新加载后才会切到 WebSocket。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "missingConfig": {
+      const blockedByRelaySwitch = relayProfilesEnabled === false;
+      const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+      return {
+        badgeLabel: "未写入配置",
+        badgeTone: "warn",
+        detail: "~/.codex/config.toml 的 [model_providers.custom] 缺少 supports_websockets = true，同步到 custom 的历史会话或非登录模式会继续走 HTTP POST。",
+        summaryAlert: true,
+        canSync,
+        syncButtonLabel: canSync ? "写入 Codex 配置" : null,
+        blockedByRelaySwitch,
+      };
+    }
+    case "explicitlyDisabled": {
+      const blockedByRelaySwitch = relayProfilesEnabled === false;
+      const canSync = Boolean(status?.canSyncConfig) && !blockedByRelaySwitch;
+      return {
+        badgeLabel: "配置已禁用",
+        badgeTone: "warn",
+        detail: "~/.codex/config.toml 的 [model_providers.custom] 中显式设置了 supports_websockets = false，Codex 会继续走 HTTP POST（保留用户选择）。",
+        summaryAlert: true,
+        canSync,
+        syncButtonLabel: canSync ? "改为启用并同步" : null,
+        blockedByRelaySwitch,
+      };
+    }
+    case "blockedMixedProtocol":
+      return {
+        badgeLabel: "协议池受限",
+        badgeTone: "warn",
+        detail: "当前供应商池包含非 Responses（Chat Completions / Anthropic）协议，WebSocket 握手会回退 426 走 HTTP。",
+        summaryAlert: true,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "upstreamHttpFallback":
+      return {
+        badgeLabel: "已回退 HTTP",
+        badgeTone: "warn",
+        detail: "近期上游拒绝了 WebSocket，当前处于 30 分钟 HTTP 回退窗口。",
+        summaryAlert: false,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+    case "unreadableConfig":
+      return {
+        badgeLabel: "配置无法读取",
+        badgeTone: "warn",
+        detail: "无法读取或解析 ~/.codex/config.toml，请手动检查 [model_providers.custom] 的 supports_websockets = true。",
+        summaryAlert: true,
+        canSync: false,
+        syncButtonLabel: null,
+        blockedByRelaySwitch: false,
+      };
+  }
+}
+
 export type GatewayPayload = {
   gateway: GatewaySettings;
   port: number;
   helperRunning: boolean;
+  codexProxyPending?: boolean;
   /** Codex 旧版供应商配置总开关；旧版后端没有这个字段。 */
   relayProfilesEnabled?: boolean;
+  /** Codex Responses WebSocket 配置与生效状态（#3881）；旧版后端没有这个字段。 */
+  codexWebsocketStatus?: CodexWebsocketStatus | null;
   /** 网关自己的共享供应商（不含 Key）。 */
   pool: GatewayPoolEntry[];
   /** 共用的那份路由组（还没单独配置的 Agent 沿用它）；换成某个 Agent 的视角后是它自己的（见 `payloadForAgent`）。 */
@@ -572,6 +754,9 @@ export type BindingDraft = {
   memoryConsolidationTarget?: MemoryTarget;
   contextWindow: string;
   claudeEnableEffort: boolean;
+  claudeModelPicker: boolean;
+  claudeAutoModeModel: string;
+  claudeAutoModeTarget?: MemoryTarget;
   poolExclude: string[];
   autoJoinProviders: boolean;
 };
@@ -609,6 +794,9 @@ export function draftFromBinding(binding: AgentBinding | undefined): BindingDraf
     memoryConsolidationTarget: source.memoryConsolidationTarget,
     contextWindow: source.contextWindow ? String(source.contextWindow) : "",
     claudeEnableEffort: source.claudeEnableEffort,
+    claudeModelPicker: source.claudeModelPicker === true,
+    claudeAutoModeModel: source.claudeAutoModeModel ?? "",
+    claudeAutoModeTarget: source.claudeAutoModeTarget,
     poolExclude: [...(source.poolExclude ?? [])],
     autoJoinProviders: source.autoJoinProviders !== false,
   };
@@ -752,12 +940,19 @@ export function bindingFromDraft(draft: BindingDraft, previous: AgentBinding | u
     memoryConsolidationTarget: draft.memoryConsolidationTarget,
     contextWindow: window && Number.isFinite(window) ? window : null,
     claudeEnableEffort: draft.claudeEnableEffort,
+    claudeModelPicker: draft.claudeModelPicker,
+    claudeAutoModeModel: draft.claudeAutoModeModel.trim(),
+    claudeAutoModeTarget: draft.claudeAutoModeTarget,
     poolExclude: [...draft.poolExclude],
     autoJoinProviders: draft.autoJoinProviders,
   };
 }
 
 export const GROUP_MODEL_PREFIX = "group/";
+
+export function isVsCodeChat(agent: string) {
+  return agent === "vscode" || agent === "vscode-insiders";
+}
 
 /** 路由组记在哪个 Agent 名下：Claude Desktop 完整功能模式的内部绑定和 Claude Desktop 共用一份（与后端 `group_owner` 一致）。 */
 export function groupOwner(agent: string): string {
@@ -970,10 +1165,25 @@ export const GATEWAY_AGENT_NAMES: Record<string, string> = { claude: "Claude Cod
 /** 内置的三个 Agent：总览、托盘里总是列出。 */
 export const BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
 
+let agentDisplayOrder = new Map<string, number>();
+
+export function rememberGatewayAgentOrder(ids: string[]) {
+  agentDisplayOrder = new Map(ids.map((id, index) => [id, index]));
+}
+
+/** 只调整已接入的展示顺序，不改变后端返回的绑定顺序。新接入的排在已排序的后面。 */
+export function orderGatewayAgents<T extends { agent: string } & ({ enabled: boolean } | { connected: boolean })>(agents: T[]): T[] {
+  if (!agentDisplayOrder.size) return agents;
+  const rank = (item: T) => ("enabled" in item ? item.enabled : item.connected)
+    ? agentDisplayOrder.get(item.agent) ?? agentDisplayOrder.size
+    : agentDisplayOrder.size + 1;
+  return [...agents].sort((a, b) => rank(a) - rank(b));
+}
+
 /** 总览、托盘这类一屏看全的地方：内置的三个，加上已经接入网关的通用 Agent；
  * 本机装了但没接入的只在「Agent 接入」页里列出。 */
 export function glanceAgents<T extends { agent: string; enabled: boolean }>(agents: T[] | undefined): T[] {
-  return (agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent));
+  return orderGatewayAgents((agents ?? []).filter((agent) => agent.enabled || BUILTIN_GATEWAY_AGENTS.includes(agent.agent)));
 }
 
 export function agentName(agent: string): string {
@@ -1103,6 +1313,16 @@ export function groupDisplayName(payload: GatewayPayload | null, model: string):
   return found(payload?.groups ?? []) ?? found(allGroups(payload));
 }
 
+/** 仅解析供应商池中仍存在供应商的当前显示名；已删除或缺少 ID 时由调用方回退日志快照。 */
+export function providerDisplayName(payload: GatewayPayload | null, relayId?: string | null): string | undefined {
+  const id = relayId?.trim();
+  if (!id) return undefined;
+  const provider = payload?.pool.find((entry) => entry.id === id);
+  // 登录账号的短 ID 在删除后可能复用，历史记录沿用请求时的快照。
+  if (provider?.account || provider?.source?.startsWith("login:")) return undefined;
+  return provider?.name?.trim() || undefined;
+}
+
 /** 一个模型名在按钮上的显示：模型名 + 提供它的供应商；模型组显示组名。空串用池里第一个模型。 */
 export function modelDisplay(payload: GatewayPayload | null, model: string, exclude: string[] = [], selection?: DefaultModelSelection | null): ModelView {
   const title = model.trim() || agentModels(payload, exclude)[0] || "";
@@ -1219,6 +1439,8 @@ export function groupModeDescription(mode: string): string {
 
 export function groupStickyLabel(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistent":
+      return "整个会话固定（重启保留）";
     case "session":
       return "整个会话固定";
     case "off":
@@ -1230,6 +1452,8 @@ export function groupStickyLabel(sticky: string | undefined): string {
 
 export function groupStickyDescription(sticky: string | undefined): string {
   switch (sticky) {
+    case "sessionPersistent":
+      return "重启后仍优先使用同一成员。上次回答后 24 小时过期，临时顶替最多 10 分钟。仅在本机保存会话摘要标识、组和成员信息，不保存密钥。";
     case "session":
       return "同一会话一直先试上次回答的成员，它答不了才换，最省缓存。";
     case "off":
@@ -1496,7 +1720,7 @@ export function routeNarrative(agent: string, record: RouteRecordView, payload: 
 
 /** 已接入网关的 Agent（它们共用整个池）。 */
 export function connectedAgents(payload: GatewayPayload | null): GatewayAgentId[] {
-  return (payload?.agents ?? []).filter((view) => view.enabled).map((view) => view.agent);
+  return orderGatewayAgents((payload?.agents ?? []).filter((view) => view.enabled)).map((view) => view.agent);
 }
 
 export type DispatchProvider = { id: string; name: string; baseUrl: string; excludedBy: GatewayAgentId[] };
@@ -1701,20 +1925,21 @@ export type ProviderDraft = {
   /** 转发前移除 Responses `include` 里的 `output.encrypted_content`。 */
   stripResponsesOutputEncryptedContent?: boolean;
   /** 大图压缩：超过阈值的 base64 图片缩放转 JPEG。 */
-  imageCompress?: boolean;
+  imageCompress?: import("./compat-toggle-options").ImageCompression;
   /** 上游 Zstd 请求体压缩（#3578）。 */
   zstdRequestCompression?: boolean;
   /** 供应商专属压缩模型（#3575）：空串沿用全局，"self" 跟随主模型。 */
   compactionModel?: string;
   /** 不向上游发送 `tool_search`：上游 400 时开启（#2868）。 */
   disableToolSearch?: boolean;
+  localCompactionPromptAtEnd?: boolean;
   /** 供应商级 Multi-Agent 子代理协议默认（"" 自动 / "v1" / "v2"）（#3486）。 */
   multiAgent?: string;
   /** 自定义请求头（#3075）：测试、拉模型、实际请求都带上；不带表示不改。 */
   customHeaders?: ProviderHeaderRow[];
 };
 
-const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, multiAgent: "", compactionModel: "" };
+const NO_PRICE = { priceCurrency: "CNY", priceInput: "", priceCached: "", priceOutput: "", proxy: "", stripImageGenerationTool: false, stripResponsesImageDetail: false, stripResponsesOutputEncryptedContent: false, imageCompress: false, zstdRequestCompression: false, disableToolSearch: false, localCompactionPromptAtEnd: false, multiAgent: "", compactionModel: "" };
 
 export function providerDraftFromPreset(preset: GatewayPreset | null): ProviderDraft {
   if (!preset) return { name: "", baseUrl: "", keys: "", protocol: "chatCompletions", model: "", modelList: "", ...NO_PRICE };
@@ -1747,9 +1972,10 @@ export function providerDraftFromEntry(entry: GatewayPoolEntry): ProviderDraft {
     subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
     stripResponsesImageDetail: entry.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: entry.stripResponsesOutputEncryptedContent === true,
-    imageCompress: entry.imageCompress === true,
+    imageCompress: entry.imageCompress ?? false,
     zstdRequestCompression: entry.zstdRequestCompression === true,
     disableToolSearch: entry.disableToolSearch === true,
+    localCompactionPromptAtEnd: entry.localCompactionPromptAtEnd === true,
     multiAgent: entry.multiAgent === "v1" || entry.multiAgent === "v2" ? entry.multiAgent : "",
     compactionModel: entry.compactionModel?.trim() ?? "",
     customHeaders: providerHeaderRows(entry.customHeaders),
@@ -1772,9 +1998,10 @@ export function providerInput(draft: ProviderDraft) {
     ...(draft.subscriptionPolicy !== undefined ? { subscriptionPolicy: draft.subscriptionPolicy } : {}),
     stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
     stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
-    imageCompress: draft.imageCompress === true,
+    imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
     zstdRequestCompression: draft.zstdRequestCompression === true,
     disableToolSearch: draft.disableToolSearch === true,
+    localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
     multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
     compactionModel: draft.compactionModel?.trim() ?? "",
     ...(draft.customHeaders !== undefined ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}),

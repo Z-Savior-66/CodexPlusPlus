@@ -880,8 +880,48 @@ fn rejects_cdp_websocket_with_wrong_scheme_or_missing_port() {
     assert!(validate_cdp_websocket_url("ws://127.0.0.1/devtools/page/1", 9222).is_err());
 }
 
+fn assert_default_dream_skin_art(script: &str) {
+    // 完整脚本还包含赞助图等其他图片。只核对实际交给皮肤的透明占位图。
+    let (mime, bytes) = assets::dream_skin_default_image();
+    assert_eq!(mime, "image/png");
+    assert_eq!(bytes.len(), 68);
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    assert!(script.contains(&format!(
+        r#"window.__CODEX_PLUS_DREAM_SKIN_ART__ = "data:image/png;base64,{encoded}";"#
+    )));
+}
+
+#[test]
+fn dream_skin_is_an_optional_renderer_module_and_remembers_legacy_choices() {
+    let mut settings = codex_plus_core::settings::BackendSettings::default();
+    let module = "function refreshDreamSkin()";
+    let engine = "const STATE_KEY = \"__CODEX_DREAM_SKIN_STATE__\"";
+    let script = || assets::injection_script_with_settings(57321, &settings);
+    assert!(!settings.dream_skin_installed());
+    assert!(!script().contains(module));
+    assert!(!script().contains(engine));
+    assert!(script().contains("function codexPlusDreamSkinPageRender("), "保留安装入口");
+
+    settings.codex_app_dream_skin_installed = Some(true);
+    let installed = assets::injection_script_with_settings(57321, &settings);
+    assert_eq!(installed.matches(module).count(), 1);
+    assert!(!installed.contains(engine), "安装不等于启用");
+
+    settings.codex_app_dream_skin_installed = None;
+    settings.codex_app_dream_skin_theme_config.name = "My Custom Theme".into();
+    assert!(settings.dream_skin_installed(), "保留旧版未开启的自定义主题");
+    settings.codex_app_dream_skin_installed = Some(false);
+    let removed = assets::injection_script_with_settings(57321, &settings);
+    assert!(!removed.contains(module));
+    assert!(!removed.contains("My Custom Theme"), "卸载状态不再把私有主题配置发送到页面");
+    settings.codex_app_dream_skin_enabled = true;
+    assert!(settings.dream_skin_installed(), "仍支持用户显式打开原有开关");
+    assert!(assets::injection_script_with_settings(57321, &settings).contains(engine));
+}
+
 #[test]
 fn injection_script_installs_dream_skin_from_backend_settings() {
+    let _guard = super::common::global_state_lock();
     let mut settings = codex_plus_core::settings::BackendSettings {
         codex_app_dream_skin_enabled: true,
         codex_app_dream_skin_paused: false,
@@ -913,11 +953,7 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_REVISION__"));
     assert!(script.contains("window.__CODEX_PLUS_DREAM_SKIN_ART__"));
-    assert!(script.contains(if cfg!(windows) {
-        "data:image/jpeg;base64,"
-    } else {
-        "data:image/png;base64,"
-    }));
+    assert_default_dream_skin_art(&script);
     assert!(script.contains("codex-dream-skin-style"));
     assert!(script.contains("codex-dream-skin-chrome"));
     assert!(script.contains("URL.createObjectURL(new Blob"));
@@ -965,6 +1001,7 @@ fn injection_script_installs_dream_skin_from_backend_settings() {
 
 #[test]
 fn dream_skin_live_update_script_excludes_the_full_renderer_runtime() {
+    let _guard = super::common::global_state_lock();
     let settings = codex_plus_core::settings::BackendSettings {
         codex_app_dream_skin_enabled: true,
         codex_app_dream_skin_theme_config: codex_plus_core::settings::DreamSkinThemeConfig {
@@ -985,11 +1022,7 @@ fn dream_skin_live_update_script_excludes_the_full_renderer_runtime() {
     assert!(probe.contains("__CODEX_GLASS_VISION_SKIN_STATE__"));
     assert!(update.contains("Lightweight Theme"));
     assert!(update.contains("__CODEX_PLUS_DREAM_SKIN_ART_SIGNATURE__"));
-    assert!(update.contains(if cfg!(windows) {
-        "data:image/jpeg;base64,"
-    } else {
-        "data:image/png;base64,"
-    }));
+    assert_default_dream_skin_art(&update);
     assert!(!metadata_only_update.contains("base64,"));
     assert!(!update.contains("__CODEX_PLUS_SPONSOR_IMAGES__"));
     assert!(!update.contains("__codexSessionDeleteObserver"));
@@ -1027,18 +1060,15 @@ fn dream_skin_style_presets_select_their_original_target_engines() {
 }
 
 #[test]
-fn dream_skin_bundles_a_real_default_image() {
+fn dream_skin_default_is_a_transparent_pixel_without_bundled_portraits() {
+    let _guard = super::common::global_state_lock();
     let (content_type, image) = assets::dream_skin_default_image();
-
-    if cfg!(windows) {
-        assert_eq!(content_type, "image/jpeg");
-        assert!(image.len() > 600_000);
-        assert_eq!(&image[..3], b"\xFF\xD8\xFF");
-    } else {
-        assert_eq!(content_type, "image/png");
-        assert!(image.len() > 1_000_000);
-        assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
-    }
+    assert_eq!(content_type, "image/png");
+    assert_eq!(&image[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(image.len(), 68);
+    let source = include_str!("../../src/assets.rs");
+    assert!(!source.contains("dream-reference.jpg"));
+    assert!(!source.contains("portal-hero.png"));
 }
 
 #[test]
@@ -5295,6 +5325,9 @@ fn pick_injectable_codex_page_target_requires_websocket() {
 
 #[tokio::test]
 async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
     // Windows 环境可能禁用 IPv6 loopback 访问；不可用时跳过这个环境专用回归。
     let probe_listener = TcpListener::bind("[::1]:0")
         .await
@@ -5305,34 +5338,25 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
     }
     drop(probe_listener);
 
-    let listener = TcpListener::bind("[::1]:0")
-        .await
+    // 不能把一次 readable 通知当成完整的 GET。让 HTTP 服务端读完请求再应答，
+    // 同时校验实际访问的是这个 IPv6 监听者，避免并行用例在同号 IPv4 端口上造成假阳性。
+    let listener = std::net::TcpListener::bind("[::1]:0")
         .expect("IPv6 loopback listener should bind");
-    let port = listener.local_addr().unwrap().port();
-    let body = serde_json::to_vec(&json!([
-        {
+    let server = MockServer::builder().listener(listener).start().await;
+    let port = server.address().port();
+    let websocket = format!("ws://[::1]:{port}/devtools/page/page-1");
+    Mock::given(method("GET"))
+        .and(path("/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
             "id": "page-1",
             "type": "page",
             "title": "Codex",
             "url": "app://-/index.html",
-            "webSocketDebuggerUrl": format!("ws://[::1]:{port}/devtools/page/page-1"),
-        }
-    ]))
-    .unwrap();
-    let server = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.expect("request should arrive");
-        let mut request = [0_u8; 1024];
-        let _ = stream.readable().await;
-        let _ = stream.try_read(&mut request);
-        let response = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream
-            .try_write(response.as_bytes())
-            .expect("response headers should write");
-        stream.try_write(&body).expect("response body should write");
-    });
+            "webSocketDebuggerUrl": websocket,
+        }])))
+        .expect(1)
+        .mount(&server)
+        .await;
 
     let targets = list_targets(port)
         .await
@@ -5340,7 +5364,7 @@ async fn list_targets_can_query_ipv6_loopback_cdp_endpoint() {
 
     assert_eq!(targets.len(), 1);
     assert_eq!(targets[0].id, "page-1");
-    server.await.expect("server task should complete");
+    assert_eq!(targets[0].web_socket_debugger_url.as_deref(), Some(websocket.as_str()));
 }
 
 #[tokio::test]
@@ -5479,6 +5503,52 @@ async fn install_bridge_immediately_evaluates_new_document_scripts() {
     request_rx
         .await
         .expect("server task should finish without panicking");
+}
+
+#[tokio::test]
+async fn install_bridge_rolls_back_when_bridge_or_document_script_throws() {
+    for fail_at in 1..=2 {
+        let (url, done) = spawn_cdp_server(move |mut socket| async move {
+            acknowledge_page_enable(&mut socket).await;
+            let mut registered = 0;
+            loop {
+                let command = recv_json(&mut socket).await;
+                let mut result = json!({});
+                let mut failed = false;
+                match command["method"].as_str().unwrap() {
+                    "Page.addScriptToEvaluateOnNewDocument" => {
+                        registered += 1;
+                        result = json!({"identifier": registered.to_string()});
+                    }
+                    "Runtime.evaluate" if registered == fail_at => {
+                        result = json!({"exceptionDetails": {"text": "private-fixture"}});
+                        failed = true;
+                    }
+                    _ => {}
+                }
+                send_json(&mut socket, json!({"id": command["id"], "result": result})).await;
+                if failed {
+                    break;
+                }
+            }
+            for index in 1..=fail_at {
+                let remove = recv_json(&mut socket).await;
+                assert_eq!(remove["method"], "Page.removeScriptToEvaluateOnNewDocument");
+                assert_eq!(remove["params"]["identifier"], index.to_string());
+            }
+        })
+        .await;
+        let scripts = ["fixture".to_string()];
+        let error = install_test_bridge(&url, BRIDGE_BINDING_NAME, noop_handler(), &scripts)
+            .await
+            .expect_err("a renderer exception must fail installation");
+        assert!(error.to_string().contains("Runtime.evaluate"));
+        assert!(!format!("{error:#}").contains("private-fixture"));
+        tokio::time::timeout(Duration::from_secs(2), done)
+            .await
+            .unwrap()
+            .unwrap();
+    }
 }
 
 #[tokio::test]

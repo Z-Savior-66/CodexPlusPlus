@@ -235,7 +235,7 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
     let dir = dsh_dir(env);
     let path = dir.join("cordis.patch.yml");
     let before = set.raw(&path)?.clone();
-    let (outside, _) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
+    let (outside, previous) = split_marked_repairable(before.as_deref().unwrap_or_default(), &path)?;
     let outside = dsh_outside(&outside, &path)?;
 
     // 用户自己的 llm-pi-ai 配置（dsh 模型页加的供应商）：全局层块外的优先，其次第一个有它的 profile。
@@ -250,11 +250,9 @@ fn write_dsh(env: &AgentEnv, wiring: &Wiring, set: &mut FileSet) -> anyhow::Resu
         .iter()
         .find_map(|text| patch_entry_config(text, "llm-pi-ai"));
     // 上一次接入写下的块：用户手写在我们这条路由上的 retryPolicy 等字段要带过去（#3566）。
-    let previous_config = before
+    let previous_config = previous
         .as_deref()
-        .and_then(|text| split_marked_repairable(text, &path).ok())
-        .and_then(|(_, inside)| inside)
-        .and_then(|inside| patch_entry_config(&inside, "llm-pi-ai"));
+        .and_then(|inside| patch_entry_config(inside, "llm-pi-ai"));
 
     let block = dsh_block_with(wiring, user_config.as_deref(), previous_config.as_deref());
     let mut text = if before.is_none() {
@@ -475,6 +473,37 @@ fn dsh_route_extras(sources: &[Option<&str>]) -> Vec<(String, String)> {
     extras
 }
 
+/// DSH `@deepseek-ai/dsh-llm-pi-ai` 当前 schema 仅接受的输入模态（#3814）。
+/// 写入 `audio`、`video` 等未收录模态会让整个 `llm-pi-ai` 插件配置校验失败。
+const DSH_SUPPORTED_INPUT_MODALITIES: &[&str] = &["text", "image"];
+
+/// 把目录声明的输入模态裁剪到 DSH `llm-pi-ai` 允许的集合内（#3814）：
+/// - 上游未声明（或全为空白）时保持 #3042 回退「文本+图片」，不把能收图的模型降成纯文本；
+/// - 声明非空时仅保留 `text` / `image`（忽略大小写与首尾空白，并去重保序）；
+/// - 若声明的模态全部不被 DSH 受理（例如仅 `audio` / `video`），回退 `["text"]`，避免写出空数组。
+fn dsh_input_modalities(declared: &[String]) -> Vec<String> {
+    if !declared.iter().any(|modality| !modality.trim().is_empty()) {
+        return vec!["text".to_string(), "image".to_string()];
+    }
+    let mut filtered: Vec<String> = Vec::new();
+    for modality in declared {
+        let normalized = modality.trim().to_ascii_lowercase();
+        if let Some(&supported) = DSH_SUPPORTED_INPUT_MODALITIES
+            .iter()
+            .find(|&&item| item == normalized)
+        {
+            if !filtered.iter().any(|existing| existing == supported) {
+                filtered.push(supported.to_string());
+            }
+        }
+    }
+    if filtered.is_empty() {
+        vec!["text".to_string()]
+    } else {
+        filtered
+    }
+}
+
 fn dsh_block_with(
     wiring: &Wiring,
     user_config: Option<&str>,
@@ -486,13 +515,7 @@ fn dsh_block_with(
         .iter()
         .zip(display_names)
         .map(|(model, name)| {
-            // `input` 按目录声明的模态写：上游没声明时回退「文本+图片」（#3042——缺省只当
-            // 文本模型，dsh 就不让发图）。声明了纯文本的模型不再宣称收图。
-            let modalities: Vec<String> = if model.input_modalities.is_empty() {
-                vec!["text".to_string(), "image".to_string()]
-            } else {
-                model.input_modalities.clone()
-            };
+            let modalities = dsh_input_modalities(&model.input_modalities);
             let mut entry = json!({ "id": model.id, "name": name, "input": modalities });
             if let Some(window) = model.context_window {
                 entry["contextWindow"] = json!(window);
@@ -602,13 +625,23 @@ fn dsh_outside(text: &str, path: &Path) -> anyhow::Result<String> {
     Ok(out)
 }
 
+fn is_dsh_begin(line: &str) -> bool {
+    line.strip_prefix(DSH_BEGIN).is_some_and(|tail| {
+        tail.is_empty() || tail.starts_with(['：', ':']) || tail.starts_with(char::is_whitespace)
+    })
+}
+
 /// 把文本拆成「标记块之外」和「标记块」两部分。
 fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<String>)> {
     let mut outside = String::new();
     let mut block: Option<String> = None;
     let mut inside = false;
     for line in text.split_inclusive('\n') {
-        if !inside && line.starts_with(DSH_BEGIN) {
+        if is_dsh_begin(line) {
+            // 第一块缺尾标记时，下一块的结束标记不能替它闭合，否则会吞掉中间的用户条目。
+            if block.is_some() {
+                bail!("{} 里有重复的 Codex++ 起始标记，无法确认要还原的范围", path.display());
+            }
             inside = true;
             block = Some(line.to_string());
             continue;
@@ -631,7 +664,6 @@ fn split_marked(text: &str, path: &Path) -> anyhow::Result<(String, Option<Strin
     Ok((outside, block))
 }
 
-
 /// 残块里要摘掉的、我们写的两条顶层条目（dsh_block 只写这两条）。
 const DSH_OWNED_ENTRIES: [&str; 2] = ["- id: llm-pi-ai", "- id: agent-default-model"];
 
@@ -641,7 +673,7 @@ fn is_dsh_owned_entry(trimmed: &str) -> bool {
     })
 }
 
-/// 与 `split_marked` 相同，但托管块缺结束标记时不报错，改为「保守摘除」交回调用方
+/// 与 `split_marked` 相同，但缺结束标记或有重复起始标记时，改为「保守摘除」交回调用方
 /// 重写：从每个起始标记（含前面已完整、后面残留的多块情形）起，摘掉首尾标记行和
 /// 我们写的两条顶层条目；遇到第一个其它 id 的顶层条目就停，其后内容（包括残块之后
 /// 用户自己的条目）一律原样保留。写入是原子的（settings::atomic_write），不会留半截
@@ -662,7 +694,7 @@ fn split_marked_repairable(
             let mut stripping = false;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_end();
-                if line.starts_with(DSH_BEGIN) {
+                if is_dsh_begin(line) {
                     stripping = true;
                     continue;
                 }
@@ -695,6 +727,28 @@ fn split_marked_repairable(
     }
 }
 
+/// 末行注释丢失时，只在拼回原文能匹配上一次写入的整份指纹时允许断开。
+/// 不把修复用的中间内容写入磁盘。旧存档无指纹、用户同时编辑过或还有别的残缺时仍严格拒绝。
+pub(super) fn restore_saved_dsh_patch(
+    path: &Path,
+    saved: &super::files::StashedFile,
+    current: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    let before = saved.stash.before.as_deref();
+    if let Some(text) = current
+        && saved.written_hash.is_some()
+        && !text.trim_end().ends_with(DSH_END)
+        && text.lines().any(is_dsh_begin)
+    {
+        let newline = if text.ends_with('\n') { "" } else { "\n" };
+        let repaired = format!("{text}{newline}{DSH_END}\n");
+        if saved.matches_written(&repaired) {
+            return restore_dsh_patch(path, before, Some(&repaired));
+        }
+    }
+    restore_dsh_patch(path, before, current)
+}
+
 /// 断开只撤销网关的标记块，接入期间新增或改写的用户补丁仍保留。
 pub(super) fn restore_dsh_patch(
     path: &Path,
@@ -708,7 +762,11 @@ pub(super) fn restore_dsh_patch(
     let Some(block) = block else {
         return Ok(Some(current.to_string()));
     };
-    let (before_outside, before_block) = split_marked(before.unwrap_or_default(), path)?;
+    let Ok((before_outside, before_block)) = split_marked(before.unwrap_or_default(), path) else {
+        // 接入前已是残块，刷新时只摘过确认归属的条目。当前块完整时从当前文件精确撤掉它，
+        // 保留包括后续编辑在内的全部块外原文，不把旧的残缺托管块再写回去。
+        return Ok(Some(outside));
+    };
     let mut written_outside = if before.is_none() {
         DSH_HEAD.to_string()
     } else {
@@ -1732,7 +1790,7 @@ pub const WORKBUDDY: AgentSpec = AgentSpec {
     detect: |env| workbuddy_path(env).parent().is_some_and(Path::exists),
     config_path: workbuddy_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_path(env), wiring, set),
-    hint: "在 WorkBuddy 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy",
+    hint: "重启 WorkBuddy 后选择 Codex++ 模型。接入只让 WorkBuddy 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
@@ -1744,7 +1802,7 @@ pub const WORKBUDDY_AI: AgentSpec = AgentSpec {
     detect: |env| env.home_path(".workbuddy-ai").exists(),
     config_path: workbuddy_ai_path,
     write: |env, wiring, set| write_buddy_models(&workbuddy_ai_path(env), wiring, set),
-    hint: "在 WorkBuddy AI 的模型选择器里选 Codex++ 的模型；接入后重启 WorkBuddy AI",
+    hint: "重启 WorkBuddy AI 后选择 Codex++ 模型。接入只让 WorkBuddy AI 调用本地服务，其他 Agent 不会获得它的内置额度。",
 };
 
 fn codebuddy_dir(env: &AgentEnv) -> PathBuf {
@@ -2831,6 +2889,52 @@ mod tests {
         // 上游没声明模态时保持旧行为，回退「文本+图片」，不把能收图的模型写成纯文本。
         let plain = dsh_block(&wiring("dsh"), None);
         assert!(plain.contains("- \"image\""), "{plain}");
+    }
+
+    /// DSH `llm-pi-ai` schema 只接受 `text` 与 `image`（#3814）：目录里的 `audio`、`video`
+    /// 等模态原样写入会导致整个 `llm-pi-ai` 插件配置校验失败（模型列表清空且供应商入口置灰）。
+    #[test]
+    fn dsh_block_filters_unsupported_input_modalities() {
+        let mut model = wiring("dsh");
+        model.models[0].id = "gpt-6.3-astra".to_string();
+        model.models[0].display_name = "gpt-6.3-astra".to_string();
+        model.models[0].input_modalities =
+            vec!["text".to_string(), "image".to_string(), "audio".to_string()];
+        model.models[1].id = "multimodal-future".to_string();
+        model.models[1].display_name = "multimodal-future".to_string();
+        model.models[1].input_modalities = vec![
+            " TEXT ".to_string(),
+            "video".to_string(),
+            "Image".to_string(),
+            "text".to_string(),
+            "audio".to_string(),
+        ];
+
+        let block = dsh_block(&model, None);
+        assert!(block.contains("id: \"gpt-6.3-astra\""), "{block}");
+        assert!(block.contains("- \"text\""), "{block}");
+        assert!(block.contains("- \"image\""), "{block}");
+        assert!(!block.contains("- \"audio\""), "DSH 不接受 audio 模态：{block}");
+        assert!(!block.contains("- \"video\""), "DSH 不接受 video 模态：{block}");
+        // 每个模型都只有 text 和 image 两项，共 2 次 text、2 次 image，不出现大小写变体或重复项。
+        assert_eq!(block.matches("- \"text\"").count(), 2, "{block}");
+        assert_eq!(block.matches("- \"image\"").count(), 2, "{block}");
+
+        // 若某模型只声明了 DSH 不支持的模态，回退 ["text"] 避免写出空数组或误报 image。
+        let mut unsupported_only = wiring("dsh");
+        unsupported_only.models[0].input_modalities = vec!["audio".to_string(), "video".to_string()];
+        unsupported_only.models[1].input_modalities = vec!["text".to_string()];
+        let fallback_block = dsh_block(&unsupported_only, None);
+        assert!(!fallback_block.contains("- \"audio\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"video\""), "{fallback_block}");
+        assert!(!fallback_block.contains("- \"image\""), "{fallback_block}");
+        assert_eq!(fallback_block.matches("- \"text\"").count(), 2, "{fallback_block}");
+        assert!(!fallback_block.contains("input: []"), "{fallback_block}");
+
+        // 上游未声明模态（空数组）时保持既有 text + image 回退行为。
+        let empty_declared = dsh_block(&wiring("dsh"), None);
+        assert_eq!(empty_declared.matches("- \"text\"").count(), 2, "{empty_declared}");
+        assert_eq!(empty_declared.matches("- \"image\"").count(), 2, "{empty_declared}");
     }
 
     /// 路由级默认档要整条路由都受理（#3544）：同一条路由上的模型不一定有主模型那个档位，

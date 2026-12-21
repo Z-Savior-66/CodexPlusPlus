@@ -451,6 +451,28 @@ export default (body) => ({ ...body, instructions: `${body.instructions ?? ""}\n
 - 只有存在启用中的网关中间件时才会为每个请求起一个 Node 进程；任何中间件出错或超时都会保留原请求并记诊断日志。
 - 中间件能看到完整的请求内容（含对话），以你的用户权限运行。只启用你信任的拓展。
 
+#### 网关拓展开发者模式（可选）
+
+在管理器「本地服务 → 服务与接入 → 请求避震」下，确认风险后开启「网关拓展开发者模式」。默认关闭。授权仅保存在本机，适用于当前和以后启用的所有 `gateway.request` 拓展。关闭后从下一次请求起恢复原策略。已开始的请求继续使用原先的限制。
+
+开启后，只有 `stage: "request"`（默认段）能调用 `context.limitRequest`。使用可选链可兼容旧版和未授权的环境。
+
+```js
+export default (body, context) => {
+  if (context.step.firstStep) {
+    context.limitRequest?.({ maxRetries: 1, openTimeoutMs: 45000, maxConcurrentOpens: 4 });
+  }
+  return null;
+};
+```
+
+- `maxRetries` 接受 0 到 20 的整数，限制这次代理调用的内置请求避震与 `gateway.error` 重发。0 表示禁止这两类重试。用户关闭的请求避震不会被打开，用户已有的次数和等待预算仍生效。
+- `openTimeoutMs` 接受 100 到 600000 的整数。从请求中间件返回后开始计时，涵盖等待并发名额、建立上游请求、等待响应头、预读或整段缓冲以及期间的重试等待。超时会取消本地等待并返回 `extension_rejected`，上游可能已收到请求并计费。交给客户端转发后的流式读取仍用原空闲超时。
+- `maxConcurrentOpens` 接受 1 到 64 的整数。声明它的请求共享当前进程的并发名额，按正在建立连接的请求和新请求中最小的上限准入。交给客户端转发、失败、取消或超时即释放。达到上限时，设置了 `openTimeoutMs` 的请求最多排队到该时限，等待队列最多容纳 64 个请求。未设置时限或队列已满则本地拒绝，不请求上游。未声明并发上限的请求不参与排队。
+- 三项都可省略。多次声明或多个中间件同时声明时，每项取最小有效值。无效值、未知字段以及抛错或超时的中间件所作的声明会被忽略。不要把限制放进返回的模型请求体。
+- 范围是执行请求中间件的这次协议代理调用。网关切换候选、另一跳代理、协议兼容重发、客户端自行重试各有自己的规则。要在发送前拒绝当前请求，仍可返回 `{ reject: "原因" }`。
+- 这个接口不提供额外的请求、凭据、配置写入或绕过限流的能力。Node 中间件仍以当前用户的系统权限运行，开发者模式不会隔离不受信任的代码。
+
 #### 段、顺序与关掉内置环节
 
 Codex++ 自己在发请求前也会做几件事（本地压缩、第三方推理折叠、exec 工具适配、按供应商路由与协议转换）。
@@ -1509,6 +1531,13 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 **写能力没有开放**：`/settings/set`、`/delete`、`/undo` 等都不在名单内。如果你确实需要某个路由，去 Codex++ 仓库提 issue 说明用途，不要在脚本里绕过白名单直接调底层桥接（见下方「限制」第 1 条）。
 
 `/usage/history` 的 `days[].breakdowns[]` 中，`usage` 与 `recordCount` 仍统计整组。当 `usage.cachedKnown` 为 `false` 且组内有缓存已知的记录时，`priceableUsage` 单列这些记录的 `inputTokens`、`cachedInputTokens` 和 `outputTokens`，供估算部分费用。明确的零缓存属于已知；字段缺失则不计价。不要将子集加到 `usage`，也不要把部分费用当作完整费用。整组缓存均已知或均未知时，不返回该字段。
+
+`/usage/history` 的 `scan` 字段描述索引状态，详见 [docs/usage-history.md](docs/usage-history.md)：
+
+- `scan.retentionDays`：逐笔明细的保留设置（本地日期数，默认 60，可通过 `usageHistoryPreciseDays` 调为 1 至 365）。
+- `scan.preciseFrom`：已提交的逐笔保留边界；尚未提交时为 `null`。保留期不等于覆盖范围，查询完整性以 `coverage` 为准。
+- `scan.storageBlocked`：写入受限（长读取阻止 WAL 回收或磁盘写入失败）时提示；此时保留最后已提交的快照，下一轮从原游标续读。
+- `scan.sourceIssues`：来源发现和摄取问题的汇总，不等于旧扫描器的坏记录条数。
 
 `/usage/executions` 接收毫秒时间范围 `[startAt,endAt)`，可传 `scopeSessionId`、`limit`（1 至 200，默认 50）、`kind`（`tool`、`skill`、`mcp`）、`search` 和 `includeActivitySummary`。结果含 `items`、`summary`、`coverage`、`revision` 和 `nextCursor`；搜索仅影响分页与 `summary.matched`。后续页传回同一查询的版本和游标，遇到 `stale` 重读第一页。普通工具名称列表覆盖最近 7 天，更早调用仍计入已采集总数；Skill/MCP 列表及时间轴遵循逐笔保留期（默认 60 个本地日期）。`classificationComplete: false` 时计数仅为已采集下限，`null` 不代表零。工具原文及图片读取不属于此接口。
 

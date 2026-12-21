@@ -746,7 +746,7 @@ pub fn build_model_catalog_json(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, None, None, false, None)
+    build_model_catalog_json_with_template(entries, fallback_window, None)
 }
 
 /// 使用指定模板（或内置 bundled 模板）构建 catalog。
@@ -756,7 +756,10 @@ pub fn build_model_catalog_json_with_template(
     fallback_window: Option<u64>,
     template: Option<&Value>,
 ) -> String {
-    build_model_catalog_json_with_capabilities(entries, fallback_window, template, None, false, None)
+    build_model_catalog_json_with_capabilities(
+        entries, fallback_window, |_| template.cloned().map(|value| (value, false)),
+        None, false, None, false,
+    )
 }
 
 /// 使用显式 provider capability 构建 catalog。
@@ -770,10 +773,11 @@ pub fn build_model_catalog_json_with_template(
 pub(crate) fn build_model_catalog_json_with_capabilities(
     entries: &[ModelCatalogEntry],
     fallback_window: Option<u64>,
-    template: Option<&Value>,
+    template: impl Fn(&str) -> Option<(Value, bool)>,
     use_responses_lite_override: Option<bool>,
     deepseek_metadata: bool,
     provider_multi_agent: Option<&str>,
+    chat_completions: bool,
 ) -> String {
     let models: Vec<Value> = entries
         .iter()
@@ -783,11 +787,20 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
                 deepseek_model_template_entry(&entry.slug)
                     .unwrap_or_else(|| model_template_entry(&entry.slug))
             } else {
-                template
-                    .cloned()
-                    .map(|template| (template, false))
-                    .unwrap_or_else(|| model_template_entry(&entry.slug))
+                template(&entry.slug).unwrap_or_else(|| model_template_entry(&entry.slug))
             };
+            // 原生缓存的 code_mode_only 会让 CLI 只发自定义 exec，Chat 转换上游拿不到
+            // exec_command / write_stdin（#3776）。只清除借来的限制，后续用户覆写仍优先。
+            // null 也供网关二次套用同名模板时识别，不能只在这里 remove。
+            if chat_completions && model["tool_mode"] == "code_mode_only" {
+                model["tool_mode"] = Value::Null;
+            }
+            // Chat Completions 协议由代理把 tool_search 转成标准 function 工具，不受 DeepSeek / Kimi
+            // 官方 Responses 不支持原生 tool_search 限制（#3809）。只恢复内置模板借来的 false，
+            // 后续用户 model_metadata 覆写与 disable_tool_search 开关仍优先。
+            if chat_completions && model["supports_search_tool"] == json!(false) {
+                model["supports_search_tool"] = json!(true);
+            }
             let metadata_window = model.get("context_window").and_then(Value::as_u64);
             let context_window = entry
                 .suffix_window
@@ -802,6 +815,9 @@ pub(crate) fn build_model_catalog_json_with_capabilities(
             if !has_model_metadata {
                 model["display_name"] = json!(entry.display_name);
                 model["description"] = json!(entry.display_name);
+                // 借用通用模板不能证明未知/第三方模型支持 Responses 原图细节（detail: "original"）；
+                // 仅精确内置元数据或用户 model_metadata 覆写才有此权威（#3878）。
+                model["supports_image_detail_original"] = json!(false);
             }
             model["context_window"] = json!(context_window);
             // 受管目录的窗口可在会话冷恢复时覆盖；固定 max 会把后续调大的值截回启动时窗口。
@@ -873,7 +889,7 @@ fn deepseek_model_template_entry(slug: &str) -> Option<(Value, bool)> {
     Some((template, true))
 }
 
-fn model_template_entry(slug: &str) -> (Value, bool) {
+pub(crate) fn model_template_entry(slug: &str) -> (Value, bool) {
     if let Some(metadata) = resolve_builtin_metadata(slug) {
         return (metadata.entry, true);
     }

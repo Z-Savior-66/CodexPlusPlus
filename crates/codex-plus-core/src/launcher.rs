@@ -357,6 +357,28 @@ impl std::fmt::Debug for LaunchHandle {
     }
 }
 
+/// 自动更新后旧受管进程正常退出、新版本 Codex 主进程已接管的终态 phase 标识（#3823）。
+pub const UPDATED_HANDOVER_PHASE: &str = "updated_handover";
+
+/// 受管 Codex 进程退出分类（#3823）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CodexExitKind {
+    /// 常规停止或无替代进程的退出。
+    Stopped,
+    /// 受管进程以退出码 0 正常退出，且检测到同族新版本/替代 Codex 主进程已接管运行。
+    UpdatedHandover,
+}
+
+/// 根据退出码与是否存在接替主进程，判定是否为自动更新交接（纯函数）。
+///
+/// 非零退出码一律按普通停止/异常退出处理，绝不误判为正常更新交接。
+pub fn classify_codex_exit(exit_code: Option<u32>, replacement_running: bool) -> CodexExitKind {
+    match (exit_code, replacement_running) {
+        (Some(0), true) => CodexExitKind::UpdatedHandover,
+        _ => CodexExitKind::Stopped,
+    }
+}
+
 impl LaunchHandle {
     pub async fn stop_isolated_api_quota_gate(&self) {
         if let Some(runtime) = &self.isolated_quota_gate {
@@ -373,7 +395,7 @@ impl LaunchHandle {
     pub async fn wait_for_codex_exit(&self) -> anyhow::Result<()> {
         let result = self
             .hooks
-            .wait_for_codex_exit(&self.launch, self.debug_port)
+            .wait_for_codex_exit_outcome(&self.launch, self.debug_port)
             .await;
         self.stop_isolated_api_quota_gate().await;
         self.stop_native_file_change_hints().await;
@@ -382,13 +404,20 @@ impl LaunchHandle {
         }
         self.hooks.stop_native_browser_compatibility().await;
         crate::extension_launch::run_scripts("after", &self.extension_launch_context, &self.extension_launches).await;
-        let (status, message) = match &result {
-            Ok(()) => (
+        let (status, phase, message) = match &result {
+            Ok(CodexExitKind::UpdatedHandover) => (
                 "stopped",
+                Some(UPDATED_HANDOVER_PHASE),
+                "Codex exited cleanly after updating to a new process; restart Codex from Codex++ to reattach enhancements.".to_string(),
+            ),
+            Ok(CodexExitKind::Stopped) => (
+                "stopped",
+                None,
                 "Codex target is no longer available; launcher stopped.".to_string(),
             ),
             Err(error) => (
                 "failed",
+                None,
                 format!("Codex process monitoring failed: {error:#}"),
             ),
         };
@@ -398,6 +427,7 @@ impl LaunchHandle {
                 "debug_port": self.debug_port,
                 "helper_port": self.helper_port,
                 "status": status,
+                "phase": phase,
                 "message": message,
             }),
         );
@@ -405,6 +435,7 @@ impl LaunchHandle {
             &self.status_store,
             self.status_started_at_ms,
             status,
+            phase,
             &message,
         ) {
             let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -412,7 +443,7 @@ impl LaunchHandle {
                 serde_json::json!({ "message": format!("{error:#}") }),
             );
         }
-        result
+        result.map(|_| ())
     }
 }
 
@@ -420,18 +451,20 @@ fn save_terminal_launch_status(
     store: &StatusStore,
     started_at_ms: u64,
     status: &str,
+    phase: Option<&str>,
     message: &str,
 ) -> anyhow::Result<()> {
     let Some(mut latest) = store.load_latest()? else {
         return Ok(());
     };
     // 重启过程中管理器可能已写入新请求；旧 launcher 不能把它覆盖成 stopped。
-    if latest.started_at_ms != started_at_ms {
+    // 同样，管理器已写入用户主动停止（user_stopped）的终态也不能被擦成无 phase。
+    if latest.started_at_ms != started_at_ms || latest.phase.as_deref() == Some("user_stopped") {
         return Ok(());
     }
     latest.status = status.to_string();
     latest.message = message.to_string();
-    latest.phase = None;
+    latest.phase = phase.map(str::to_string);
     latest.progress = Some(100);
     store.save_latest(&latest)
 }
@@ -589,6 +622,15 @@ pub trait LaunchHooks: Send + Sync {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()>;
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
+        self.wait_for_codex_exit(launch, debug_port)
+            .await
+            .map(|()| CodexExitKind::Stopped)
+    }
     async fn shutdown_helper(&self, helper_port: u16);
     async fn terminate_codex(&self, launch: &CodexLaunch);
 }
@@ -1663,53 +1705,83 @@ impl LaunchHooks for DefaultLaunchHooks {
                 #[cfg(windows)]
                 {
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    let blocking = existing_main_instances_blocking_debug_launch(
+                    if let Some(blocking) = existing_main_instances_blocking_debug_launch(
                         &executable,
                         debug_port,
                         &launch_extra_args,
                     )
-                    .await;
-                    if !blocking.is_empty() {
+                    .await
+                    {
                         let _ = crate::diagnostic_log::append_diagnostic_log(
                             "launcher.packaged_existing_main_instance_blocks_launch",
                             serde_json::json!({
                                 "app_user_model_id": app_user_model_id,
                                 "debug_port": debug_port,
-                                "process_ids": blocking,
+                                "process_ids": &blocking.process_ids,
+                                "reason": format!("{:?}", blocking.reason),
                                 "replace": instance.replace_blocking_main_instance,
                             }),
                         );
-                    }
-                    // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
-                    if !blocking.is_empty() && instance.replace_blocking_main_instance {
-                        stop_main_instances_blocking_debug_launch(
-                            &executable,
-                            debug_port,
-                            &launch_extra_args,
-                            blocking,
-                        )
-                        .await?;
-                    } else if !blocking.is_empty() {
-                        // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出。
-                        let executable_name = executable
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| "Codex".to_string());
-                        anyhow::bail!(
-                            crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                        // 「重启 Codex」：先请它们退出、再只结束主进程本身（不连树），等退出后走下面的正常激活。
+                        if instance.replace_blocking_main_instance {
+                            stop_main_instances_blocking_debug_launch(
+                                &executable,
                                 debug_port,
-                                &executable_name,
-                                &blocking,
+                                &launch_extra_args,
+                                blocking.process_ids,
                             )
-                        );
+                            .await?;
+                        } else {
+                            // 「启动 Codex」：不结束用户正在用的 Codex，只提示怎么退出或重启。
+                            let executable_name = executable
+                                .file_name()
+                                .map(|name| name.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| "Codex".to_string());
+                            let message = match blocking.reason {
+                                crate::packaged_launch::BlockingMainInstanceReason::MissingDebugPort => {
+                                    crate::packaged_launch::existing_main_instance_blocks_launch_message(
+                                        debug_port,
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                    )
+                                }
+                                crate::packaged_launch::BlockingMainInstanceReason::CompatArgsMismatch => {
+                                    crate::packaged_launch::existing_main_instance_compat_mismatch_message(
+                                        &executable_name,
+                                        &blocking.process_ids,
+                                        crate::packaged_launch::expected_compat_spki_arg(
+                                            &launch_extra_args,
+                                        )
+                                        .is_some(),
+                                    )
+                                }
+                            };
+                            anyhow::bail!(message);
+                        }
                     }
                 }
                 // 需要透传自定义启动环境变量（如 CODEX_APP_SERVER_FORCE_CLI=1，#3435）时，
                 // AUMID 激活无法携带环境变量，直接走包上下文 wrapper 以确保环境变量生效。
                 #[cfg(windows)]
                 if !launch_extra_env.is_empty() {
+                    if _settings.chatgpt_compat_enabled {
+                        let env_keys: Vec<&str> =
+                            launch_extra_env.iter().map(|(k, _)| *k).collect();
+                        let has_spki_arg = crate::packaged_launch::expected_compat_spki_arg(
+                            &launch_extra_args,
+                        )
+                        .is_some();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "launcher.chatgpt_compat_launch_attached",
+                            serde_json::json!({
+                                "env_keys": env_keys,
+                                "has_spki_arg": has_spki_arg,
+                                "launch_path": "windows_packaged_context",
+                            }),
+                        );
+                    }
                     let executable = crate::app_paths::build_codex_executable(app_dir);
-                    let discovered_pid = launch_packaged_main_in_package_context(
+                    let process = launch_packaged_main_in_package_context(
                         app_dir,
                         app_user_model_id,
                         debug_port,
@@ -1718,11 +1790,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                         true,
                     )
                     .await?;
-                    let process = discovered_pid.and_then(|pid| {
-                        crate::windows_integration::TrackedWindowsProcess::capture(pid, &executable)
-                            .ok()
-                            .flatten()
-                    });
+                    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
                     *self.packaged_executable.lock().await = Some(executable);
                     *self.packaged_activation_process.lock().await = process;
                     *self.packaged_launch_identity.lock().await = None;
@@ -1782,7 +1850,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                         "debug_port": debug_port,
                                     }),
                                 );
-                                let discovered_pid = launch_packaged_main_in_package_context(
+                                let process = launch_packaged_main_in_package_context(
                                     app_dir,
                                     app_user_model_id,
                                     debug_port,
@@ -1791,14 +1859,7 @@ impl LaunchHooks for DefaultLaunchHooks {
                                     false,
                                 )
                                 .await?;
-                                let process = discovered_pid.and_then(|pid| {
-                                    crate::windows_integration::TrackedWindowsProcess::capture(
-                                        pid,
-                                        &executable,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                });
+                                let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
                                 *self.packaged_executable.lock().await = Some(executable);
                                 *self.packaged_activation_process.lock().await = process;
                                 *self.packaged_launch_identity.lock().await = None;
@@ -2167,6 +2228,16 @@ impl LaunchHooks for DefaultLaunchHooks {
         launch: &CodexLaunch,
         debug_port: u16,
     ) -> anyhow::Result<()> {
+        self.wait_for_codex_exit_outcome(launch, debug_port)
+            .await
+            .map(|_| ())
+    }
+
+    async fn wait_for_codex_exit_outcome(
+        &self,
+        launch: &CodexLaunch,
+        debug_port: u16,
+    ) -> anyhow::Result<CodexExitKind> {
         match launch {
             CodexLaunch::Process { .. } => {
                 if let Some(mut child) = self.child.lock().await.take() {
@@ -2233,7 +2304,18 @@ impl LaunchHooks for DefaultLaunchHooks {
             }
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         }
-        Ok(())
+        #[cfg(target_os = "macos")]
+        {
+            let unattached_main_running = tokio::task::spawn_blocking(|| {
+                !crate::watcher::find_macos_codex_processes_without_debug_port().is_empty()
+            })
+            .await
+            .unwrap_or(false);
+            if unattached_main_running {
+                return Ok(CodexExitKind::UpdatedHandover);
+            }
+        }
+        Ok(CodexExitKind::Stopped)
     }
 
     async fn shutdown_helper(&self, helper_port: u16) {
@@ -2425,12 +2507,28 @@ async fn handle_helper_connection(
 }
 
 pub(crate) async fn handle_helper_connection_on(
+    stream: tokio::net::TcpStream,
+    remote_addr: Option<SocketAddr>,
+    listener: HelperListener,
+) -> anyhow::Result<()> {
+    // 所有路由的状态加起来很大。把连接分派独立装箱，避免每层 spawn、select、跨线程
+    // 调度时都在调用栈上移动整份请求状态（#3362）。正文继续按入站上限单独管理。
+    Box::pin(dispatch_helper_connection(stream, remote_addr, listener)).await
+}
+
+async fn dispatch_helper_connection(
     mut stream: tokio::net::TcpStream,
     remote_addr: Option<SocketAddr>,
     listener: HelperListener,
 ) -> anyhow::Result<()> {
     let request = match read_http_request(&mut stream).await {
         Ok(request) => request,
+        // 读到请求头后发现提交余量不足，或接收缓冲分配失败：统一回 503 local_memory_pressure，
+        // 带上标记头，本机双跳的第一跳不会在同一进程里重发（#3362）。
+        Err(error) if error.is_memory_pressure() => {
+            proxy_memory::write_pressure_response(&mut stream).await?;
+            return Ok(());
+        }
         Err(error) => {
             let body = serde_json::to_vec(&serde_json::json!({
                 "status": "failed",
@@ -2462,6 +2560,18 @@ pub(crate) async fn handle_helper_connection_on(
         header_value_from_headers(&request_headers, "x-opencode-session");
     let request_content_type = header_value_from_headers(&request_headers, "content-type");
     let request_content_encoding = header_value_from_headers(&request_headers, "content-encoding");
+    // Skydive 仅接受本机专用令牌。SDP、请求行里的查询串及会话标识均不进通用日志。
+    if crate::gateway::skydive::is_path(path) {
+        return crate::gateway::skydive::handle(
+            &mut stream,
+            listener == HelperListener::Loopback,
+            method,
+            raw_path,
+            &request_headers,
+            &request.body,
+        )
+        .await;
+    }
     let remote_addr_text = remote_addr.map(|addr| addr.to_string());
 
     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -2561,15 +2671,16 @@ pub(crate) async fn handle_helper_connection_on(
                 passthrough,
                 crate::extension_gateway::EXTENSIONS_ALREADY_APPLIED.scope(
                     applied,
-                    crate::gateway::server::handle(
+                    Box::pin(crate::gateway::server::handle(
                         &mut stream,
                         method,
                         raw_path,
                         &request_headers,
-                        &request.body,
-                        request.read_ahead.clone(),
+                        // 正文整份移交给网关，不再借用：否则这份原文会在整个流式响应期间一直活着（#3362）。
+                        request.body,
+                        request.read_ahead,
                         remote_addr_text,
-                    ),
+                    )),
                 ),
             )
             .await;
@@ -2652,11 +2763,23 @@ pub(crate) async fn handle_helper_connection_on(
         return Ok(());
     }
     if crate::protocol_proxy::is_responses_proxy_path(path) && method == "POST" {
-        let request_body = match decode_protocol_proxy_request_body(
-            &request.body,
+        let request_body = match decode_proxy_body_limited(
+            request.body,
             request_content_encoding.as_deref(),
+            configured_http_body_bytes(),
         ) {
             Ok(body) => body,
+            Err(error) if error.is::<proxy_memory::MemoryPressure>() => {
+                proxy_memory::write_pressure_response(&mut stream).await?;
+                log_helper_response(
+                    "helper.protocol_proxy_decode_memory_pressure",
+                    method,
+                    path,
+                    "503 Service Unavailable",
+                    remote_addr_text,
+                );
+                return Ok(());
+            }
             Err(error) => {
                 let body = serde_json::to_vec(&serde_json::json!({
                     "status": "failed",
@@ -2742,35 +2865,11 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.backend_status_ok",
         )
     } else if path == "/proxy-status" && matches!(method, "GET" | "POST" | "OPTIONS") {
-        let mut active = crate::request_log::running_requests();
-        active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
-        let requests = active
-            .into_iter()
-            .map(|entry| {
-                serde_json::json!({
-                    "id": entry.id,
-                    "model": entry.model,
-                    "threadId": entry.thread_id,
-                    "relayName": entry.relay_name,
-                    "startedAtMs": entry.started_at_ms,
-                    "attempts": entry.attempts,
-                    "autoRetries": entry.auto_retries,
-                    "retryReasons": entry.retry_reasons,
-                    "phase": entry.phase,
-                    "firstTokenMs": entry.first_token_ms,
-                    "estimatedOutputTokens": entry.estimated_output_tokens,
-                    "attemptDetails": entry.attempt_details,
-                })
-            })
-            .collect::<Vec<_>>();
         (
             "200 OK".to_string(),
-            serde_json::to_vec(&serde_json::json!({
-                "status": "ok",
-                "requests": requests
-            }))?,
+            serde_json::to_vec(&crate::request_log::proxy_status_snapshot())?,
             "application/json; charset=utf-8".to_string(),
-            "helper.proxy_status_ok",
+            "",
         )
     } else if path == "/diagnostics/log" && matches!(method, "POST" | "OPTIONS") {
         if method == "POST" {
@@ -2820,15 +2919,17 @@ pub(crate) async fn handle_helper_connection_on(
             "helper.unknown_path",
         )
     };
-    let _ = crate::diagnostic_log::append_diagnostic_log(
-        log_event,
-        serde_json::json!({
-            "method": method,
-            "path": path,
-            "status": status,
-            "remote_addr": remote_addr_text
-        }),
-    );
+    if !log_event.is_empty() {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            log_event,
+            serde_json::json!({
+                "method": method,
+                "path": path,
+                "status": status,
+                "remote_addr": remote_addr_text
+            }),
+        );
+    }
     let response = if method == "OPTIONS" {
         format!(
             "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -2851,19 +2952,83 @@ pub(crate) fn decode_protocol_proxy_request_body(
     body: &[u8],
     content_encoding: Option<&str>,
 ) -> anyhow::Result<String> {
-    let encoding = content_encoding.unwrap_or_default().trim();
-    let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
-        body.to_vec()
-    } else if encoding.eq_ignore_ascii_case("zstd") {
-        let decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body))?;
-        let max_body_bytes = configured_http_body_bytes();
-        let mut limited = decoder.take((max_body_bytes + 1) as u64);
-        let mut decoded = Vec::new();
-        limited.read_to_end(&mut decoded)?;
-        if decoded.len() > max_body_bytes {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+/// 同 [`decode_protocol_proxy_request_body`]，但接管正文：未压缩时直接把缓冲移交给 String，不再复制一份。
+/// 分配失败时返回 [`proxy_memory::MemoryPressure`]（调用方回 503）。
+pub(crate) fn decode_protocol_proxy_request_body_owned(
+    body: Vec<u8>,
+    content_encoding: Option<&str>,
+) -> anyhow::Result<String> {
+    decode_proxy_body_limited(body, content_encoding, configured_http_body_bytes())
+}
+
+/// zstd 解码允许的最大窗口（2^23 = 8 MiB）。正常客户端的压缩级别用不到更大的窗口；
+/// 帧头声明超大窗口的「压缩炸弹」在分配之前就被拒绝。
+const ZSTD_WINDOW_LOG_MAX: u32 = 23;
+/// 解码时每次从解压器读取的块大小。
+const ZSTD_READ_CHUNK: usize = 64 * 1024;
+/// 解码缓冲每次至少增长这么多；之后按当前长度的一半增长，且不超过上限。
+const ZSTD_GROW_MIN: usize = 1024 * 1024;
+
+fn decode_memory_pressure() -> anyhow::Error {
+    anyhow::Error::new(proxy_memory::MemoryPressure)
+}
+
+/// zstd 自己的分配失败（创建解压上下文、窗口缓冲）映射成内存压力；
+/// 「帧需要过多内存」属于窗口超限，是请求本身的问题，照旧按 400 处理。
+fn zstd_io_error(error: std::io::Error) -> anyhow::Error {
+    if error.kind() == std::io::ErrorKind::OutOfMemory
+        || error.to_string().to_ascii_lowercase().contains("allocation")
+    {
+        decode_memory_pressure()
+    } else {
+        error.into()
+    }
+}
+
+fn decode_zstd_limited(body: &[u8], max_body_bytes: usize) -> anyhow::Result<Vec<u8>> {
+    let mut decoder = zstd::stream::read::Decoder::new(std::io::Cursor::new(body)).map_err(zstd_io_error)?;
+    decoder.window_log_max(ZSTD_WINDOW_LOG_MAX).map_err(zstd_io_error)?;
+    let mut chunk = vec![0_u8; ZSTD_READ_CHUNK];
+    let mut decoded: Vec<u8> = Vec::new();
+    loop {
+        let read = match decoder.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(zstd_io_error(error)),
+        };
+        if decoded.len().saturating_add(read) > max_body_bytes {
             anyhow::bail!("解压后的请求体超过大小限制");
         }
-        decoded
+        // 不用 read_to_end 的翻倍增长：按 1.5 倍、封顶到上限地可失败扩容，
+        // 分配失败时回 503，而不是让进程在堆分配里中止。
+        if decoded.capacity() - decoded.len() < read {
+            let grow = (decoded.len() / 2)
+                .max(ZSTD_GROW_MIN)
+                .max(read)
+                .min(max_body_bytes - decoded.len());
+            decoded.try_reserve_exact(grow).map_err(|_| decode_memory_pressure())?;
+        }
+        decoded.extend_from_slice(&chunk[..read]);
+    }
+    Ok(decoded)
+}
+
+fn decode_proxy_body_limited<'a>(
+    body: impl Into<std::borrow::Cow<'a, [u8]>>,
+    content_encoding: Option<&str>,
+    max_body_bytes: usize,
+) -> anyhow::Result<String> {
+    let body = body.into();
+    let encoding = content_encoding.unwrap_or_default().trim();
+    let decoded = if encoding.is_empty() || encoding.eq_ignore_ascii_case("identity") {
+        // 常驻 helper 已拥有正文，直接移交给 String。借用正文的网关调用仍可保留原文。
+        body.into_owned()
+    } else if encoding.eq_ignore_ascii_case("zstd") {
+        decode_zstd_limited(body.as_ref(), max_body_bytes)?
     } else {
         anyhow::bail!("不支持的 Content-Encoding：{encoding}");
     };
@@ -2907,7 +3072,7 @@ fn dream_skin_image_response() -> (String, Vec<u8>, String, &'static str) {
         let (content_type, image) = crate::assets::dream_skin_default_image();
         return (
             "200 OK".to_string(),
-            image.to_vec(),
+            image,
             content_type.to_string(),
             "helper.dream_skin_default_image_ok",
         );
@@ -3130,6 +3295,7 @@ impl ProxyRequestLog {
             entry: crate::request_log::RequestLogEntry {
                 route: None,
                 purpose: request.and_then(crate::request_log::request_purpose),
+                locally_rejected: false,
                 context_summary: None,
                 id: crate::request_log::RequestLogEntry::new_id(started_at_ms),
                 timestamp_ms: started_at_ms,
@@ -3162,6 +3328,10 @@ impl ProxyRequestLog {
                 final_response_evidence: None,
                 final_response_id: None,
                 agent: None,
+                request_body_bytes: None,
+                inline_image_count: None,
+                inline_image_bytes: None,
+                payload_shrunk: None,
             },
             written: false,
             silent,
@@ -3200,6 +3370,7 @@ impl ProxyRequestLog {
         self.entry.retry_reasons = trace.retry_reasons.clone();
         self.entry.attempt_details = trace.attempt_details.clone();
         self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+        self.entry.apply_payload_stats(trace);
         if let Some(first_output_at_ms) = trace.first_output_at_ms {
             self.entry.first_token_ms =
                 Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3237,6 +3408,7 @@ impl ProxyRequestLog {
             self.entry.retry_reasons = trace.retry_reasons.clone();
             self.entry.attempt_details = trace.attempt_details.clone();
             self.entry.upstream_started_at_ms = trace.attempt_started_at_ms;
+            self.entry.apply_payload_stats(trace);
             if let Some(first_output_at_ms) = trace.first_output_at_ms {
                 self.entry.first_token_ms =
                     Some(first_output_at_ms.saturating_sub(self.entry.started_at_ms));
@@ -3365,9 +3537,28 @@ pub(crate) enum ProxyOpener {
     Gateway(crate::tools::ToolId),
 }
 
+pub(crate) const LARGE_REQUEST_BYTES: usize = 512 * 1024;
+// 各平台都编译：非 Windows 取不到提交额度，预留只计数、不拦截。网关入口也用它做预留（#3362）。
+pub(crate) mod proxy_memory;
 mod proxy_stream;
+pub(crate) mod ssh_relay;
 mod web_search_stream;
 pub(crate) use proxy_stream::forward_upstream_stream;
+
+fn protocol_proxy_memory_route(
+    opener: &ProxyOpener,
+    hops_through_gateway: bool,
+) -> Option<proxy_memory::Route> {
+    // 本机双跳（Codex 直连代理 → 同进程 /gw/codex/v1/responses）的第一跳不额外预留，
+    // 由第二跳按 Route::Gateway 统一预留一次，避免单笔请求在同进程内被重复计成 6x + 10x。
+    if hops_through_gateway {
+        None
+    } else if matches!(opener, ProxyOpener::Gateway(_)) {
+        Some(proxy_memory::Route::Gateway)
+    } else {
+        Some(proxy_memory::Route::Direct)
+    }
+}
 
 pub(crate) async fn handle_protocol_proxy_connection(
     stream: &mut tokio::net::TcpStream,
@@ -3382,6 +3573,19 @@ pub(crate) async fn handle_protocol_proxy_connection(
 ) -> anyhow::Result<()> {
     let hops_through_gateway =
         matches!(opener, ProxyOpener::Legacy) && crate::gateway::apply::codex_hops_through_gateway();
+    // 在解析、复制和发送上游之前判断。内存紧张时也不格式化整个请求或错误上下文。
+    // 预留持有到这个函数返回（响应转发完、出错或客户端断开），期间计入进程级在途预留。
+    let _memory = match protocol_proxy_memory_route(&opener, hops_through_gateway) {
+        Some(memory_route) => {
+            let Some(reservation) =
+                proxy_memory::reserve_or_respond(stream, request_body.len(), memory_route).await?
+            else {
+                return Ok(());
+            };
+            reservation
+        }
+        None => proxy_memory::MemoryReservation::none(),
+    };
     // 装箱：合并后的代理 future 很大，debug 构建下内联会把 helper task 栈撑爆。
     let future = Box::pin(handle_protocol_proxy_connection_inner(
         stream, request_body, request_user_agent, request_beta_features, session_headers,
@@ -3413,7 +3617,7 @@ async fn handle_protocol_proxy_connection_inner(
     if matches!(opener, ProxyOpener::Legacy) && !hops_through_gateway {
         session_headers.client_identity = &[];
     }
-    let request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
+    let mut request_json = serde_json::from_str::<serde_json::Value>(request_body).ok();
     let request_thread_id = session_headers
         .thread_id
         .or(session_headers.session_id)
@@ -3428,6 +3632,9 @@ async fn handle_protocol_proxy_connection_inner(
         request_thread_id,
         quiet,
     );
+    if request_body.len() >= LARGE_REQUEST_BYTES && let Some(context) = &mut request_json {
+        crate::protocol_proxy::trim_response_context(context);
+    }
     let live_request_id = request_log.entry.id.clone();
     // 经网关的非 Codex 客户端（Grok 等）不认识 ChatGPT 订阅后端的私有事件。
     let foreign_client =
@@ -3473,11 +3680,38 @@ async fn handle_protocol_proxy_connection_inner(
                 let vlm_failure = error.downcast_ref::<crate::vision::VlmPreprocessError>();
                 let local_limited = error.downcast_ref::<crate::gateway::pipeline::LocalRateLimited>();
                 let retired_model = error.downcast_ref::<crate::gateway::server::RetiredCodexModel>();
+                if let Some(mem_err) = error.downcast_ref::<crate::protocol_proxy::LocalMemoryPressure>() {
+                    request_log.entry.locally_rejected = true;
+                    let error_chain = mem_err.to_string();
+                    let body = serde_json::to_vec(&serde_json::json!({
+                        "error": {
+                            "message": error_chain.clone(),
+                            "type": "server_error",
+                            "code": crate::protocol_proxy::LOCAL_MEMORY_PRESSURE_CODE,
+                        }
+                    }))?;
+                    crate::launcher::proxy_memory::write_pressure_response_with_body(
+                        stream,
+                        "application/json; charset=utf-8",
+                        &body,
+                    )
+                    .await?;
+                    log_helper_proxy_failure(
+                        "helper.protocol_proxy_memory_pressure",
+                        method,
+                        path,
+                        &error_chain,
+                        remote_addr_text,
+                    );
+                    request_log.record_error("503 Service Unavailable", error_chain);
+                    return Ok(());
+                }
                 let status = if unsupported.is_some() || search_unsupported.is_some() || file_unsupported.is_some()
                     || retired_model.is_some()
                     || matches!(vlm_failure, Some(crate::vision::VlmPreprocessError::MissingConfiguration)) {
                     "400 Bad Request"
                 } else if local_limited.is_some() {
+                    request_log.entry.locally_rejected = true;
                     // 网关本地限速排队超时：按限流回给客户端，不当成上游故障。
                     "429 Too Many Requests"
                 } else {
@@ -3517,6 +3751,10 @@ async fn handle_protocol_proxy_connection_inner(
         let status = upstream.status();
         let upstream_content_type = upstream.content_type.clone();
         let upstream_body = upstream.read_body().await?;
+        // 与成功分支一致：请求检查器也要能看到上游的错误原文（413 等）。
+        if crate::gateway::capture::is_enabled() {
+            crate::gateway::capture::set_upstream_response(&live_request_id, upstream.status_code, &upstream_body);
+        }
         request_log.record_usage_json(&upstream_body);
         let mut error = crate::protocol_proxy::responses_error_from_upstream(
             upstream.status_code,
@@ -3533,6 +3771,12 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
             ),
         );
+        // 413 附带请求体大小、图片统计与可操作的缩小建议（#3879），保留原 code 与 type。
+        if upstream.status_code == 413 {
+            if let Some(trace) = upstream.request_trace.as_ref() {
+                crate::protocol_proxy::annotate_payload_too_large(&mut error, trace);
+            }
+        }
         // 网关池里有好几家：Agent 看到的错误补上是哪一家、哪个模型、什么状态码（#2741）。
         if matches!(opener, ProxyOpener::Gateway(_)) {
             crate::protocol_proxy::annotate_gateway_upstream_error(
@@ -3692,8 +3936,13 @@ async fn handle_protocol_proxy_connection_inner(
             let mut converter =
                 crate::responses_exec_sse::ExecSseAdapter::for_adaptation(upstream.tool_adaptation());
             // exec 兼容链路不经过 ResponsesSseTransformer，阶段标记要在它的输出上单独补（#2761）。
-            let mut phase = (crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client)
-                .then(crate::protocol_proxy::ResponsesSseTransformer::phase_fill_only);
+            let fill = crate::protocol_proxy::message_phase_fill_enabled() && !foreign_client;
+            let deepseek = crate::protocol_proxy::inline_reasoning::is_deepseek(
+                request_json.as_ref().and_then(|v| v.get("model")),
+            );
+            let mut phase = (fill || deepseek).then(|| {
+                crate::protocol_proxy::ResponsesSseTransformer::for_adapted_stream(request_json.as_ref(), fill)
+            });
             let mut bytes_stream = upstream.take_response()?.bytes_stream();
             let idle_timeout = upstream_stream_idle_timeout();
             let mut stream_error = None;
@@ -3854,6 +4103,7 @@ async fn handle_protocol_proxy_connection_inner(
                 &upstream_body,
                 &upstream.tool_adaptation(),
             );
+            let body = crate::protocol_proxy::inline_reasoning::normalize_bytes(body);
             write_http_response_with_usage(stream, "200 OK", "application/json; charset=utf-8", &body, usage_headers).await?;
             if let Some(outcome) = upstream.exec_outcome.as_mut() {
                 outcome.finish(valid);
@@ -3861,7 +4111,7 @@ async fn handle_protocol_proxy_connection_inner(
             stream.shutdown().await?;
             return Ok(());
         } else {
-            upstream_body
+            crate::protocol_proxy::inline_reasoning::normalize_bytes(upstream_body)
         };
         request_log.record_usage_json(&body);
         let final_usage = serde_json::from_slice::<Value>(&body).ok()
@@ -3933,13 +4183,15 @@ pub(crate) fn non_stream_body_to_responses(
 ) -> anyhow::Result<(Value, Option<crate::request_log::RequestUsage>)> {
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
         // ChatGPT 订阅后端只回流式结果：客户端要非流式时，从 response.completed 里取完整响应。
-        if let Ok(upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
+        if let Ok(mut upstream_json) = serde_json::from_slice::<serde_json::Value>(upstream_body) {
+            crate::protocol_proxy::inline_reasoning::normalize(&mut upstream_json);
             let usage = upstream_json.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((upstream_json, usage));
         }
-        if let Some(response) =
+        if let Some(mut response) =
             crate::gateway::chatgpt_backend::responses_json_from_sse(upstream_body)
         {
+            crate::protocol_proxy::inline_reasoning::normalize(&mut response);
             let usage = response.get("usage").and_then(crate::request_log::usage_from_usage_value);
             return Ok((response, usage));
         }
@@ -5725,6 +5977,16 @@ async fn handle_chat_completions_proxy_connection(
     path: &str,
     remote_addr_text: Option<String>,
 ) -> anyhow::Result<()> {
+    // 与 Responses 直连同一套大请求保护：预留持有到响应转发结束（#3362）。
+    let Some(_memory) = proxy_memory::reserve_or_respond(
+        stream,
+        request_body.len(),
+        proxy_memory::Route::Direct,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
     let mut upstream = match crate::protocol_proxy::open_chat_completions_proxy_request(
         request_body,
         request_user_agent,
@@ -5815,7 +6077,10 @@ pub(crate) fn codex_reported_usage_policy(opener: &ProxyOpener, client_identity:
     !matches!(opener, ProxyOpener::Gateway(agent) if *agent != crate::tools::ToolId::Codex)
         && client_identity.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("originator")
-                && matches!(value.as_str(), "Codex Desktop" | "codex_cli_rs" | "codex_exec")
+                && matches!(
+                    value.as_str(),
+                    "Codex Desktop" | "codex_work_desktop" | "codex_cli_rs" | "codex_exec"
+                )
         })
         && crate::builtin_takeover::load_effective_settings().is_ok_and(|settings| {
             settings.enhancements_enabled && settings.codex_app_reported_usage_compaction
@@ -6076,6 +6341,30 @@ pub(crate) async fn forward_protocol_proxy_stream_for_client<S: SseSink>(
     Ok((failure, log.entry.usage.take(), detail, first_output_at_ms))
 }
 
+// 只约束已经交付明确终态之后的传输收尾，不影响模型思考或生成期间的空闲时限。
+const STREAM_TERMINAL_GRACE: std::time::Duration = std::time::Duration::from_millis(250);
+
+// 无独立消息边界的 HTTP/1 流由 [DONE] 结束；分块、定长或 HTTP/2 还有独立的
+// 传输完成信号。短暂核验尾部，只决定是否登记回执，不追发失败或重试已交付的内容。
+fn needs_chat_body_end(response: &reqwest::Response) -> bool {
+    response.headers().contains_key(reqwest::header::TRANSFER_ENCODING)
+        || response.headers().contains_key(reqwest::header::CONTENT_LENGTH)
+        || !matches!(response.version(), reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11)
+}
+
+async fn chat_body_end_verified<T: AsRef<[u8]>>(
+    chunks: &mut (impl futures_util::Stream<Item = Result<T, reqwest::Error>> + Unpin),
+) -> bool {
+    tokio::time::timeout(STREAM_TERMINAL_GRACE, async {
+        while let Some(chunk) = chunks.next().await {
+            if !chunk.is_ok_and(|bytes| bytes.as_ref().iter().all(u8::is_ascii_whitespace)) {
+                return false;
+            }
+        }
+        true
+    }).await.unwrap_or(false)
+}
+
 // 先登记已观察到的计量与失败；下游断开不能抹去上游的真实结果。
 async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
     stream: &mut S,
@@ -6095,6 +6384,7 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
 )> {
     *final_response_usage = None;
     let idle_timeout = upstream_stream_idle_timeout();
+    let check_body_end = needs_chat_body_end(&response);
     let mut chunks = response.bytes_stream();
     let mut first_output_at_ms = None;
     if wire_api == crate::protocol_proxy::UpstreamWireApi::Responses {
@@ -6121,7 +6411,25 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
             }
             stream.send(&out).await?;
         }
-        while let Some(next) = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id).await {
+        // 预读前缀也可能已经包含完成帧。部分中转在 response.completed 后仍发心跳或不关流，
+        // 不应一直占住会话。短暂接收尾部的失败和 HTTP 结束信号，心跳不能重置这个截止点。
+        let mut terminal_deadline = None;
+        loop {
+            let read = next_upstream_chunk_cancellable(&mut chunks, idle_timeout, live_request_id);
+            let next = if transformer.has_completed() {
+                let deadline = *terminal_deadline.get_or_insert_with(|| tokio::time::Instant::now() + STREAM_TERMINAL_GRACE);
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok((None, None, first_output_at_ms));
+                }
+                let Ok(chunk) = tokio::time::timeout_at(deadline, read).await else {
+                    // 已传出完成事件，不追加失败、不重发。缺少传输结束证据，保留用量但不登记回执。
+                    return Ok((None, None, first_output_at_ms));
+                };
+                chunk
+            } else {
+                read.await
+            };
+            let Some(next) = next else { break };
             match next {
                 Ok(bytes) => {
                     observe_protocol_proxy_output(
@@ -6159,7 +6467,10 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 }
             }
         }
-        let pending = transformer.flush_pending();
+        let pending = transformer.flush_eof();
+        if let Some(usage) = transformer.take_usage() {
+            request_log.entry.usage = Some(usage);
+        }
         let detail = transformer.take_failure_detail();
         let terminal = transformer.final_response_usage();
         let failure = transformer.finish();
@@ -6322,6 +6633,13 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                         first_output_at_ms,
                     ));
                 }
+                if converter.saw_done() {
+                    if check_body_end && !chat_body_end_verified(&mut chunks).await {
+                        record_chat_converter_usage(thread_id, &converter);
+                        return Ok((None, None, first_output_at_ms));
+                    }
+                    break;
+                }
             }
             Err(reason) => {
                 let failed = converter.fail(
@@ -6337,6 +6655,18 @@ async fn forward_protocol_proxy_stream_for_client_with_live_request<S: SseSink>(
                 ));
             }
         }
+    }
+    // 正常 EOF 可能紧跟在最后一个 data 行后，先接收真实终态、用量或错误。
+    let last = converter.flush_eof();
+    request_log.entry.usage = converter.request_usage();
+    if converter.has_failed() {
+        let reason = "上游返回了流式错误事件";
+        request_log.record_stream(Some(reason), None, None);
+        stream.send(&last).await?;
+        return Ok((Some(reason.to_string()), None, first_output_at_ms));
+    }
+    if !last.is_empty() {
+        stream.send(&last).await?;
     }
     // EOF 不是 Chat 协议的完成事件；已发出的文本和工具增量不能自动重放。
     if !converter.has_terminal_event() {
@@ -6516,7 +6846,7 @@ fn resolve_http_body_bytes(env_value: Option<&str>, setting_bytes: usize) -> usi
         .unwrap_or_else(|| normalize_http_body_bytes(setting_bytes))
 }
 
-fn configured_http_body_bytes() -> usize {
+pub(crate) fn configured_http_body_bytes() -> usize {
     let stored = CONFIGURED_HTTP_BODY_BYTES.load(std::sync::atomic::Ordering::Relaxed);
     let setting_bytes = if stored == 0 {
         DEFAULT_HTTP_BODY_BYTES
@@ -6583,6 +6913,19 @@ impl HttpRequestReadError {
     fn status(&self) -> &'static str {
         self.status
     }
+
+    /// 读到请求头后提交余量不足，正文还没开始接收（#3362）。
+    fn memory_pressure() -> Self {
+        Self {
+            status: "503 Service Unavailable",
+            message: proxy_memory::PRESSURE_MESSAGE.to_string(),
+        }
+    }
+
+    /// 503 只用于本机内存压力（提交余量不足或接收缓冲分配失败），调用方据此回 local_memory_pressure。
+    fn is_memory_pressure(&self) -> bool {
+        self.status.starts_with("503")
+    }
 }
 
 impl std::fmt::Display for HttpRequestReadError {
@@ -6607,12 +6950,6 @@ enum HttpBodyFraming {
 }
 
 #[derive(Debug)]
-enum ChunkedBody {
-    Incomplete,
-    Complete(Vec<u8>),
-}
-
-#[derive(Debug)]
 enum ChunkedBodyScan {
     Incomplete,
     Complete,
@@ -6626,13 +6963,11 @@ struct ChunkedScanState {
 }
 
 impl ChunkedScanState {
-    fn advance(&mut self, encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-        self.advance_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-    }
-
+    // position 指向下一个未解析块，前 decoded_len 个字节始终为已校验的正文。
+    // 只在收到整块及其 CRLF 后移动数据。下一次读到的字节仍追加在原缓冲末尾。
     fn advance_with_limit(
         &mut self,
-        encoded: &[u8],
+        encoded: &mut [u8],
         max_body_bytes: usize,
     ) -> Result<ChunkedBodyScan, HttpRequestReadError> {
         if self.complete {
@@ -6693,12 +7028,13 @@ impl ChunkedScanState {
             let chunk_end = data_start
                 .checked_add(chunk_size)
                 .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-            if encoded.len() < chunk_end + 2 {
+            if encoded.len().saturating_sub(chunk_end) < 2 {
                 return Ok(ChunkedBodyScan::Incomplete);
             }
             if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
                 return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
             }
+            encoded.copy_within(data_start..chunk_end, self.decoded_len);
             self.decoded_len = next_decoded_len;
             self.position = chunk_end + 2;
         }
@@ -6727,6 +7063,21 @@ async fn read_http_request_with_limits(
         if read == 0 {
             break;
         }
+        if read > buffer.capacity() - buffer.len() {
+            // 只为已经抵达的分块增长，不依据未兑现的 Content-Length 一次性分配。
+            // 接近正文末尾时按真实剩余量封顶，避免多几字节就把整个缓冲翻倍。
+            let reserve = match (&framing, header_end) {
+                (HttpBodyFraming::ContentLength(length), Some(end)) => {
+                    let remaining = length.saturating_sub(buffer.len() - (end + 4));
+                    buffer.try_reserve_exact(remaining.min(buffer.capacity()).max(read))
+                }
+                _ => buffer.try_reserve(read),
+            };
+            reserve.map_err(|_| HttpRequestReadError {
+                status: "503 Service Unavailable",
+                message: "内存不足，无法接收本次请求体".into(),
+            })?;
+        }
         buffer.extend_from_slice(&chunk[..read]);
         if header_end.is_none() {
             header_end = find_header_end(&buffer);
@@ -6742,12 +7093,38 @@ async fn read_http_request_with_limits(
                     break;
                 }
                 framing = http_body_framing(&buffer[..end])?;
+                // 声明的大正文先查提交余量，再开始接收（也在回 100 Continue 之前）：
+                // 余量不够就不为正文分配接收缓冲，直接回 503（#3362）。超限的照旧走 413。
+                if let HttpBodyFraming::ContentLength(declared) = framing
+                    && declared >= LARGE_REQUEST_BYTES
+                    && declared <= limits.decoded
+                    && proxy_memory::admit_declared_body(declared).await.is_err()
+                {
+                    return Err(HttpRequestReadError::memory_pressure());
+                }
+                // 部分客户端在长上下文请求上会等 100 才上传正文。先验证分帧和长度，
+                // 避免双方互等；已发送正文、升级请求和超限请求均不回临时响应。
+                if buffer.len() == end + 4
+                    && match framing {
+                        HttpBodyFraming::ContentLength(n) => n > 0 && n <= limits.decoded,
+                        HttpBodyFraming::Chunked => true,
+                        HttpBodyFraming::Empty => false,
+                    }
+                {
+                    let head = String::from_utf8_lossy(&buffer[..end]);
+                    if head.lines().next().is_some_and(|line| line.ends_with(" HTTP/1.1"))
+                        && header_value_from_headers(&head, "expect")
+                            .is_some_and(|value| value.eq_ignore_ascii_case("100-continue"))
+                    {
+                        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    }
+                }
             } else if buffer.len() > MAX_HTTP_HEADER_BYTES {
                 return Err(HttpRequestReadError::bad_request("HTTP 请求头过大"));
             }
         }
         if let Some(end) = header_end {
-            let body = &buffer[end + 4..];
+            let body = &mut buffer[end + 4..];
             if body.len() > limits.encoded {
                 return Err(HttpRequestReadError::payload_too_large_with_limit(limits.decoded));
             }
@@ -6772,27 +7149,24 @@ async fn read_http_request_with_limits(
     let header_end =
         header_end.ok_or_else(|| HttpRequestReadError::bad_request("HTTP 请求头不完整"))?;
     let headers = buffer[..header_end].to_vec();
-    let encoded_body = &buffer[header_end + 4..];
-    let body = match framing {
-        HttpBodyFraming::Empty => Vec::new(),
-        HttpBodyFraming::ContentLength(content_length) => {
-            content_length_body_with_limit(encoded_body, content_length, limits.decoded)?
-        }
-        HttpBodyFraming::Chunked => match decode_chunked_body_with_limit(encoded_body, limits.decoded)? {
-            ChunkedBody::Complete(body) => body,
-            ChunkedBody::Incomplete => {
-                return Err(HttpRequestReadError::bad_request(
-                    "chunked HTTP 请求体不完整",
-                ));
-            }
-        },
-    };
+    let body_start = header_end + 4;
     let read_ahead = if local_dictation_upgrade {
-        encoded_body.to_vec()
+        buffer[body_start..].to_vec()
     } else {
         Vec::new()
     };
-
+    let body = match framing {
+        HttpBodyFraming::Empty => Vec::new(),
+        HttpBodyFraming::ContentLength(content_length) => {
+            content_length_body_with_limit(buffer, body_start, content_length, limits.decoded)?
+        }
+        HttpBodyFraming::Chunked => {
+            if !chunked_scan.complete {
+                return Err(HttpRequestReadError::bad_request("chunked HTTP 请求体不完整"));
+            }
+            content_length_body_with_limit(buffer, body_start, chunked_scan.decoded_len, limits.decoded)?
+        }
+    };
     Ok(HttpRequest {
         headers,
         body,
@@ -6874,98 +7248,26 @@ fn http_body_framing(headers: &[u8]) -> Result<HttpBodyFraming, HttpRequestReadE
     }
 }
 
-fn content_length_body(
-    encoded: &[u8],
-    content_length: usize,
-) -> Result<Vec<u8>, HttpRequestReadError> {
-    content_length_body_with_limit(encoded, content_length, DEFAULT_HTTP_BODY_BYTES)
-}
-
 fn content_length_body_with_limit(
-    encoded: &[u8],
+    mut buffer: Vec<u8>,
+    body_start: usize,
     content_length: usize,
     max_body_bytes: usize,
 ) -> Result<Vec<u8>, HttpRequestReadError> {
     if content_length > max_body_bytes {
         return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
     }
-    if encoded.len() < content_length {
+    let Some(end) = body_start.checked_add(content_length).filter(|&end| end <= buffer.len()) else {
         return Err(HttpRequestReadError::bad_request("HTTP 请求体不完整"));
-    }
-    Ok(encoded[..content_length].to_vec())
-}
-
-fn decode_chunked_body(encoded: &[u8]) -> Result<ChunkedBody, HttpRequestReadError> {
-    decode_chunked_body_with_limit(encoded, DEFAULT_HTTP_BODY_BYTES)
-}
-
-fn decode_chunked_body_with_limit(
-    encoded: &[u8],
-    max_body_bytes: usize,
-) -> Result<ChunkedBody, HttpRequestReadError> {
-    let mut decoded = Vec::new();
-    let mut position = 0;
-    loop {
-        let Some(line_end_offset) = encoded[position..]
-            .windows(2)
-            .position(|window| window == b"\r\n")
-        else {
-            if encoded.len().saturating_sub(position) > MAX_HTTP_HEADER_BYTES {
-                return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-            }
-            return Ok(ChunkedBody::Incomplete);
-        };
-        if line_end_offset > MAX_HTTP_HEADER_BYTES {
-            return Err(HttpRequestReadError::bad_request("chunk size 行过大"));
-        }
-        let line_end = position + line_end_offset;
-        let size_text = std::str::from_utf8(&encoded[position..line_end])
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 不是有效 ASCII"))?;
-        let size_token = size_text.split(';').next().unwrap_or_default().trim();
-        let chunk_size = usize::from_str_radix(size_token, 16)
-            .map_err(|_| HttpRequestReadError::bad_request("chunk size 无效"))?;
-        position = line_end + 2;
-
-        if chunk_size == 0 {
-            loop {
-                let Some(trailer_end_offset) = encoded[position..]
-                    .windows(2)
-                    .position(|window| window == b"\r\n")
-                else {
-                    if encoded.len().saturating_sub(line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                        return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                    }
-                    return Ok(ChunkedBody::Incomplete);
-                };
-                if position + trailer_end_offset - (line_end + 2) > MAX_HTTP_HEADER_BYTES {
-                    return Err(HttpRequestReadError::bad_request("chunk trailer 过大"));
-                }
-                if trailer_end_offset == 0 {
-                    return Ok(ChunkedBody::Complete(decoded));
-                }
-                position += trailer_end_offset + 2;
-            }
-        }
-        if decoded.len().saturating_add(chunk_size) > max_body_bytes {
-            return Err(HttpRequestReadError::payload_too_large_with_limit(max_body_bytes));
-        }
-        let chunk_end = position
-            .checked_add(chunk_size)
-            .ok_or_else(|| HttpRequestReadError::payload_too_large_with_limit(max_body_bytes))?;
-        if encoded.len() < chunk_end + 2 {
-            return Ok(ChunkedBody::Incomplete);
-        }
-        if &encoded[chunk_end..chunk_end + 2] != b"\r\n" {
-            return Err(HttpRequestReadError::bad_request("chunk 数据后缺少 CRLF"));
-        }
-        decoded.extend_from_slice(&encoded[position..chunk_end]);
-        position = chunk_end + 2;
-    }
+    };
+    buffer.copy_within(body_start..end, 0);
+    buffer.truncate(content_length);
+    Ok(buffer)
 }
 
 #[cfg(test)]
 fn scan_chunked_body(encoded: &[u8]) -> Result<ChunkedBodyScan, HttpRequestReadError> {
-    ChunkedScanState::default().advance(encoded)
+    ChunkedScanState::default().advance_with_limit(&mut encoded.to_vec(), DEFAULT_HTTP_BODY_BYTES)
 }
 
 pub(crate) fn header_value_from_headers(headers: &str, header_name: &str) -> Option<String> {
@@ -7215,16 +7517,20 @@ fn codex_process_ids_for_diagnostics(executable: &Path) -> Vec<u32> {
         .collect()
 }
 
-/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764）。
+/// 找出会挡住本次带调试端口启动的主 Codex 进程（issue #2764 / #3840）。
 ///
-/// 只有「调试端口当前没有 Codex 在应答」且「确有没带本次端口的主进程」时才返回非空；
-/// 归类逻辑见 `packaged_launch::main_instances_blocking_debug_launch`（纯函数，有单测）。
+/// 涵盖两类场景：
+/// - 调试端口当前没有 Codex 在应答且确有没带本次端口的主进程；
+/// - 已有主进程虽带本次调试端口，但虚拟账号 SPKI 参数与本次启动不一致（即使 CDP 端口可连，
+///   也不能静默复用旧进程，否则旧进程缺少 `CODEX_CA_CERTIFICATE` / `CODEX_API_BASE_URL`）。
+///
+/// 归类逻辑见 `packaged_launch::blocking_main_instances_for_debug_launch`（纯函数，有单测）。
 #[cfg(windows)]
 async fn existing_main_instances_blocking_debug_launch(
     executable: &Path,
     debug_port: u16,
     launch_args: &[String],
-) -> Vec<u32> {
+) -> Option<crate::packaged_launch::BlockingMainInstances> {
     let executable = executable.to_path_buf();
     let launch_args = launch_args.to_vec();
     tokio::task::spawn_blocking(move || {
@@ -7233,32 +7539,29 @@ async fn existing_main_instances_blocking_debug_launch(
             &executable,
         );
         if candidates.is_empty() {
-            return Vec::new();
+            return None;
         }
-        let blocking = crate::packaged_launch::main_instances_blocking_debug_launch(
+        crate::packaged_launch::blocking_main_instances_for_debug_launch(
             candidates,
             debug_port,
             &launch_args,
+            crate::cdp::endpoint_available(debug_port),
             crate::windows_integration::process_command_line,
-        );
-        // 端口上已经有 Codex 在应答时交给原有流程（激活会复用它），不拦。
-        if blocking.is_empty() || crate::cdp::endpoint_available(debug_port) {
-            return Vec::new();
-        }
-        blocking
+        )
     })
     .await
-    .unwrap_or_default()
+    .ok()
+    .flatten()
 }
 
-/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 `(PID, 可执行文件路径)`。
 ///
 /// 只认同一包族：另装的 ChatGPT 桌面版也叫 ChatGPT.exe，单实例锁互不相干。
 #[cfg(windows)]
-fn same_package_codex_process_ids(
+fn same_package_codex_process_candidates(
     processes: &[crate::windows_integration::WindowsProcessInfo],
     executable: &Path,
-) -> Vec<u32> {
+) -> Vec<(u32, String)> {
     let Some(file_name) = executable.file_name().map(|name| name.to_string_lossy()) else {
         return Vec::new();
     };
@@ -7266,15 +7569,24 @@ fn same_package_codex_process_ids(
     processes
         .iter()
         .filter(|info| info.exe_file.eq_ignore_ascii_case(&file_name))
-        .filter(|info| {
-            info.executable_path.as_deref().is_some_and(|path| {
-                crate::packaged_launch::same_windows_apps_package_family(
-                    &path.to_string_lossy(),
-                    &executable_text,
-                )
-            })
+        .filter_map(|info| {
+            let path = info.executable_path.as_deref()?;
+            let path_text = path.to_string_lossy().into_owned();
+            crate::packaged_launch::same_windows_apps_package_family(&path_text, &executable_text)
+                .then_some((info.process_id, path_text))
         })
-        .map(|info| info.process_id)
+        .collect()
+}
+
+/// 快照里与 `executable` 同名、且属于同一 MSIX 包族的进程 PID。
+#[cfg(windows)]
+fn same_package_codex_process_ids(
+    processes: &[crate::windows_integration::WindowsProcessInfo],
+    executable: &Path,
+) -> Vec<u32> {
+    same_package_codex_process_candidates(processes, executable)
+        .into_iter()
+        .map(|(pid, _)| pid)
         .collect()
 }
 
@@ -7493,10 +7805,17 @@ async fn stop_main_instances_blocking_debug_launch(
 fn packaged_context_ready_timeout(
     activation_elapsed: std::time::Duration,
     port_ready_in_host: Option<bool>,
+    configured_secs: Option<&str>,
 ) -> std::time::Duration {
     let floor = PACKAGED_CONTEXT_READY_MIN_WAIT.max(std::time::Duration::from_secs(15));
     if port_ready_in_host == Some(true) {
-        return PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.max(floor);
+        // 仅允许慢机放宽已确认端口后的目标等待，不延长未监听、单次注入或重试的预算。
+        let default_secs = PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT.as_secs();
+        let secs = configured_secs
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(default_secs)
+            .clamp(default_secs, 120);
+        return std::time::Duration::from_secs(secs);
     }
     PACKAGED_CONTEXT_READY_TIMEOUT
         .saturating_sub(activation_elapsed)
@@ -7510,25 +7829,24 @@ fn packaged_context_cdp_probe_outcome(
     targets: &[crate::cdp::CdpTarget],
     debug_port: u16,
 ) -> (bool, serde_json::Value) {
-    let recovered = crate::cdp::pick_injectable_codex_page_target(targets)
-        .ok()
-        .and_then(|target| target.web_socket_debugger_url)
-        .is_some_and(|url| crate::cdp::validate_cdp_websocket_url(&url, debug_port).is_ok());
+    let recovered = targets
+        .iter()
+        .any(|target| crate::cdp::is_ready_codex_app_target(target, debug_port));
     let items: Vec<serde_json::Value> = targets
         .iter()
         .take(8)
         .map(|target| {
-            let parsed = reqwest::Url::parse(target.url.trim()).ok();
-            let sanitized_url = parsed
-                .as_ref()
-                .map(|url| format!("{}://{}{}", url.scheme(), url.host_str().unwrap_or(""), url.path()))
-                .unwrap_or_else(|| target.url.split('?').next().unwrap_or("").to_string());
-            let has_query = parsed.as_ref().is_some_and(|url| url.query().is_some());
+            // data: 的 path 可能就是整份页面，普通 URL 路径也可能带会话标识。只写固定分类。
+            let target_type = match target.target_type.as_str() {
+                "page" | "worker" | "service_worker" | "iframe" => target.target_type.as_str(),
+                _ => "other",
+            };
             serde_json::json!({
-                "type": target.target_type,
-                "url": sanitized_url,
-                "has_query": has_query,
+                "type": target_type,
+                "kind": crate::cdp::extension_cdp_kind(target).unwrap_or("other"),
+                "has_query": reqwest::Url::parse(target.url.trim()).is_ok_and(|u| u.query().is_some()),
                 "has_ws": target.web_socket_debugger_url.as_deref().is_some_and(|u| !u.is_empty()),
+                "matched": crate::cdp::is_ready_codex_app_target(target, debug_port),
             })
         })
         .collect();
@@ -7538,17 +7856,79 @@ fn packaged_context_cdp_probe_outcome(
     )
 }
 
-/// 超时后做一次轻量脱敏 `/json` 探查（只记 target type、是否含 query 与不含 query/fragment 的 URL 前缀），
+/// 超时后做一次轻量脱敏 `/json` 探查（只记目标分类与匹配标记），
 /// 若已发现合法可注入页面则直接回收为就绪（issue #3559）。
 #[cfg(windows)]
 async fn packaged_context_timeout_cdp_probe(debug_port: u16) -> (bool, serde_json::Value) {
     match crate::cdp::list_targets(debug_port).await {
         Ok(targets) => packaged_context_cdp_probe_outcome(&targets, debug_port),
-        Err(error) => (
+        Err(_) => (
             false,
-            serde_json::json!({ "ok": false, "error": format!("{error:#}") }),
+            serde_json::json!({ "ok": false, "matched": false, "error": "target_query_failed" }),
         ),
     }
+}
+
+#[cfg(windows)]
+struct PackagedMainReadiness {
+    ready: bool,
+    timeout: std::time::Duration,
+    probe_after_timeout: Option<Value>,
+    listener_confirmed_before_wait: bool,
+    listener_query_failed: bool,
+    process: Option<crate::windows_integration::TrackedWindowsProcess>,
+}
+
+// 宿主只探 IPv4，输出被占用时也可能丢失 PORT_READY。此时以本机验证过映像的监听者
+// 补足等待预算，仍须等到可注入的主页面。两次查询间端口可能换主，交付时重新取稳定句柄。
+#[cfg(windows)]
+async fn wait_for_packaged_main_cdp(
+    debug_port: u16,
+    executable: &Path,
+    activation: &crate::packaged_launch::PackageContextActivation,
+    configured_secs: Option<&str>,
+) -> anyhow::Result<PackagedMainReadiness> {
+    use crate::windows_integration::capture_debug_listener;
+    let host_confirmed = activation.port_ready_in_host == Some(true);
+    let elapsed = std::time::Duration::from_millis(activation.elapsed_ms);
+    let path = executable.to_path_buf();
+    let configured = configured_secs.map(str::to_owned);
+    let (ready, timeout, listener_confirmed_before_wait) = tokio::task::spawn_blocking(move || {
+        let listener_confirmed = !host_confirmed
+            && matches!(capture_debug_listener(debug_port, &path), Ok(Some(_)));
+        let timeout = packaged_context_ready_timeout(
+            elapsed,
+            Some(host_confirmed || listener_confirmed),
+            configured.as_deref(),
+        );
+        let ready = crate::packaged_launch::wait_for_instance_ready(debug_port, timeout);
+        (ready, timeout, listener_confirmed)
+    })
+    .await
+    .context("包上下文 CDP 等待任务异常退出")?;
+    let (ready, probe_after_timeout) = if ready {
+        (true, None)
+    } else {
+        let (matched, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
+        (matched, Some(summary))
+    };
+    // 不能按排序随便取第一个 PID，更不能将映像不符的 PID 存入失败清理路径。
+    let listener = if ready {
+        let path = executable.to_path_buf();
+        tokio::task::spawn_blocking(move || capture_debug_listener(debug_port, &path))
+            .await
+            .context("包上下文监听进程查询任务异常退出")?
+    } else {
+        Ok(None)
+    };
+    Ok(PackagedMainReadiness {
+        ready,
+        timeout,
+        probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed: listener.is_err(),
+        process: listener.ok().flatten(),
+    })
 }
 
 /// 主实例的包上下文兜底启动（issue #2700）：AUMID 激活后进程秒退时，改用
@@ -7568,7 +7948,7 @@ async fn launch_packaged_main_in_package_context(
     extra_args: &[String],
     extra_env: &[(&str, String)],
     direct_for_env: bool,
-) -> anyhow::Result<Option<u32>> {
+) -> anyhow::Result<Option<crate::windows_integration::TrackedWindowsProcess>> {
     let executable = crate::app_paths::build_codex_executable(app_dir);
     let arguments = build_codex_arguments(debug_port, extra_args);
     let wrapper_path = crate::packaged_launch::prepare_main_instance_wrapper_with_env(
@@ -7622,36 +8002,23 @@ async fn launch_packaged_main_in_package_context(
             anyhow::bail!("Codex 通过 AUMID 激活后立即退出，改用包上下文启动也失败：{error:#}");
         }
     };
-    let ready_timeout = packaged_context_ready_timeout(
-        std::time::Duration::from_millis(activation.elapsed_ms),
-        activation.port_ready_in_host,
-    );
-    let mut ready = tokio::task::spawn_blocking(move || {
-        crate::packaged_launch::wait_for_instance_ready(debug_port, ready_timeout)
-    })
-    .await
-    .unwrap_or(false);
-    let cdp_probe_after_timeout = if ready {
-        None
-    } else {
-        let (recovered, summary) = packaged_context_timeout_cdp_probe(debug_port).await;
-        if recovered {
-            ready = true;
-        }
-        Some(summary)
-    };
-    let discovered_pid = if ready {
-        tokio::task::spawn_blocking(move || {
-            crate::windows_integration::loopback_listener_process_ids(debug_port)
-                .ok()
-                .and_then(|pids| pids.into_iter().next())
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    let wait_started = std::time::Instant::now();
+    let PackagedMainReadiness {
+        ready,
+        timeout: ready_timeout,
+        probe_after_timeout: cdp_probe_after_timeout,
+        listener_confirmed_before_wait,
+        listener_query_failed,
+        process,
+    } = wait_for_packaged_main_cdp(
+        debug_port,
+        &executable,
+        &activation,
+        std::env::var("CODEX_PLUS_PACKAGED_CDP_WAIT_SECS").ok().as_deref(),
+    )
+    .await?;
+    let cdp_wait_ms = wait_started.elapsed().as_millis();
+    let discovered_pid = process.as_ref().map(|tracked| tracked.process_id);
     let codex_pids_after = codex_process_ids_for_diagnostics(&executable);
     // 宿主观察期间新出现过的进程（不在回退前的快照里）。
     let codex_pids_new_in_host = activation.seen_process_ids.as_ref().map(|seen| {
@@ -7677,8 +8044,9 @@ async fn launch_packaged_main_in_package_context(
             "host": activation.host,
             "exit_code": activation.exit_code,
             "activation_elapsed_ms": activation.elapsed_ms,
-            "activation_output": activation.output,
-            "command": activation.command,
+            "activation_report_present": !activation.output.is_empty(),
+            "listener_confirmed_before_wait": listener_confirmed_before_wait,
+            "listener_query_failed": listener_query_failed,
             "elevated": elevated,
             "scrubbed_env": scrubbed_env,
             "codex_pids_before": codex_pids_before,
@@ -7687,6 +8055,8 @@ async fn launch_packaged_main_in_package_context(
             "codex_pids_new_in_host": codex_pids_new_in_host,
             "wrapper_trace": wrapper_trace,
             "ready_timeout_secs": ready_timeout.as_secs(),
+            "cdp_wait_ms": cdp_wait_ms,
+            "recovered_after_timeout": ready && cdp_probe_after_timeout.is_some(),
             "cdp_probe_after_timeout": cdp_probe_after_timeout,
         }),
     );
@@ -7712,7 +8082,7 @@ async fn launch_packaged_main_in_package_context(
             codex_pids_after.len()
         );
     }
-    Ok(discovered_pid)
+    Ok(process)
 }
 
 /// 从启动参数里取出实例自己的 `--user-data-dir`（多开由管理器注入）。
@@ -7879,10 +8249,11 @@ async fn wait_for_windows_packaged_exit(
     activation: Option<crate::windows_integration::TrackedWindowsProcess>,
     identity: PackagedLaunchIdentity,
     debug_port: u16,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<CodexExitKind> {
     use crate::windows_integration::{TrackedWindowsProcess, capture_debug_listener};
     let mut tracked = identity.process;
     let mut exit_logged = false;
+    let mut tracked_exit_code: Option<u32> = None;
     let mut browser = PackagedBrowserBinding {
         initial_id: identity.browser_id,
         replaced: false,
@@ -7958,11 +8329,12 @@ async fn wait_for_windows_packaged_exit(
             let alive = process.is_alive()?;
             // 确认实际监听进程退出就留证，不等 10 秒宽限，也不用中转进程的退出码代替（#3362）。
             if !alive && !exit_logged {
+                tracked_exit_code = process.exit_code().ok().flatten();
                 log_windows_codex_exit(
                     debug_port,
                     Some(process.process_id),
                     "packaged_listener",
-                    process.exit_code().ok().flatten(),
+                    tracked_exit_code,
                 );
                 exit_logged = true;
             }
@@ -7980,12 +8352,36 @@ async fn wait_for_windows_packaged_exit(
                 })
         };
         if !grace.keep_waiting(process_alive, owned_browser, std::time::Instant::now()) {
+            let exited_pid = tracked.as_ref().map(|process| process.process_id);
+            let executable_for_probe = executable.to_path_buf();
+            let replacement_pids = tokio::task::spawn_blocking(move || {
+                let candidates = same_package_codex_process_candidates(
+                    &crate::windows_integration::enumerate_processes(),
+                    &executable_for_probe,
+                );
+                crate::packaged_launch::replacement_packaged_codex_main_pids(
+                    candidates,
+                    &executable_for_probe.to_string_lossy(),
+                    exited_pid,
+                    debug_port,
+                    crate::windows_integration::process_command_line,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            let exit_kind = classify_codex_exit(tracked_exit_code, !replacement_pids.is_empty());
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "launcher.packaged_target_exited",
                 serde_json::json!({
                     "debug_port": debug_port,
                     "activation_pid": activation_pid,
-                    "process_id": tracked.as_ref().map(|process| process.process_id),
+                    "process_id": exited_pid,
+                    "exit_code_hex": tracked_exit_code.map(windows_exit_code_hex),
+                    "replacement_pids": replacement_pids,
+                    "exit_kind": match exit_kind {
+                        CodexExitKind::Stopped => "stopped",
+                        CodexExitKind::UpdatedHandover => UPDATED_HANDOVER_PHASE,
+                    },
                     "process_alive": process_alive,
                     "owned_browser_available": owned_browser,
                     "browser_identity_bound": browser.initial_id.is_some(),
@@ -7996,7 +8392,7 @@ async fn wait_for_windows_packaged_exit(
                     "activation_grace_ms": 30000,
                 }),
             );
-            return Ok(());
+            return Ok(exit_kind);
         }
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     }
@@ -8606,7 +9002,7 @@ pub fn build_macos_cleanup_command(
     ])
 }
 
-const CHATGPT_COMPAT_SPKI_ARG_PREFIX: &str = "--ignore-certificate-errors-spki-list=";
+use crate::packaged_launch::CHATGPT_COMPAT_SPKI_ARG_PREFIX;
 
 pub fn select_macos_debug_launch_action(
     app_running: bool,
@@ -9495,14 +9891,114 @@ mod tests {
         let timeout = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT - std::time::Duration::from_secs(1),
             Some(true),
+            None,
         );
         assert_eq!(timeout, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
 
         let long_host_wait = packaged_context_ready_timeout(
             PACKAGED_CONTEXT_READY_TIMEOUT + std::time::Duration::from_secs(30),
             Some(true),
+            None,
         );
         assert_eq!(long_host_wait, PACKAGED_CONTEXT_READY_PORT_CONFIRMED_TIMEOUT);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn packaged_cdp_wait_recovers_missing_host_report_and_tracks_verified_listener() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let mut requests = 0;
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                // 完整读掉请求头，避免 Windows 在仍有未读数据时关闭套接字造成连接重置。
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    assert!(request.len() < 4096);
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                requests += 1;
+                let mut targets = serde_json::json!([{"type":"worker", "id":"w", "url":""}]);
+                if requests > 1 {
+                    targets.as_array_mut().unwrap().push(serde_json::json!({
+                        "type":"page", "id":"p", "title":"当前会话", "url":"app://-/index.html?hostId=local",
+                        "webSocketDebuggerUrl":format!("ws://127.0.0.1:{port}/devtools/page/p"),
+                    }));
+                }
+                let body = targets.to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let activation = crate::packaged_launch::PackageContextActivation {
+            elapsed_ms: 20_000,
+            ..Default::default()
+        };
+        let executable = std::env::current_exe().unwrap();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            wait_for_packaged_main_cdp(port, &executable, &activation, Some("91")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(result.listener_confirmed_before_wait && result.ready);
+        assert_eq!(result.timeout.as_secs(), 91);
+        assert!(result.probe_after_timeout.is_none());
+        assert_eq!(result.process.unwrap().process_id, std::process::id());
+        let other = executable.with_file_name("not-the-listener.exe");
+        let foreign = wait_for_packaged_main_cdp(port, &other, &activation, Some("91")).await.unwrap();
+        assert_eq!(foreign.timeout.as_secs(), 15);
+        assert!(foreign.process.is_none());
+        server.abort();
+    }
+
+    #[test]
+    fn packaged_cdp_wait_override_is_bounded_and_requires_host_confirmation() {
+        use std::time::Duration;
+        let elapsed = Duration::from_secs(5);
+        for (value, expected) in [("invalid", 60), ("0", 60), (" 95 ", 95), ("9999", 120)] {
+            assert_eq!(
+                packaged_context_ready_timeout(elapsed, Some(true), Some(value)),
+                Duration::from_secs(expected),
+            );
+            for host in [None, Some(false)] {
+                assert_eq!(
+                    packaged_context_ready_timeout(elapsed, host, Some(value)),
+                    Duration::from_secs(25),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packaged_cdp_recovery_rejects_non_main_targets_and_redacts_details() {
+        let targets: Vec<_> = [
+            ("worker", "app://-/index.html", 9229),
+            ("page", "https://chatgpt.com/c/private-thread", 9229),
+            ("page", "data:text/html,private-content", 9229),
+            ("page", "app://-/index.html?initialRoute=/avatar-overlay", 9229),
+            ("page", "app://-/index.html?initialRoute=/chatgpt/quick-chat", 9229),
+            ("page", "app://-/index.html?private-query#private-fragment", 9230),
+            ("private-type", "private-invalid-url", 9229),
+        ]
+        .into_iter()
+        .map(|(kind, url, port)| crate::cdp::CdpTarget {
+            id: "private-id".into(),
+            target_type: kind.into(),
+            title: "ChatGPT".into(),
+            url: url.into(),
+            web_socket_debugger_url: Some(format!("ws://127.0.0.1:{port}/devtools/page/private-id")),
+        })
+        .collect();
+        let (ready, summary) = packaged_context_cdp_probe_outcome(&targets, 9229);
+        assert!(!ready);
+        assert_eq!(summary["matched"], false);
+        assert_eq!(summary["targets"][3]["kind"], "avatar-overlay");
+        let text = summary.to_string();
+        assert!(!text.contains("private") && !text.contains("ChatGPT") && !text.contains("ws://"));
     }
 
     #[test]
@@ -9522,11 +10018,12 @@ mod tests {
 
     #[test]
     fn packaged_context_ready_timeout_still_subtracts_without_host_confirmation() {
-        let timeout =
-            packaged_context_ready_timeout(std::time::Duration::from_secs(20), Some(false));
+        let timeout = packaged_context_ready_timeout(
+            std::time::Duration::from_secs(20), Some(false), Some("120"),
+        );
         assert_eq!(timeout, std::time::Duration::from_secs(15));
 
-        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None);
+        let unknown = packaged_context_ready_timeout(std::time::Duration::from_secs(20), None, None);
         assert_eq!(unknown, std::time::Duration::from_secs(15));
     }
 
@@ -9581,7 +10078,7 @@ mod tests {
                 ..LaunchStatus::default()
             })
             .unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "Codex exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
         let status = store.load_latest().unwrap().unwrap();
         assert_eq!(status.status, "stopped");
         assert_eq!(status.message, "Codex exited");
@@ -9600,8 +10097,60 @@ mod tests {
             ..LaunchStatus::default()
         };
         store.save_latest(&next_request).unwrap();
-        save_terminal_launch_status(&store, 10, "stopped", "old process exited").unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "old process exited").unwrap();
         assert_eq!(store.load_latest().unwrap(), Some(next_request));
+    }
+
+    #[test]
+    fn terminal_status_records_updated_handover_phase_and_preserves_user_stopped() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = StatusStore::new(temp.path().join("status.json"));
+        store
+            .save_latest(&LaunchStatus {
+                status: "running".to_string(),
+                started_at_ms: 10,
+                phase: Some("ready".to_string()),
+                debug_port: Some(9229),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(
+            &store,
+            10,
+            "stopped",
+            Some(UPDATED_HANDOVER_PHASE),
+            "Codex updated",
+        )
+        .unwrap();
+        let handed_over = store.load_latest().unwrap().unwrap();
+        assert_eq!(handed_over.status, "stopped");
+        assert_eq!(handed_over.phase.as_deref(), Some(UPDATED_HANDOVER_PHASE));
+
+        // 管理器标记 user_stopped 后，旧 launcher 写终态不得覆盖掉 user_stopped。
+        store
+            .save_latest(&LaunchStatus {
+                status: "stopped".to_string(),
+                started_at_ms: 10,
+                phase: Some("user_stopped".to_string()),
+                message: "Codex 已停止。".to_string(),
+                ..LaunchStatus::default()
+            })
+            .unwrap();
+        save_terminal_launch_status(&store, 10, "stopped", None, "Codex exited").unwrap();
+        let user_stopped = store.load_latest().unwrap().unwrap();
+        assert_eq!(user_stopped.phase.as_deref(), Some("user_stopped"));
+    }
+
+    #[test]
+    fn classify_codex_exit_requires_zero_exit_code_and_replacement_process() {
+        assert_eq!(classify_codex_exit(Some(0), true), CodexExitKind::UpdatedHandover);
+        assert_eq!(classify_codex_exit(Some(0), false), CodexExitKind::Stopped);
+        assert_eq!(classify_codex_exit(Some(1), true), CodexExitKind::Stopped);
+        assert_eq!(
+            classify_codex_exit(Some(0xC000_0005), true),
+            CodexExitKind::Stopped
+        );
+        assert_eq!(classify_codex_exit(None, true), CodexExitKind::Stopped);
     }
 
     #[test]
@@ -9893,15 +10442,18 @@ mod tests {
         let mut exact = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES).into_bytes();
         exact.resize(exact.len() + TEST_HTTP_BODY_BYTES, b'a');
         exact.extend_from_slice(b"\r\n0\r\n\r\n");
-        let ChunkedBody::Complete(decoded) =
-            decode_chunked_body_with_limit(&exact, TEST_HTTP_BODY_BYTES).unwrap()
-        else {
-            panic!("expected complete chunked body");
-        };
-        assert_eq!(decoded.len(), TEST_HTTP_BODY_BYTES);
+        let mut scan = ChunkedScanState::default();
+        assert!(matches!(
+            scan.advance_with_limit(&mut exact, TEST_HTTP_BODY_BYTES).unwrap(),
+            ChunkedBodyScan::Complete
+        ));
+        assert_eq!(scan.decoded_len, TEST_HTTP_BODY_BYTES);
+        assert!(exact[..scan.decoded_len].iter().all(|&byte| byte == b'a'));
 
-        let oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
-        let error = decode_chunked_body_with_limit(&oversized, TEST_HTTP_BODY_BYTES).unwrap_err();
+        let mut oversized = format!("{:X}\r\n", TEST_HTTP_BODY_BYTES + 1).into_bytes();
+        let error = ChunkedScanState::default()
+            .advance_with_limit(&mut oversized, TEST_HTTP_BODY_BYTES)
+            .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
 
@@ -9919,9 +10471,21 @@ mod tests {
             scan_chunked_body(encoded).unwrap(),
             ChunkedBodyScan::Complete
         ));
-        let ChunkedBody::Complete(decoded) = decode_chunked_body(encoded).unwrap() else {
-            panic!("expected complete chunked body");
-        };
+        // 同一缓冲逐字节到达。横跨 chunk 的二进制、扩展、尾部字段及多读字节都不能混入结果。
+        let header = b"HEAD\r\n\r\n";
+        let mut data = Vec::with_capacity(header.len() + encoded.len() + 4);
+        let base = data.as_ptr();
+        data.extend_from_slice(header);
+        let mut scan = ChunkedScanState::default();
+        for (pos, &byte) in encoded.iter().enumerate() {
+            data.push(byte);
+            let progress = scan.advance_with_limit(&mut data[header.len()..], 5).unwrap();
+            assert_eq!(matches!(progress, ChunkedBodyScan::Complete), pos + 1 == encoded.len());
+        }
+        assert_eq!(&data[..header.len()], header);
+        data.extend_from_slice(b"NEXT");
+        let decoded = content_length_body_with_limit(data, header.len(), scan.decoded_len, 5).unwrap();
+        assert_eq!(decoded.as_ptr(), base);
         assert_eq!(decoded, [0x00, 0x80, 0xff, b'A', b'B']);
     }
 
@@ -9938,17 +10502,32 @@ mod tests {
     }
 
     #[test]
+    fn content_length_body_reuses_the_receive_buffer_without_trailing_bytes() {
+        let buffer = b"head\r\n\r\nmessageNEXT".to_vec();
+        let start = buffer.as_ptr();
+        let body = content_length_body_with_limit(buffer, 8, 7, 7).unwrap();
+        assert_eq!(body, b"message");
+        let text = decode_proxy_body_limited(body, Some("identity"), 7).unwrap();
+        assert_eq!(text.as_ptr(), start);
+        assert_eq!(text, "message");
+        for (offset, len) in [(2, 3), (usize::MAX, 2), (6, 0)] {
+            let error = content_length_body_with_limit(vec![0; 4], offset, len, 8).unwrap_err();
+            assert_eq!(error.status(), "400 Bad Request");
+        }
+    }
+
+    #[test]
     fn content_length_body_accepts_exact_limit_and_rejects_one_byte_more() {
         let exact = vec![b'a'; TEST_HTTP_BODY_BYTES];
         assert_eq!(
-            content_length_body_with_limit(&exact, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(exact, 0, TEST_HTTP_BODY_BYTES, TEST_HTTP_BODY_BYTES)
                 .unwrap()
                 .len(),
             TEST_HTTP_BODY_BYTES
         );
 
         let error =
-            content_length_body_with_limit(&[], TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
+            content_length_body_with_limit(Vec::new(), 0, TEST_HTTP_BODY_BYTES + 1, TEST_HTTP_BODY_BYTES)
                 .unwrap_err();
         assert_eq!(error.status(), "413 Payload Too Large");
     }
@@ -10055,6 +10634,44 @@ mod tests {
         .await;
 
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400 Bad Request"));
+    }
+
+    #[tokio::test]
+    async fn helper_accepts_expect_continue_without_waiting_for_body_and_preserves_limits() {
+        for (framing, encoded) in [
+            ("Content-Length: 2", "{}"),
+            ("Transfer-Encoding: chunked", "2\r\n{}\r\n0\r\n\r\n"),
+        ] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let client = tokio::spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+                let header = format!("POST /v1/responses HTTP/1.1\r\n{framing}\r\neXpEcT: 100-Continue\r\n\r\n");
+                stream.write_all(header.as_bytes()).await.unwrap();
+                let mut ack = [0;25];
+                tokio::time::timeout(std::time::Duration::from_secs(2),stream.read_exact(&mut ack))
+                    .await.expect("代理需在客户端发送正文前确认 100 Continue").unwrap();
+                assert_eq!(&ack,b"HTTP/1.1 100 Continue\r\n\r\n");
+                stream.write_all(encoded.as_bytes()).await.unwrap();
+            });
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let result = read_http_request(&mut stream).await;
+            client.await.unwrap();
+            assert_eq!(result.unwrap().body,b"{}");
+        }
+        let oversized = format!("POST /v1/responses HTTP/1.1\r\nExpect: 100-continue\r\nContent-Length: {}\r\n\r\n", DEFAULT_HTTP_BODY_BYTES+1);
+        assert!(send_raw_helper_request(oversized.as_bytes()).await.starts_with(b"HTTP/1.1 413"));
+    }
+
+    #[tokio::test]
+    async fn helper_connection_task_stays_small_when_requests_overlap() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1",0)).await.unwrap();
+        let _client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, addr) = listener.accept().await.unwrap();
+        let task = handle_helper_connection(stream,Some(addr));
+        let bytes = std::mem::size_of_val(&task);
+        eprintln!("helper_connection_future_bytes={bytes}");
+        assert!(bytes < 16 * 1024, "同一运行时不应内联整个代理任务: {bytes}");
     }
 
     #[tokio::test]
@@ -11477,7 +12094,50 @@ mod proxy_stream_tests {
             assert!(!output.contains("event: response.completed"));
             if wire == UpstreamWireApi::ChatCompletions {
                 assert!(output.contains("event: response.failed"));
+                assert!(output.contains("\"code\":\"stream_error\""));
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn unframed_terminal_requires_clean_http_eof() {
+        for (wire, body) in [
+            (UpstreamWireApi::ChatCompletions, "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n"),
+            (UpstreamWireApi::Responses, "event: message\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":3}}}\r\n"),
+        ] {
+            let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+                &[], body, false, wire, Duration::ZERO,
+            ).await;
+            assert!(failure.is_none(), "{failure:?}");
+            assert_eq!(output.matches("\"type\":\"response.completed\"").count(), 1);
+            if wire == UpstreamWireApi::Responses {
+                assert_eq!(output, format!("{body}\r\n"));
+                assert_eq!(usage.unwrap().input_tokens, 12);
+            }
+            let (failure, output) = forward_fixture(body, true, wire).await;
+            assert!(failure.is_some());
+            assert!(!output.contains("response.completed"), "{output}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_stop_preserves_unframed_usage_or_error_at_eof() {
+        let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":3}}";
+        let (failure, output, _, logged) = forward_fixture_with_prefix_and_delay(
+            &[], &format!("{stop}{usage}"), false, UpstreamWireApi::ChatCompletions, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(logged.unwrap().input_tokens, 12);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"input_tokens\":12"));
+        for tail in ["data: {\"error\":{\"message\":\"failed\"}}", "data: {\"usage\":"] {
+            let (failure, output) = forward_fixture(
+                &format!("{stop}{tail}"), false, UpstreamWireApi::ChatCompletions,
+            ).await;
+            assert!(failure.is_some());
+            assert_eq!(output.matches("event: response.failed").count(), 1);
+            assert!(!output.contains("event: response.completed"));
         }
     }
 
@@ -11530,6 +12190,30 @@ mod proxy_stream_tests {
                 .contains("完成事件")
         );
         assert_eq!(output, body);
+    }
+
+    #[tokio::test]
+    async fn deepseek_native_rewrites_think_across_prefetch_and_http_chunks() {
+        let prefix = concat!(
+            "data: {\"type\":\"response.created\",\"response\":{\"model\":\"deepseek-v4.1-flash-1214\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"<th"
+        );
+        let body = concat!(
+            "ink>步骤</thi\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"item_id\":\"msg_a\",\"delta\":\"nk>回答\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"role\":\"assistant\",\"id\":\"msg_a\",\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>步骤</think>回答\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":42,\"output_tokens\":5}}}\n\n"
+        );
+        let (failure, output, _, usage) = forward_fixture_with_prefix_and_delay(
+            prefix.as_bytes(), body, false, UpstreamWireApi::Responses, Duration::ZERO,
+        ).await;
+        assert!(failure.is_none());
+        assert_eq!(usage.unwrap().input_tokens,42);
+        assert!(output.contains("response.reasoning_summary_text.delta"));
+        assert!(output.contains("\"delta\":\"步骤\""));
+        assert!(output.contains("\"delta\":\"回答\""));
+        assert!(!output.contains("<th"));
+        assert!(!output.contains("</th"));
     }
 
     #[tokio::test]
@@ -11878,5 +12562,31 @@ mod injection_budget_tests {
             ps_with_compat,
             None,
         ));
+    }
+
+    #[test]
+    fn protocol_proxy_memory_route_skips_redundant_first_hop_reservation_for_gateway() {
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, true),
+            None
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(&super::ProxyOpener::Legacy, false),
+            Some(super::proxy_memory::Route::Direct)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Codex),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
+        );
+        assert_eq!(
+            super::protocol_proxy_memory_route(
+                &super::ProxyOpener::Gateway(crate::tools::ToolId::Grok),
+                false,
+            ),
+            Some(super::proxy_memory::Route::Gateway)
+        );
     }
 }

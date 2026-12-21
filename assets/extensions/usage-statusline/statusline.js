@@ -57,6 +57,8 @@
     /** 拓展装着时为 true：观察与轮询只在这期间跑。 */
     running: false,
     timer: 0,
+    pollJob: null,
+    emptyRounds: 0,
     node: null,
     parts: null,
     threadId: "",
@@ -68,6 +70,7 @@
     turnUsageInFlight: new Map(),
     turnUsageLiveInFlight: new Map(),
     observer: null,
+    placementFrame: null,
     /** 页面里出现过新版 composer 标记后就不再走旧版兜底。 */
     modernDom: false,
     /** 已经写过的诊断原因，每个页面生命周期一条只记一次。 */
@@ -311,10 +314,11 @@
    * 可见 assistant 自己的 conversation id 是当前对话最直接的标识。
    */
   function codexPlusUsageVisibleConversationId() {
-    const nodes = [...(document.querySelectorAll?.("[data-response-annotation-conversation]") || [])]
-      .filter((node) => codexPlusUsageVisible(node))
-      .reverse();
-    for (const node of nodes) {
+    const nodes = document.querySelectorAll?.("[data-response-annotation-conversation]") || [];
+    // 只量从末尾到第一条有效消息之间的节点，长会话不必逐条读取布局。
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const node = nodes[i];
+      if (!codexPlusUsageVisible(node)) continue;
       const id = codexPlusUsageValidThreadId(node.getAttribute("data-response-annotation-conversation"));
       if (id) return id;
     }
@@ -998,6 +1002,10 @@
 
   function codexPlusUsageSchedule(delay) {
     if (!codexPlusUsageState.running) return;
+    if (codexPlusUsageState.pollJob) {
+      codexPlusUsageState.pollJob.schedule(delay);
+      return;
+    }
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = window.setTimeout(codexPlusUsageTick, delay);
   }
@@ -1028,6 +1036,7 @@
     if (changed) {
       codexPlusUsageState.threadId = threadId;
       codexPlusUsageState.failures = 0;
+      codexPlusUsageState.emptyRounds = 0;
       codexPlusUsageState.lastFingerprint = "";
     }
     codexPlusUsageShow(node);
@@ -1089,17 +1098,33 @@
     if (!document.body || typeof MutationObserver !== "function") return;
     // 旧版 Codex 没有前三个标记，输入框结构变化只能靠旧类名感知（issue #2753）。
     const selector = `[data-codex-composer-root], ${codexPlusUsageCardSelector}, [data-above-composer-conversation-id], ${codexPlusUsageLegacyCardSelector}`;
+    const optimize = window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false;
+    const selected = '[data-app-action-sidebar-thread-selected="true"], [data-app-action-sidebar-thread-active="true"], [aria-current="page"], [aria-current="true"]';
+    const sync = () => {
+      codexPlusUsageState.placementFrame = null;
+      if (!codexPlusUsageState.running) return;
+      const placement = codexPlusUsageSyncPlacement();
+      if (placement?.changed) codexPlusUsageSchedule(0);
+    };
     codexPlusUsageState.observer = new MutationObserver((records) => {
+      if (codexPlusUsageState.placementFrame !== null) return;
       const relevant = records.some((record) => {
         if (record.target?.closest?.("[data-codex-plus-ext]")) return false;
-        if (record.type === "attributes") return true;
+        if (record.type === "attributes") {
+          // 虚拟列表回收非当前行时只换 id。选中/取消、旧版激活态和输入框变化都要处理。
+          return !optimize || record.attributeName !== "data-app-action-sidebar-thread-id"
+            || record.target.matches(selected);
+        }
         return [...record.addedNodes, ...record.removedNodes].some((node) =>
           node.nodeType === 1 && !node.matches?.("[data-codex-plus-ext]")
           && (node.matches?.(selector) || node.querySelector?.(selector)));
       });
       if (!relevant) return;
-      const placement = codexPlusUsageSyncPlacement();
-      if (placement?.changed) codexPlusUsageSchedule(0);
+      if (optimize && typeof window.requestAnimationFrame === "function") {
+        codexPlusUsageState.placementFrame = window.requestAnimationFrame(sync);
+      } else {
+        sync();
+      }
     });
     codexPlusUsageState.observer.observe(document.body, {
       subtree: true,
@@ -1144,7 +1169,7 @@
     }
   }
 
-  async function codexPlusUsageTick() {
+  async function codexPlusUsageTick(active = false) {
     if (!codexPlusUsageState.running) return;
     if (!codexPlusUsageEnabled()) {
       codexPlusUsageHide();
@@ -1189,8 +1214,14 @@
     if (snapshot) {
       codexPlusUsageRender(snapshot);
       codexPlusUsageRenderTurnUsage(threadId);
-      // 刚有事件说明本轮在跑，加密轮询；本轮已经结束就拉长间隔。
-      codexPlusUsageSchedule(snapshot.stale ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
+      // 速度文字的淡化阈值是两分钟，不能据此让已结束的轮次继续每秒取数。
+      const scheduled = Boolean(codexPlusUsageState.pollJob);
+      const latest = codexPlusUsageState.cache.get(threadId)?.events?.at(-1);
+      const quiet = scheduled && !active && !(Date.now() - Date.parse(latest?.t) < 15000);
+      codexPlusUsageState.emptyRounds = 0;
+      if (codexPlusUsageState.failures >= codexPlusUsageFailureLimit) codexPlusUsageSchedule(30000);
+      else if (quiet) codexPlusUsageSchedule(15000);
+      else codexPlusUsageSchedule(snapshot.stale && !scheduled ? codexPlusUsageIdleIntervalMs : codexPlusUsageActiveIntervalMs);
       return;
     }
     if (codexPlusUsageState.failures >= codexPlusUsageFailureLimit) {
@@ -1202,7 +1233,9 @@
     // 用较慢的间隔等第一条数据，避免空转。
     codexPlusUsageRender(null);
     codexPlusUsageRenderTurnUsage(threadId);
-    codexPlusUsageSchedule(codexPlusUsageWarmupIntervalMs);
+    codexPlusUsageState.emptyRounds += 1;
+    const idle = codexPlusUsageState.pollJob && !active && codexPlusUsageState.emptyRounds > 3;
+    codexPlusUsageSchedule(idle ? 15000 : codexPlusUsageWarmupIntervalMs);
   }
 
   /**
@@ -1215,7 +1248,9 @@
     codexPlusUsageInstallStyle();
     if (!codexPlusUsageState.observer) codexPlusUsageObserve();
     codexPlusUsageSyncDom();
-    codexPlusUsageSchedule(600);
+    const scheduler = window.__codexPlusReadScheduler;
+    if (scheduler) codexPlusUsageState.pollJob = scheduler.watch(codexPlusUsageTick, { initialMs: 600 });
+    else codexPlusUsageSchedule(600);
   }
 
   /** 立即重新挂载、取一次数（插槽容器变了时由 main.js 调）。 */
@@ -1226,10 +1261,16 @@
 
   function stopCodexPlusUsageStatusLine() {
     codexPlusUsageState.running = false;
+    codexPlusUsageState.pollJob?.stop();
+    codexPlusUsageState.pollJob = null;
     clearTimeout(codexPlusUsageState.timer);
     codexPlusUsageState.timer = 0;
     codexPlusUsageState.observer?.disconnect();
     codexPlusUsageState.observer = null;
+    if (codexPlusUsageState.placementFrame !== null) {
+      window.cancelAnimationFrame(codexPlusUsageState.placementFrame);
+      codexPlusUsageState.placementFrame = null;
+    }
     // 把节点整个摘掉：留一个隐藏节点等于每次重载多挂一个。
     codexPlusUsageState.node?.remove();
     codexPlusUsageState.node = null;

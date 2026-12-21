@@ -213,6 +213,7 @@
     }
     // 拓展注册的图标栏入口也在这里补（见 installCodexPlusNavigationEntries）。
     installCodexPlusNavigationEntries();
+    installCodexPlusProjectFolderPicker();
     // 输入区 footer 会随会话切换、首页与对话页切换而重建，拓展的输入区按钮每轮补一次（按指纹幂等）。
     refreshCodexPlusComposerActions();
     // 消息插槽与侧边面板：消息、顶栏都会重建，按指纹幂等补齐；对话内容变化由插槽自己的观察器跟。
@@ -253,14 +254,27 @@
     return hasOfficialLogin && hasApiKey;
   }
 
+  function officialUsageExternalProviderSession() {
+    if (!codexPlusBackendSettingsLoaded || codexPlusBackendSettings.relayProfilesEnabled !== false
+        || codexPlusBackendSettings.codexMultiInstance === true || typeof codexModelCatalog === "undefined"
+        || codexModelCatalog?.status !== "ok") return false;
+    if (typeof codexModelCatalogRuntime !== "undefined" && codexModelCatalogRuntime?.failure) return false;
+    const provider = codexModelCatalog.externalApiProvider;
+    return typeof provider === "string" && !!provider && provider === codexModelCatalog.model_provider
+      && !["openai", "codex_plus_managed", "codex-plus-gateway"].includes(provider.toLowerCase())
+      && !(Array.isArray(codexPlusBackendSettings.relayProfiles)
+        && codexPlusBackendSettings.relayProfiles.some(p => p?.id === provider));
+  }
+
   function officialUsagePolicy() {
     // 新一代设置尚未返回时沿用最后一次真实配置，避免重新注入短暂恢复额度锁。
     if (!codexPlusBackendSettingsLoaded && officialUsageRuntime.lastPolicy) return officialUsageRuntime.lastPolicy;
     const profile = codexRemoteSessionActiveProfile();
     const aggregateMixed = officialUsageAggregateMixed(profile);
     const gateway = String(profile?.id || "") === "codex-plus-gateway";
-    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway;
-    const mixed = aggregateMixed || gateway || (official && profile?.officialMixApiKey === true);
+    const external = officialUsageExternalProviderSession();
+    const official = String(profile?.relayMode || "") === "official" || aggregateMixed || gateway || external;
+    const mixed = aggregateMixed || gateway || external || (official && profile?.officialMixApiKey === true);
     const policy = {
       official,
       hideAlerts: mixed,

@@ -99,7 +99,7 @@ function fixture(layout = "sidebar") {
   const functions = [
     extract(adapter, "codexPlusNativePluginNavigationEntry"), extract(adapter, "openCodexPlusNativePluginMarket"),
     extract(fragment("80-session-share.js"), "escapeHtml"),
-    ...["codexPlusNavEntrySpecs", "createCodexPlusSidebarButton", "codexPlusRailTemplateButton", "codexPlusRailPrimaryAnchor", "createCodexPlusRailButton", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation", "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "codexPlusNavEntryReusable", "codexPlusPageIcons"].map(name => extract(navigation, name)),
+    ...["codexPlusNavEntrySpecs", "createCodexPlusSidebarButton", "syncCodexPlusSidebarCustomization", "codexPlusRailTemplateButton", "codexPlusRailPrimaryAnchor", "createCodexPlusRailButton", "installCodexPlusRailNavigation", "installCodexPlusSidebarNavigation", "detachCodexPlusSidebarNavigation", "removeCodexPlusRailNavigation", "codexPlusNavEntryReusable", "codexPlusPageIcons"].map(name => extract(navigation, name)),
     extract(entryNavigation, "installCodexPlusNavigationEntries"),
     ...["scanRelevantSelector", "nodeSelfOrAncestorMatchesScanRelevance", "isScanRelevantNode", "isChatContentMutation", "isVirtualizedTurnMutation", "shouldScheduleScan"].map(name => extract(scheduler, name)),
   ].join("\n");
@@ -245,7 +245,8 @@ test("wide chat history and rail use the same registry through late mount, rebui
   nav.setAttribute("aria-label", "聊天历史记录");
   nav.parentElement.className = "";
   const native = nav.appendChild(new Element("button", { "aria-label": "新聊天", id: "new-chat" }));
-  native.className = "sidebar-item";
+  native.className = "sidebar-item bg-secondary-ghost-hover before:bg-secondary-ghost-hover browser:hover:bg-secondary-ghost-hover";
+  native.setAttribute("aria-current", "page");
   registry.navEntries.set("page", { id: "page", label: "插件", scriptKey: "board", order: 2, pageId: "board" });
   registry.navEntries.set("act", { id: "act", label: "<action>", scriptKey: "actions", order: 1, onActivate: () => calls.push("old") });
   const page = () => document.getElementById("codex-plus-ext-rail-page");
@@ -257,7 +258,11 @@ test("wide chat history and rail use the same registry through late mount, rebui
   assert.deepEqual(sidebar().children.map(n => (n.querySelector("button") || n).getAttribute("aria-label")),
     ["Codex++", "任务面板", "拓展", "推荐内容", "<action>", "插件"]);
   assert.equal(first.parentElement, sidebar());
-  assert.equal(first.firstElementChild.className, native.className);
+  for (const item of sidebar().children) {
+    const button = item.querySelector("button") || item;
+    assert.equal(button.className, "sidebar-item browser:hover:bg-secondary-ghost-hover");
+    assert.equal(button.getAttribute("aria-current"), null);
+  }
   assert.equal(first.firstElementChild.id, "");
   assert.equal(first.firstElementChild.getAttribute("data-codex-plus-ext"), "board");
   assert.match(action().firstElementChild.innerHTML, /&lt;action&gt;/);
@@ -282,4 +287,30 @@ test("wide chat history and rail use the same registry through late mount, rebui
   registry.navEntries.clear(); context.refreshCodexPlusRailNavigation();
   assert.equal(page(), null); assert.equal(action(), null);
   assert.deepEqual(calls, ["tasks", "board", "new"]);
+});
+
+
+test("自定义宽栏只允许三个入口参与编辑，旧数据也不能隐藏或移动推荐内容", () => {
+  const ids = ["home", "tasks", "extensions", "sponsor"];
+  const rows = new Map(ids.map(id => [id, { hidden: id === "sponsor", style: { order: "9" } }]));
+  const wrapper = { querySelector: selector => rows.get(selector.split('"')[1]) };
+  const list = { querySelector: () => null, append(node) { this.group = node; } };
+  const storage = { order: ["sponsor", "tasks", "other", "tasks"], hidden: ["tasks", "sponsor", "other"] };
+  const node = () => ({ children: [], dataset: {}, setAttribute() {}, addEventListener() {}, append(...children) { this.children.push(...children); } });
+  let saved;
+  const sync = vm.runInNewContext(`(${extract(navigation, "syncCodexPlusSidebarCustomization")})`, {
+    codexPlusNavEntrySpecs: () => ids.map(id => ({ id, label: id })), codexPlusRailSponsorId: "sponsor",
+    createCodexPlusSidebarButton: spec => ({ ...node(), ...spec }),
+    localStorage: { getItem: () => JSON.stringify(storage), setItem: (_, value) => { saved = JSON.parse(value); } },
+    document: { querySelector: () => list, createElement: node }, window: { addEventListener() {} },
+  });
+  sync(wrapper, { querySelectorAll: () => [] });
+  assert.equal(rows.get("sponsor").hidden, false);
+  assert.equal(rows.get("sponsor").style.order, "");
+  assert.equal(rows.get("tasks").hidden, true);
+  assert.equal(list.group.dataset.codexPlusExt, "sidebar");
+  assert.deepEqual(list.group.children.map(row => row.children[0].id), ["tasks", "home", "extensions"]);
+  list.group.children[0].children[0].onActivate();
+  assert.deepEqual(saved.hidden, []);
+  assert.deepEqual(saved.order, ["tasks", "home", "extensions"]);
 });

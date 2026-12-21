@@ -47,11 +47,16 @@ fn resident_slot() -> &'static Mutex<Option<ResidentHelper>> {
     SLOT.get_or_init(|| Mutex::new(None))
 }
 
-/// 串行化 ensure：并发调用（多个管理器命令同时触发）时只让一个线程去 bind，
-/// 否则后到的线程会拿到 AddrInUse 并误报失败。
-fn ensure_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+/// 启停共用一把锁。换端口时从取走旧实例到新实例登记之间槽位为空，
+/// 此时退出必须等绑定（含重试）结束，否则停止返回后仍可能启动新实例。
+// 保存当前等待端口交接的取消句柄。新配置、显式停止都会丢弃旧句柄唤醒等待线程。
+type PendingHandover = Option<std::sync::mpsc::Sender<()>>;
+
+fn lock_lifecycle() -> std::sync::MutexGuard<'static, PendingHandover> {
+    static LOCK: OnceLock<Mutex<PendingHandover>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
 }
 
 fn lock_slot() -> std::sync::MutexGuard<'static, Option<ResidentHelper>> {
@@ -62,7 +67,10 @@ fn lock_slot() -> std::sync::MutexGuard<'static, Option<ResidentHelper>> {
 
 /// 常驻 helper 当前监听的端口；没有常驻 helper 时返回 `None`。
 pub fn resident_helper_port() -> Option<u16> {
-    lock_slot().as_ref().map(|helper| helper.port)
+    lock_slot().as_ref().filter(|helper| {
+        helper.thread.as_ref().is_some_and(|thread| !thread.is_finished())
+            && helper.stop.as_ref().is_some_and(|stop| !stop.is_closed())
+    }).map(|helper| helper.port)
 }
 
 /// 确保常驻 helper 监听在 `port` 上。
@@ -72,13 +80,27 @@ pub fn resident_helper_port() -> Option<u16> {
 /// 返回错误，由调用方决定是否降级（不在这里静默换端口，因为该端口已经写进
 /// `config.toml` 的 `base_url`）。
 pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
-    let _ensure_guard = ensure_lock()
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
+    ensure_with_handover(port, false)
+}
+
+/// 管理器升级时旧实例可能在最初一秒之后才停止（#3625）。保留同步结果，
+/// 只在固定端口被占用时限次等候，绝不改写配置或把其它服务认作我们的 helper。
+pub fn ensure_resident_helper_with_handover(port: u16) -> anyhow::Result<()> {
+    ensure_with_handover(port, true)
+}
+
+pub fn cancel_pending_handover() {
+    lock_lifecycle().take();
+}
+
+fn ensure_with_handover(port: u16, handover: bool) -> anyhow::Result<()> {
+    let mut pending = lock_lifecycle();
+    pending.take();
     if resident_helper_port() == Some(port) {
         return Ok(());
     }
-    if let Some(previous) = { lock_slot().take() } {
+    let previous = lock_slot().take();
+    if let Some(previous) = previous {
         stop_helper(previous, "replace");
     }
     let mut attempt = 0u32;
@@ -96,13 +118,58 @@ pub fn ensure_resident_helper(port: u16) -> anyhow::Result<()> {
                 );
                 std::thread::sleep(ADDRESS_IN_USE_RETRY_INTERVAL);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                if handover && crate::launcher::error_is_address_in_use(&error) {
+                    *pending = wait_for_handover(port);
+                }
+                return Err(error);
+            }
         }
     }
 }
 
+fn wait_for_handover(port: u16) -> PendingHandover {
+    use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+    let (stop, cancelled) = channel();
+    let task = std::thread::Builder::new()
+        .name("codex-plus-helper-handover".into())
+        .spawn(move || {
+            for delay in [500, 1000, 2000, 4000, 8000] {
+                if cancelled.recv_timeout(Duration::from_millis(delay)) != Err(RecvTimeoutError::Timeout) {
+                    return;
+                }
+                // 不能在等锁之前判断取消。停止、换端口恰好发生在等锁期间时，旧线程必须退出。
+                let mut pending = lock_lifecycle();
+                if cancelled.try_recv() != Err(TryRecvError::Empty) || lock_slot().is_some() {
+                    return;
+                }
+                match start_helper(port) {
+                    Ok(()) => {
+                        pending.take();
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "resident_helper.handover_ready", serde_json::json!({ "port": port }),
+                        );
+                        return;
+                    }
+                    Err(error) if crate::launcher::error_is_address_in_use(&error) => {}
+                    Err(_) => break,
+                }
+            }
+            let mut pending = lock_lifecycle();
+            if cancelled.try_recv() == Err(TryRecvError::Empty) {
+                pending.take();
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "resident_helper.handover_failed", serde_json::json!({ "port": port }),
+                );
+            }
+        });
+    task.ok().map(|_| stop)
+}
+
 /// 停止常驻 helper。Codex++ 退出时调用；Codex 会话结束不应调用。
 pub fn stop_resident_helper() {
+    let mut pending = lock_lifecycle();
+    pending.take();
     let helper = { lock_slot().take() };
     if let Some(helper) = helper {
         stop_helper(helper, "shutdown");
@@ -117,6 +184,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
         .stack_size(RESIDENT_HELPER_STACK_SIZE)
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
+                .thread_stack_size(RESIDENT_HELPER_STACK_SIZE)
                 .enable_all()
                 .build()
             {
@@ -133,8 +201,8 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                     return;
                 }
                 let scripts_config = crate::user_scripts::default_user_scripts_config_dir().join("user_scripts.json");
-                let revision = || std::fs::read(&scripts_config).ok();
-                let mut scripts_revision = revision();
+                let mut scripts_cache = ScriptsConfigCache::new(scripts_config);
+                let mut scripts_revision = scripts_cache.revision().await;
                 let mut models_revision = crate::gateway::store::discovered_models_revision();
                 let _ = ready_tx.send(Ok(()));
                 // 启动时先记录拓展基线，不主动改写 Agent 配置；
@@ -146,7 +214,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                     tokio::select! {
                         _ = &mut stop_rx => break,
                         _ = interval.tick() => {
-                            let next_scripts = revision();
+                            let next_scripts = scripts_cache.revision().await;
                             let next_models = crate::gateway::store::discovered_models_revision();
                             if next_scripts != scripts_revision || next_models != models_revision || providers.is_none() {
                                 let previous = providers.clone();
@@ -184,6 +252,7 @@ fn start_helper(port: u16) -> anyhow::Result<()> {
                         }
                     }
                 }
+                crate::gateway::skydive::shutdown().await;
                 hooks.shutdown_helper(port).await;
             });
         })
@@ -232,5 +301,56 @@ fn stop_helper(mut helper: ResidentHelper, reason: &str) {
     }
     if let Some(thread) = helper.thread.take() {
         let _ = thread.join();
+    }
+}
+
+struct ScriptsConfigCache {
+    path: std::path::PathBuf,
+}
+
+impl ScriptsConfigCache {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path }
+    }
+
+    /// 异步读取配置摘要，避免阻塞常驻单线程 Tokio 循环，同时能识别等长且 mtime 相同的原地改写。
+    async fn revision(&mut self) -> Option<[u8; 32]> {
+        let bytes = tokio::fs::read(&self.path).await.ok()?;
+        use sha2::Digest;
+        let hash: [u8; 32] = sha2::Sha256::digest(&bytes).into();
+        Some(hash)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scripts_config_cache_detects_equal_length_same_mtime_rewrites() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("user_scripts.json");
+        let mut cache = ScriptsConfigCache::new(path.clone());
+
+        assert_eq!(cache.revision().await, None);
+
+        let a = br#"{"enabled":true }"#;
+        let b = br#"{"enabled":false}"#;
+        assert_eq!(a.len(), b.len());
+        tokio::fs::write(&path, a).await.unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let first = cache.revision().await;
+        assert!(first.is_some());
+        assert_eq!(cache.revision().await, first);
+
+        // 等长且修改时间相同的原地改写也必须立即察觉。
+        tokio::fs::write(&path, b).await.unwrap();
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
+        let second = cache.revision().await;
+        assert!(second.is_some());
+        assert_ne!(second, first);
+
+        tokio::fs::remove_file(&path).await.unwrap();
+        assert_eq!(cache.revision().await, None);
     }
 }

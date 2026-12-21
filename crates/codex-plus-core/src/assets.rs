@@ -143,12 +143,9 @@ const GLASS_VISION_RENDERER: &str =
     include_str!("../../../assets/inject/upstream/glass-vision/renderer-inject.js");
 const DREAM_SKIN_COMMUNITY_COMPAT_CSS: &str =
     include_str!("../../../assets/inject/dream-skin-community-compat.css");
-#[cfg(windows)]
-const DREAM_SKIN_DEFAULT_IMAGE: &[u8] =
-    include_bytes!("../../../assets/inject/upstream/dream-skin/windows/dream-reference.jpg");
-#[cfg(not(windows))]
-const DREAM_SKIN_DEFAULT_IMAGE: &[u8] =
-    include_bytes!("../../../assets/inject/upstream/dream-skin/macos/portal-hero.png");
+// 没有安装示例或自定义媒体时只给渲染器一个透明像素，不预装人物壁纸。
+const EMPTY_WALLPAPER: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
 const PET_REAL_MOUSE_SCRIPT: &str = include_str!("../../../assets/inject/pet-real-mouse-inject.js");
 const API_QUOTA_GATE_SCRIPT: &str = include_str!("../../../assets/inject/api-quota-gate.js");
 const NATIVE_FAST_UNLOCK_SCRIPT: &str = concat!(
@@ -191,11 +188,27 @@ pub fn renderer_script() -> &'static str {
     RENDERER_SCRIPT
 }
 
-pub fn dream_skin_default_image() -> (&'static str, &'static [u8]) {
-    #[cfg(windows)]
-    return ("image/jpeg", DREAM_SKIN_DEFAULT_IMAGE);
-    #[cfg(not(windows))]
-    return ("image/png", DREAM_SKIN_DEFAULT_IMAGE);
+/// 只在用户安装后拼入同一作用域。默认产物没有皮肤运行时，不拉取或执行远程脚本。
+fn renderer_for_settings(settings: &BackendSettings) -> &'static str {
+    if !settings.dream_skin_installed() {
+        return renderer_script();
+    }
+    const SLOT: &str = "  // Dream skin runtime: optional module (#3825).";
+    const MODULE: &str = include_str!("../../../assets/inject/dream-skin-runtime.js");
+    static WITH_SKIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    WITH_SKIN.get_or_init(|| renderer_script().replacen(SLOT, MODULE, 1))
+}
+
+fn blank_wallpaper() -> (&'static str, Vec<u8>) {
+    ("image/png", base64::engine::general_purpose::STANDARD.decode(EMPTY_WALLPAPER).unwrap())
+}
+
+pub(crate) fn dream_skin_default_image_at(state_dir: &Path) -> (&'static str, Vec<u8>) {
+    crate::dream_skin_market::sample::installed(state_dir).unwrap_or_else(blank_wallpaper)
+}
+
+pub fn dream_skin_default_image() -> (&'static str, Vec<u8>) {
+    dream_skin_default_image_at(&crate::paths::default_app_state_dir())
 }
 
 pub fn dream_skin_art_data_uri(settings: &BackendSettings) -> String {
@@ -213,7 +226,7 @@ pub fn dream_skin_art_data_uri(settings: &BackendSettings) -> String {
         return data_uri;
     }
     let (content_type, image) = dream_skin_default_image();
-    image_data_uri(content_type, image)
+    image_data_uri(content_type, &image)
 }
 
 fn dream_skin_file_data_uri(path: &Path) -> Option<String> {
@@ -299,8 +312,8 @@ fn dream_skin_target_runtime_script(settings: &BackendSettings, include_art: boo
         .and_then(crate::dream_skin::video_mime).is_some()
         && crate::dream_skin::is_managed_dream_skin_image(media_path, &crate::paths::default_app_state_dir());
     let static_art = if video {
-        let (mime, bytes) = dream_skin_default_image();
-        serde_json::to_string(&image_data_uri(mime, bytes)).unwrap()
+        let (mime, bytes) = blank_wallpaper();
+        serde_json::to_string(&image_data_uri(mime, &bytes)).unwrap()
     } else {
         "window.__CODEX_PLUS_DREAM_SKIN_ART__".into()
     };
@@ -655,7 +668,17 @@ pub fn hide_official_usage_alert_config(settings: &BackendSettings) -> bool {
 }
 
 pub fn force_chinese_locale_config(settings: &BackendSettings) -> Value {
-    json!({ "enabled": settings.codex_app_force_chinese_locale, "locale": "zh-CN" })
+    // 「Codex 界面语言」下拉的四种模式（旧版布尔已迁移成字符串，见 settings.rs）。
+    // system = 跟随系统：打开强制但 locale 为 null（写入 localeOverride = null，走系统语言）。
+    // zh-CN / zh-TW = 强制对应语言包；off = 不修改。
+    match settings.codex_app_force_chinese_locale.as_str() {
+        "system" => json!({ "enabled": true, "locale": null }),
+        "zh-CN" | "zh-TW" => json!({
+            "enabled": true,
+            "locale": settings.codex_app_force_chinese_locale
+        }),
+        _ => json!({ "enabled": false, "locale": null }),
+    }
 }
 
 /// Statsig 已知开关清单（中文说明 + 默认是否覆盖），见 assets/statsig-gates.json。
@@ -761,8 +784,11 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
         .map(|value| format!("window.__CODEX_PLUS_INSTANCE_LABEL__ = {value};\n"))
         .unwrap_or_default();
     let dream_skin_art = dream_skin_art_data_uri(settings);
-    let dream_skin_art_signature = dream_skin_art_content_signature(settings);
-    let dream_skin_theme = dream_skin_theme_json(settings);
+    let (dream_skin_art_signature, dream_skin_theme) = if settings.codex_app_dream_skin_enabled {
+        (dream_skin_art_content_signature(settings), dream_skin_theme_json(settings))
+    } else {
+        (String::new(), "{}".to_string())
+    };
     let dream_skin_target_runtime = dream_skin_target_runtime_after_document_ready(settings);
     let paste_fix = paste_fix_enabled_config(settings);
     let force_chinese_locale = force_chinese_locale_config(settings);
@@ -771,7 +797,7 @@ pub fn injection_script_with_settings(helper_port: u16, settings: &BackendSettin
     // 注入脚本同时登记为新文档脚本，桥接连接又总是先发 Page.enable（见 bridge::install_bridge），
     // 所以页面每次刷新它都会在根节点建立之前执行一次：DOM 增强必须等文档就绪，不能访问空的根节点。
     // 实时注入时 body 已在，包这一层等于立即执行。以前只在开了原生 Fast / 输入预测时才包（那时才发 Page.enable）。
-    let renderer_runtime = renderer_after_document_ready(renderer_script());
+    let renderer_runtime = renderer_after_document_ready(renderer_for_settings(settings));
     let stepwise_runtime =
         if settings.codex_app_stepwise_enabled || settings.codex_app_answer_outline_enabled {
             stepwise_script()
@@ -841,7 +867,7 @@ pub fn dream_skin_art_content_signature(settings: &BackendSettings) -> String {
     {
         return dream_skin_content_signature(&bytes);
     }
-    dream_skin_content_signature(DREAM_SKIN_DEFAULT_IMAGE)
+    dream_skin_content_signature(&dream_skin_default_image().1)
 }
 
 pub fn dream_skin_runtime_content_signature(settings: &BackendSettings) -> String {

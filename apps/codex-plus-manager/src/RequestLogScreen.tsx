@@ -11,6 +11,7 @@ import { AgentGlyph, useGatewayPayload } from "./hub-shared";
 import {
   agentName,
   groupDisplayName,
+  providerDisplayName,
   formatQueueWait,
   formatRequestCost,
   maskAccountName,
@@ -32,11 +33,11 @@ import { usePolling } from "./use-polling";
 import { Menu, MenuItem } from "./ManagementPages";
 import { errorText } from "@/lib/utils";
 import { mergeRequestLogDelta, reuseRequestLogEntries, type RequestLogCursor } from "./request-log-merge";
-import { getLanguage, t, tf } from "@/i18n";
+import { intlLocale, t, tf } from "@/i18n";
 import { CxCard, CxEmpty, CxFilters, CxLoading, CxToolbar } from "./cx-layout";
 import { RequestBodyInspector, type RequestBodyInspectorPoolItem } from "./RequestBodyInspector";
 import type { RequestLogEntry, Status } from "./app-types";
-import { requestDiagnostic, requestDispatch, requestPurpose } from "./request-purpose";
+import { isPayloadTooLarge, requestDiagnostic, requestDispatch, requestErrorSummary, requestPayloadFacts, requestPurpose } from "./request-purpose";
 import { requestLogAgent } from "./app-shared";
 
 type RequestLogsResult = {
@@ -61,7 +62,7 @@ function formatRequestLogTime(timestampMs: number) {
     date.getFullYear() === now.getFullYear()
     && date.getMonth() === now.getMonth()
     && date.getDate() === now.getDate();
-  const time = date.toLocaleTimeString(getLanguage() === "en" ? "en-US" : "zh-CN", { hour12: false });
+  const time = date.toLocaleTimeString(intlLocale(), { hour12: false });
   return sameDay ? time : `${date.getMonth() + 1}/${date.getDate()} ${time}`;
 }
 
@@ -153,24 +154,17 @@ function isImageRequest(entry: { wireApi?: string }): boolean {
 const REQUEST_LOG_LIMIT = 300;
 const REQUEST_LOG_POLL_MS = 2000;
 
-/** 失败请求在列表里直接显示的错误摘要：上游返回 JSON 时取里面的 message，否则取第一行。 */
+/** 失败请求在列表里直接显示的错误摘要（JSON 取 message、HTML 错误页取标题，逻辑见 request-purpose.ts）。 */
 function requestLogErrorSummary(error: string): string {
-  const text = error.trim();
-  try {
-    const value = JSON.parse(text) as { error?: { message?: unknown } | string; message?: unknown };
-    const message = typeof value.error === "string" ? value.error : value.error?.message ?? value.message;
-    if (typeof message === "string" && message.trim()) return message.trim();
-  } catch {
-    // 不是 JSON，按原文处理。
-  }
-  return text.split("\n")[0] ?? text;
+  return requestErrorSummary(error);
 }
 
 type RequestLogRowProps = {
   entry: RequestLogEntry;
-  /** 模型名、上游模型名的展示名（分组别名），父组件按 entries 缓存好传进来。 */
+  /** 模型名、上游模型名与供应商当前展示名，父组件按 entries 缓存好传进来。 */
   model: string;
   upstream: string;
+  provider: string;
   expanded: boolean;
   /** 只有进行中的行用得到（算已用时）；其它行传 0，免得每秒跟着重渲染。 */
   nowMs: number;
@@ -180,14 +174,15 @@ type RequestLogRowProps = {
 };
 
 /** 请求日志的一行（含展开的明细）。按 props 记忆：自动刷新时只有变了的行（进行中、新来的）才重渲染。 */
-const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expanded, nowMs, onToggle, pool, onReplayed }: RequestLogRowProps) {
+const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, provider, expanded, nowMs, onToggle, pool, onReplayed }: RequestLogRowProps) {
   const running = entry.state === "running";
   const detailId = `request-log-detail-${entry.id}`;
   const purpose = requestPurpose(entry);
   const safeError = useMemo(() => maskRequestText(entry.error ?? ""), [entry.error]);
   const errorSummary = safeError ? requestLogErrorSummary(safeError).slice(0, 180) : "";
   const retryReasons = maskRequestText(requestLogRetryReasons(entry));
-  const provider = maskAccountName(maskRequestText(entry.relayName));
+  const payloadFacts = requestPayloadFacts(entry);
+  const payloadTooLarge = isPayloadTooLarge(entry);
   const [copiedField, setCopiedField] = useState<"id" | "error" | "diagnostic" | null>(null);
   const copyTimerRef = useRef<number | null>(null);
   useEffect(() => () => {
@@ -347,7 +342,24 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, expa
                 </button>
               </div>
             ) : null}
+            {payloadTooLarge ? (
+              <div className="request-log-diagnostic" role="note" style={{ display: "block", lineHeight: 1.6 }}>
+                <strong>{t("请求体超过上游大小限制（HTTP 413）")}</strong>
+                <div>{t("这是上游中转（如 OpenResty / Nginx 的 client_max_body_size）拒绝了过大的请求，不是 Codex++ 本地代理的上限。")}</div>
+                <div>{t("可在供应商「高级兼容选项」中开启「大图压缩」或「上游 Zstd 请求体压缩」，或在 Codex 中执行 /compact、新开会话来缩小请求体。")}</div>
+              </div>
+            ) : null}
             <dl>
+              {payloadFacts ? (
+                <div>
+                  <dt>{t("请求体")}</dt>
+                  <dd>
+                    {payloadFacts.bodySize}
+                    {payloadFacts.imageCount > 0 ? ` · ${payloadFacts.imageSize ? tf("图片 {0} 张 / {1}", [payloadFacts.imageCount, payloadFacts.imageSize]) : tf("图片 {0} 张", [payloadFacts.imageCount])}` : ""}
+                    {payloadFacts.shrunk ? ` · ${t("已自动压缩重试")}` : ""}
+                  </dd>
+                </div>
+              ) : null}
               <div>
                 <dt>{t("请求 ID")}</dt>
                 <dd>
@@ -502,7 +514,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   }, [hasRunning]);
 
   const { sinceMs, untilMs } = usageRangeBounds(range);
-  const localDate = (ms: number) => new Date(ms).toLocaleDateString(getLanguage() === "en" ? "en-US" : "zh-CN");
+  const localDate = (ms: number) => new Date(ms).toLocaleDateString(intlLocale());
   const rangeLabel = sinceMs === null ? t("全部时间") : untilMs === null
     ? tf("本地时间 {0} 00:00 至今", [localDate(sinceMs)])
     : tf("本地时间 {0} 全天", [localDate(sinceMs)]);
@@ -624,13 +636,17 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
   // 筛的时间段（或点进来的那一项）比日志里最早的一条还早：日志里看到的比统计少。
   const partial = oldestMs !== null && (sinceMs ?? 0) < oldestMs && (range !== "all" || relayFilter !== null || modelFilter !== "");
 
-  // 模型展示名（分组别名）按 entries 和网关数据算一次，行组件和搜索都用它，不再每行每次渲染线性查找。
+  // 模型展示名（分组别名）与供应商当前展示名按 entries 和网关数据算一次，行组件和搜索都用它，不再每行每次渲染线性查找。
   const displayNames = useMemo(() => {
-    const names = new Map<string, { model: string; upstream: string }>();
+    const names = new Map<string, { model: string; upstream: string; provider: string; rawProvider: string }>();
     for (const entry of entries) {
+      const currentProvider = providerDisplayName(payload, entry.relayId);
+      const resolvedProvider = currentProvider ?? (entry.relayName || entry.relayId || "");
       names.set(entry.id, {
         model: maskRequestText(groupDisplayName(payload, entry.model) ?? entry.model),
         upstream: maskRequestText(groupDisplayName(payload, entry.upstreamModel) ?? entry.upstreamModel),
+        provider: maskAccountName(maskRequestText(resolvedProvider)),
+        rawProvider: currentProvider ?? "",
       });
     }
     return names;
@@ -695,7 +711,10 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         t(requestDispatch(entry)),
         displayNames.get(entry.id)?.model,
         displayNames.get(entry.id)?.upstream,
+        displayNames.get(entry.id)?.provider,
+        displayNames.get(entry.id)?.rawProvider,
         entry.relayName,
+        entry.relayId,
         entry.path,
         entry.threadId ?? "",
         entry.threadTitle ?? "",
@@ -801,7 +820,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         <div className="request-log-chips">
           {relayFilter ? (
             <button className="request-log-chip" onClick={() => setRelayFilter(null)} title={t("去掉这个筛选")} type="button">
-              {tf("供应商：{0}", [relayFilter.unknown ? t("未知") : maskAccountName(maskRequestText(relayFilter.label))])}
+              {tf("供应商：{0}", [relayFilter.unknown ? t("未知") : maskAccountName(maskRequestText(providerDisplayName(payload, relayFilter.id) ?? relayFilter.label))])}
               <X aria-hidden="true" className="h-3 w-3" />
             </button>
           ) : null}
@@ -847,6 +866,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                     onReplayed={() => void load(false)}
                     onToggle={toggleExpanded}
                     pool={inspectorPool}
+                    provider={names?.provider ?? maskAccountName(maskRequestText(entry.relayName || entry.relayId || ""))}
                     upstream={names?.upstream ?? entry.upstreamModel}
                   />
                 );
@@ -869,7 +889,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         <p className="field-hint request-log-note">
           {rangeLabel}{more || partial ? " · " : ""}
           {more ? tf("只显示最近 {0} 条。", [REQUEST_LOG_LIMIT]) : ""}
-          {partial && oldestMs ? tf("请求日志按大小滚动，最早只到 {0}；更早的请求只计入统计。", [new Date(oldestMs).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })]) : ""}
+          {partial && oldestMs ? tf("请求日志按大小滚动，最早只到 {0}；更早的请求只计入统计。", [new Date(oldestMs).toLocaleString(intlLocale(), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })]) : ""}
         </p>
       ) : null}
     </div>

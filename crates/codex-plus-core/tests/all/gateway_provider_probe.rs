@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use codex_plus_core::gateway::apply::{ProviderInput, create_provider, set_provider_limits};
 use codex_plus_core::gateway::key_pool::{self, KeyLimitState, KeyRef};
 use codex_plus_core::gateway::probe::{
-    probe_provider, probe_provider_with_timeout, probe_reasoning_levels,
+    ProbeOptions, probe_provider, probe_provider_with_timeout, probe_reasoning_levels, probe_with_options,
 };
 use codex_plus_core::gateway::speed;
 use codex_plus_core::gateway::store::{GatewaySettings, GatewayStore, KeyRotationMode};
@@ -219,6 +219,7 @@ async fn success_reports_reply_and_timings_without_touching_routing_state() {
     let key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     let limits = gateway(&store).provider(&id).unwrap().key_limits();
@@ -227,6 +228,135 @@ async fn success_reports_reply_and_timings_without_touching_routing_state() {
         KeyLimitState::Free,
         "测试请求不占 RPM 名额"
     );
+}
+
+#[tokio::test]
+async fn successful_probe_reports_only_the_tested_key_and_model_cooldown() {
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Gemini Probe Cooldown", base, RelayProtocol::ChatCompletions, &[KEY_A, KEY_B],
+    ));
+    let gateway = gateway(&store);
+    let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);
+    let key = &keys.iter().find(|item| item.key.key_id == "key-2").unwrap().key;
+    key_pool::record_failure(key, "probe-default",
+        &key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(90)) },
+        Instant::now());
+    let upstream = tokio::spawn(serve(listener, (0..3)
+        .map(|_| reply(200, "text/event-stream", chat_stream("OK"))).collect()));
+    for (key_id, model, cooling) in [
+        ("key-2", "probe-default", true),
+        ("key-1", "probe-default", false),
+        ("key-2", "probe-other", false),
+    ] {
+        let result = probe_provider(&BackendSettings::default(), &gateway, &id, model, Some(key_id))
+            .await.unwrap();
+        assert!(result.ok);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(value["cooldownSeconds"].as_u64().is_some_and(|secs| secs > 0), cooling);
+    }
+    assert_eq!(upstream.await.unwrap().len(), 3);
+    assert!(key_pool::cooling_remaining(key, "probe-default", Instant::now()).is_some());
+    key_pool::reset(&id);
+}
+
+#[tokio::test]
+async fn explicit_gemini_retest_only_recovers_the_tested_rate_limit_after_a_complete_reply() {
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Gemini Rate Recovery", base, RelayProtocol::Gemini, &[KEY_A, KEY_B],
+    ));
+    let gateway = gateway(&store);
+    let keys = key_pool::expand_keys(&gateway.provider(&id).unwrap().relay);
+    let wait = key_pool::FailureClass::RateLimited { retry_after: Some(Duration::from_secs(90)) };
+    for candidate in &keys {
+        for model in ["probe-default", "probe-other"] {
+            key_pool::record_failure(&candidate.key, model, &wait, Instant::now());
+        }
+    }
+    let chunk = |finish: &str| {
+        let candidate = json!({"content":{"parts":[{"text":"OK"}]},"finishReason":finish});
+        reply(200, "text/event-stream", format!("data: {}\n\n", json!({"candidates":[candidate]})))
+    };
+    let upstream = tokio::spawn(serve(listener, vec![
+        chunk("STOP"), chunk("MAX_TOKENS"), chunk("STOP"),
+    ]));
+    for (recover, expected) in [(false, false), (true, false), (true, true)] {
+        let result = probe_with_options(
+            &BackendSettings::default(), &gateway, &id, "probe-default",
+            ProbeOptions { key_id: Some("key-2"), recover_rate_limit: recover, ..Default::default() },
+            Duration::from_secs(5),
+        ).await.unwrap();
+        assert!(result.ok, "{}", result.error);
+        assert_eq!(result.rate_limit_recovered, expected);
+        assert_eq!(result.can_recover_rate_limit, !recover);
+        assert_eq!(result.cooldown_seconds.is_none(), expected);
+    }
+    for candidate in &keys {
+        let cooling = |model| key_pool::cooling_remaining(&candidate.key, model, Instant::now()).is_some();
+        assert_eq!(cooling("probe-default"), candidate.key.key_id != "key-2");
+        assert!(cooling("probe-other"));
+    }
+    assert_eq!(upstream.await.unwrap().len(), 3);
+    key_pool::reset(&id);
+}
+
+#[tokio::test]
+async fn direct_catalog_uses_the_one_off_key_after_balance_denial() {
+    use codex_plus_core::model_catalog::fetch_relay_profile_model_ids;
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Direct Catalog Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let original = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"direct-model"}]}"#),
+    ]));
+    let error = fetch_relay_profile_model_ids(&original).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    let alternate = original.api_keys[1].clone();
+    let mut lookup = original.clone();
+    lookup.active_api_key_id = alternate.id.clone();
+    lookup.api_key = alternate.api_key.clone();
+    lookup.api_keys = vec![alternate];
+    let (models, _) = fetch_relay_profile_model_ids(&lookup).await.unwrap();
+    assert_eq!(models, ["direct-model"]);
+    let requests = upstream.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (req, key) in requests.iter().zip([KEY_A, KEY_B]) {
+        assert!(req.request_line.starts_with("GET /v1/models "));
+        assert!(req.header("authorization").is_some_and(|h| h == format!("Bearer {key}")));
+    }
+    assert_eq!(original.api_keys.len(), 2);
+    assert_eq!(original.selected_api_key().unwrap().api_key, KEY_A);
+}
+
+#[tokio::test]
+async fn catalog_can_retry_with_a_saved_key_without_modifying_the_active_key_or_models() {
+    use codex_plus_core::gateway::model_sync::{catalog_relay, preview_provider_models_with_key};
+    let (listener, base) = listen().await;
+    let (_temp, store, id) = setup(input(
+        "Catalog Scoped Key", base, RelayProtocol::Responses, &[KEY_A, KEY_B],
+    ));
+    let before = gateway(&store).provider(&id).unwrap().relay.clone();
+    let upstream = tokio::spawn(serve(listener, vec![
+        reply(403, "application/json", r#"{"error":{"message":"Insufficient account balance"}}"#),
+        reply(200, "application/json", r#"{"data":[{"id":"working-model"}]}"#),
+    ]));
+    assert!(catalog_relay(&store, &id, Some("removed-key")).is_err());
+    let error = preview_provider_models_with_key(&store, &id, None).await.unwrap_err().to_string();
+    assert!(error.contains("403") && error.contains("余额"), "{error}");
+    assert!(!error.contains(KEY_A) && !error.contains(KEY_B));
+    let preview = preview_provider_models_with_key(&store, &id, Some("key-2")).await.unwrap();
+    assert_eq!(preview.upstream, ["working-model"]);
+    let seen = upstream.await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[0].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_A}")));
+    assert!(seen[1].header("authorization").is_some_and(|h| h == format!("Bearer {KEY_B}")));
+    let after = gateway(&store).provider(&id).unwrap().relay.clone();
+    assert_eq!(before.active_api_key_id, after.active_api_key_id);
+    assert_eq!(before.model_list, after.model_list);
 }
 
 #[tokio::test]
@@ -242,6 +372,7 @@ async fn auth_failure_uses_only_the_chosen_key_and_names_it() {
     let first_key = KeyRef {
         relay_id: id.clone(),
         key_id: "key-1".into(),
+        purpose: Default::default(),
         fingerprint: key_pool::fingerprint(KEY_A),
     };
     key_pool::record_success(&first_key, "", Some("probe-conversation"));
@@ -537,13 +668,43 @@ async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_n
         let upstream = tokio::spawn(serve(listener, vec![
             reply(200, "text/event-stream", "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n"),
             reply(200, "application/json", json!({"models": [{"slug": "gpt-6.1-sol"}]}).to_string()),
+            reply(400, "application/json\r\nOpenAI-Model: astra-pro1-exp", json!({
+                "error":{"message":"Audio input is not supported by this model."}
+            }).to_string()),
+            reply(200, "text/event-stream", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"model\":\"astra-long-suffix\"}}\n\n"),
         ]));
         // The first gateway request must not rely on model discovery to prepare the cache.
         let result = probe_provider(&BackendSettings::default(), &gateway, &relay.id, "gpt-6.1-sol", None).await.unwrap();
         assert!(result.ok, "{result:?}");
         let (models, _) = codex_plus_core::model_catalog::fetch_relay_profile_model_ids(&relay).await.unwrap();
         assert_eq!(models, ["gpt-6.1-sol"]);
+        let mut extra = serde_json::from_str::<Value>(&relay.auth_contents).unwrap();
+        extra["tokens"]["account_id"] = json!("synthetic-secondary");
+        gateway.providers[0].relay.accounts.push(codex_plus_core::settings::RelayAccount {
+            id: "additional".into(),
+            name: "Additional".into(),
+            auth_contents: extra.to_string(),
+        });
+        store.save(&gateway).unwrap();
+        let settings = BackendSettings::default();
+        let probe = |account| probe_with_options(
+            &settings, &gateway, &relay.id, "gpt-6.3-astra",
+            ProbeOptions { audio: true, account_id: Some(account), ..Default::default() },
+            Duration::from_secs(10),
+        );
+        assert!(probe("missing").await.is_err());
+        let denied = probe("official").await.unwrap();
+        assert_eq!(denied.category, "audio_unsupported");
+        assert_eq!(denied.reported_models[0].model, "astra-pro1-exp");
+        let accepted = probe("additional").await.unwrap();
+        assert!(accepted.ok && accepted.audio);
+        assert_eq!(accepted.reported_models[0].model, "astra-long-suffix");
         let seen = tokio::time::timeout(Duration::from_secs(5), upstream).await.unwrap().unwrap();
+        assert_eq!(seen.len(), 4);
+        for request in &seen[2..] {
+            assert_eq!(request.body["input"][0]["content"][1]["type"], "input_audio");
+        }
+        assert_eq!(seen[3].header("chatgpt-account-id").as_deref(), Some("synthetic-secondary"));
         let version = codex_plus_core::gateway::chatgpt_backend::codex_version(temp.path()).await;
         // 本机安装的 Codex 更新时会取安装版本（#3178），所以缓存版本只是下限。
         if cached_version == "0.124.0" {
@@ -556,7 +717,7 @@ async fn first_official_probe_and_catalog_negotiate_one_version_despite_an_old_n
             );
         }
         assert!(seen[1].request_line.contains(&format!("client_version={version}")));
-        for request in &seen {
+        for request in &seen[..3] {
             assert_eq!(request.header("version").as_deref(), Some(version.as_str()));
             assert!(request.header("user-agent").unwrap().starts_with(&format!("codex_cli_rs/{version} ")));
             assert_eq!(request.header("chatgpt-account-id").as_deref(), Some("synthetic-workspace"));

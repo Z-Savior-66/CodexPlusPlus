@@ -232,6 +232,41 @@ function groupEditor() {
   return { ui, settings, editor };
 }
 
+test("模型组编辑器默认专属，勾选客户端后提示同名冲突，只提交已选客户端", async () => {
+  const data = payload();
+  const saved: string[][] = [];
+  data.agentGroups = [
+    { agent: "codex", name: "Codex", connected: true, customized: false, sharedFrom: {}, groups: [], unavailable: {} },
+    { agent: "claude", name: "Claude", connected: true, customized: true, sharedFrom: {}, groups: [
+      { id: "daily", name: "Daily", mode: "inOrder", members: [{ model: "gpt-5.5", weight: 1 }] },
+    ], unavailable: {} },
+    { agent: "grok", name: "Grok", connected: false, customized: false, sharedFrom: {}, groups: [], unavailable: {} },
+  ];
+  const ui = gatewayUI(async (command, args) => {
+    assert.equal(command, "save_gateway_group");
+    assert.equal(args.agent, "codex");
+    saved.push(args.group.sharedWith);
+    return { status: "ok", message: "", ...data };
+  });
+  ui.publishGatewayPayload(data);
+  const page = ui.mount(ui.GatewayPage, { tab: "routing", notify: () => {} })();
+  const settings = ui.mount(ui.mount(find(page, p => p.view === "settings"))());
+  action(settings(), "新建组").onClick();
+  const editor = ui.mount(find(settings(), p => p.onSave));
+  find(editor(), p => p.autoFocus).props.onChange({ currentTarget: { value: "Daily" } });
+  find(editor(), p => p.onAdd && p.members).props.onAdd(["gpt-5.5"]);
+  assert.equal(action(editor(), "Claude")["aria-pressed"], false);
+  action(editor(), "Claude").onClick();
+  assert.match(text(editor()), /Claude 已有同名或同 ID/);
+  assert.equal(find(editor(), p => p.type === "submit").props.disabled, true);
+  action(editor(), "Grok").onClick();
+  action(editor(), "Claude").onClick();
+  assert.equal(find(editor(), p => p.type === "submit").props.disabled, false);
+  find(editor(), p => p.onSubmit).props.onSubmit({ preventDefault() {} });
+  await settle();
+  assert.deepEqual(saved, [["grok"]]);
+});
+
 test("权重输入编辑时保留原文，失焦时回退到有效值并规范为正整数", () => {
   const { editor } = groupEditor();
   action(editor(), "按权重").onClick();
@@ -339,12 +374,17 @@ test("共享供应商按公开资料填写窗口，只更新命中模型，保�
   }]]);
 });
 
-test("生图模型在 Agent 接入里按 Agent 选；共享供应商按模型改思考等级，存的是和直连模式同格式的模型资料", () => {
+test("Agent 接入只保留生图设置跳转，统一管理生图模型，独立保存思考等级", () => {
   const agents = read("GatewayAgents.tsx");
-  assert.match(agents, /"save_gateway_image_model", \{ agent, model: next \}/);
-  assert.match(agents, /"save_gateway_image_inline", \{ agent, enabled: !inlineUrls \}/, "生图链接转数据可以按 Agent 关掉");
-  assert.match(agents, /\{ value: "off", label: t\("关闭"\)/);
-  assert.match(agents, /agent\.agent === "codex" \? <ImageModelRow/, "目前只有 Codex 会发生图请求");
+  assert.doesNotMatch(agents, /save_gateway_image_model|save_gateway_image_inline|<ImageModelRow/);
+  assert.match(agents, /onClick=\{openImageSettings\}/);
+  const image = read("ManagementPages.tsx");
+  assert.match(image, /options=\{imageModelOptions\(agentModels\[agent\]\)\}/);
+  assert.match(image, /value=\{agentModels\[agent\]\}/);
+  assert.match(image, /<Switch label=\{t\("图片链接转成图片数据"\)\} on=\{inlineUrls\}/);
+  assert.match(image, /Object\.entries\(agentModels\)\.filter\(\(\[, model\]\) => model !== "off"\)/);
+  assert.doesNotMatch(image, /value: "off", label: t\("关闭生图"/);
+  assert.equal(agents.match(/使用 Codex 原生设置或默认模型，不一定跟随主对话供应商/g)?.length, 2);
   assert.doesNotMatch(read("GatewayPage.tsx"), /save_gateway_image_model/, "本地服务设置里不再有全局的生图模型");
   assert.match(read("GatewayProviders.tsx"), /const chatModels = entry\.models\.filter/, "供应商详情里生图模型单独一行");
   const dialog = read("ProviderReasoningDialog.tsx");

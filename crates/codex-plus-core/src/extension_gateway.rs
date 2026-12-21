@@ -11,6 +11,189 @@ use serde_json::{Value, json};
 
 use crate::user_scripts::{ExtensionGatewayMiddleware, UserScriptManager};
 
+mod open_limit;
+
+/// 本机单独授权，不随 settings.json 导入、同步，也不经桥接设置补丁写入。
+fn policy_mode_path() -> std::path::PathBuf {
+    crate::paths::default_app_state_dir().join("gateway-request-policy-v1")
+}
+
+const POLICY_ENABLED: &[u8] = b"enabled-v1";
+
+fn read_policy_mode(path: &std::path::Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() == POLICY_ENABLED.len() as u64 => {
+            Ok(std::fs::read(path)? == POLICY_ENABLED)
+        }
+        Ok(_) => Ok(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn request_policy_mode() -> std::io::Result<bool> {
+    read_policy_mode(&policy_mode_path())
+}
+
+pub fn set_request_policy_mode(enabled: bool, confirmed: bool) -> anyhow::Result<()> {
+    write_policy_mode(&policy_mode_path(), enabled, confirmed)
+}
+
+fn write_policy_mode(path: &std::path::Path, enabled: bool, confirmed: bool) -> anyhow::Result<()> {
+    anyhow::ensure!(!enabled || confirmed, "开启网关拓展开发者模式需要确认");
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        anyhow::ensure!(meta.is_file(), "网关拓展授权文件必须是普通文件");
+    }
+    crate::settings::atomic_write(path, if enabled { POLICY_ENABLED } else { b"disabled" })
+}
+
+/// 只允许收紧本次代理调用的上限。Node 的输出不是可信输入，Rust 再验证一次。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RequestLimits {
+    pub max_retries: Option<u32>,
+    pub max_concurrent_opens: Option<usize>,
+    pub open_timeout: Option<Duration>,
+}
+
+impl RequestLimits {
+    fn from_runner(enabled: bool, result: &Value) -> Self {
+        if !enabled {
+            return Self::default();
+        }
+        let limits = &result["requestLimits"];
+        Self {
+            max_retries: limits.get("maxRetries").and_then(Value::as_u64)
+                .filter(|&n| n <= 20).map(|n| n as u32),
+            max_concurrent_opens: limits.get("maxConcurrentOpens").and_then(Value::as_u64)
+                .filter(|n| (1..=64).contains(n)).map(|n| n as usize),
+            open_timeout: limits.get("openTimeoutMs").and_then(Value::as_u64)
+                .filter(|n| (100..=600_000).contains(n)).map(Duration::from_millis),
+        }
+    }
+}
+
+#[cfg(test)]
+mod request_policy_tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_response_keeps_summary_compaction_and_tool_namespaces() {
+        use crate::protocol_proxy::{
+            chat_completion_to_response_with_request, request_has_compaction_trigger,
+            trim_response_context,
+        };
+        let mut request = json!({
+            "model": "test", "stream": true, "prompt_cache_key": "thread",
+            "instructions": "instructions", "reasoning": {"effort":"high"},
+            "tools": [{"type":"function","name":"lookup"}],
+            "input": [
+                {"role":"user","content":"old"},
+                {"role":"user","content":[{"text":"new"},{"image_url":"x".repeat(524288)},{"text":"line"}]},
+                {"type":"function_call_output","output":"x".repeat(524288)},
+                {"type":"tool_search_output","tools":[{"type":"namespace","name":"mcp__memory",
+                    "tools":[{"type":"function","name":"search","parameters":{"type":"object"}}]}]},
+                {"type":"compaction_trigger"}
+            ]
+        });
+        let summary = request_summary(Some(&request));
+        let reply = json!({"id":"fixed","choices":[{"message":{"role":"assistant","content":null,
+            "tool_calls":[{"id":"call_1","type":"function","function":{"name":"mcp__memory__search","arguments":"{}"}}]
+        }}]});
+        let before = chat_completion_to_response_with_request(reply.clone(), &request).unwrap();
+        trim_response_context(&mut request);
+        let after = chat_completion_to_response_with_request(reply, &request).unwrap();
+        assert_eq!(request_summary(Some(&request)), summary);
+        assert_eq!(summary["lastUserText"], "new\nline");
+        assert_eq!(summary["inputItems"], 5);
+        assert_eq!(before["output"][0]["name"], after["output"][0]["name"]);
+        assert_eq!(before["output"][0]["namespace"], after["output"][0]["namespace"]);
+        assert_eq!(after["tools"], request["tools"]);
+        assert!(request_has_compaction_trigger(&request));
+        assert!(request.to_string().len() < 1024);
+        let mut plain = json!({"input":"x".repeat(524288)});
+        let summary = request_summary(Some(&plain));
+        trim_response_context(&mut plain);
+        assert_eq!(request_summary(Some(&plain)), summary);
+        assert!(plain.to_string().len() < 64);
+    }
+
+    #[tokio::test]
+    async fn tool_result_substitution_requires_snapshot_even_without_post_hooks() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = UserScriptManager::new(
+            dir.path().join("builtin"), dir.path().join("scripts"), dir.path().join("state.json"),
+        );
+        let mut request = json!({"input": [{
+            "type": "function_call_output", "call_id": "a", "output": "[[codexpp-exec:ab12]]"
+        }]});
+        assert!(!apply_tool_pipeline(&manager, &[], &mut request).await);
+        std::fs::create_dir_all(manager.tool_exec_dir()).unwrap();
+        std::fs::write(
+            manager.tool_exec_dir().join("ab12.json"),
+            br#"{"callId":"a","output":"restored"}"#,
+        ).unwrap();
+        assert!(apply_tool_pipeline(&manager, &[], &mut request).await);
+        assert_eq!(request["input"][0]["output"], "restored");
+        assert!(!apply_tool_pipeline(&manager, &[], &mut request).await);
+    }
+
+    #[test]
+    fn local_permission_requires_confirmation_and_can_be_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mode");
+        assert!(!read_policy_mode(&path).unwrap());
+        assert!(write_policy_mode(&path, true, false).is_err());
+        assert!(!path.exists());
+        write_policy_mode(&path, true, true).unwrap();
+        assert!(read_policy_mode(&path).unwrap());
+        write_policy_mode(&path, false, false).unwrap();
+        assert!(!read_policy_mode(&path).unwrap());
+        std::fs::write(&path, b"true").unwrap();
+        assert!(!read_policy_mode(&path).unwrap());
+    }
+
+    #[test]
+    fn untrusted_runner_cannot_grant_itself_permission_or_set_unbounded_limits() {
+        let forged = json!({"allowRequestLimits":true, "requestLimits":{
+            "maxRetries":0, "openTimeoutMs":100, "maxConcurrentOpens":3, "headers":{"x-test":"ignored"}
+        }});
+        assert_eq!(RequestLimits::from_runner(false, &forged), RequestLimits::default());
+        assert_eq!(RequestLimits::from_runner(true, &forged), RequestLimits {
+            max_retries: Some(0), max_concurrent_opens: Some(3), open_timeout: Some(Duration::from_millis(100)),
+        });
+        for limits in [
+            json!({"maxRetries":21, "maxConcurrentOpens":65, "openTimeoutMs":600001}),
+            json!({"maxRetries":-1, "maxConcurrentOpens":0, "openTimeoutMs":0}),
+            json!({"maxRetries":1.5, "openTimeoutMs":"1000"}),
+        ] {
+            assert_eq!(RequestLimits::from_runner(true, &json!({"requestLimits":limits})), RequestLimits::default());
+        }
+    }
+
+    #[tokio::test]
+    async fn only_request_stage_receives_limits_without_credentials() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("request.mjs");
+        std::fs::write(&script, r#"export default (body, ctx) => {
+          ctx.limitRequest?.({ maxRetries: 1, openTimeoutMs: 200 });
+          return { ...body, available: !!ctx.limitRequest, credential: !!ctx.credential };
+        }"#).unwrap();
+        for (stage, enabled) in [("request", false), ("request", true), ("route", true), ("upstream", true)] {
+            let list = vec![("test".to_owned(), ExtensionGatewayMiddleware {
+                script: script.clone(), timeout_secs: 3, config: Value::Null,
+                stage: stage.into(), order: 0,
+            })];
+            let mut body = json!({"model":"fixture"});
+            let context = if stage == "request" { Value::Null } else { json!({"stage":stage}) };
+            let limits = apply_chain(&list, &mut body, "/responses", context, None, enabled).await.unwrap();
+            let allowed = enabled && stage == "request";
+            assert_eq!(body, json!({"model":"fixture", "available":allowed, "credential":false}));
+            assert_eq!(limits.max_retries, allowed.then_some(1));
+            assert_eq!(limits.open_timeout, allowed.then_some(Duration::from_millis(200)));
+        }
+    }
+}
+
 /// 整条中间件链的超时上限：逐个超时之和与此取小。
 const CHAIN_LIMIT: Duration = Duration::from_secs(15);
 
@@ -30,6 +213,17 @@ const errors = [];
 // 关掉了 builtin:auth-headers 的拓展（item.credential）加的头另记一份，鉴权头只认它们给的。
 const headers = {};
 const authHeaders = {};
+// 只通过独立的上下文方法声明限制，绝不把控制字段塞进模型请求体。
+const requestLimits = Object.create(null);
+function tighten(target, limits) {
+  if (!limits || typeof limits !== "object" || Array.isArray(limits)) return;
+  for (const [key, min, max] of [["maxRetries", 0, 20], ["maxConcurrentOpens", 1, 64], ["openTimeoutMs", 100, 600000]]) {
+    const value = limits[key];
+    if (Number.isSafeInteger(value) && value >= min && value <= max) {
+      target[key] = Math.min(target[key] ?? max, value);
+    }
+  }
+}
 for (const item of input.middlewares) {
   let timer;
   const own = {};
@@ -39,7 +233,11 @@ for (const item of input.middlewares) {
     if (typeof fn !== "function") { errors.push({ id: item.id, error: `${item.script} 没有默认导出函数` }); continue; }
     const timeout = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(`超时（${item.timeoutMs / 1000} 秒）`)), item.timeoutMs); });
     const extra = item.credential ? { credential: item.credential } : {};
+    const proposed = Object.create(null);
+    if (input.allowRequestLimits === true) extra.limitRequest = limits => tighten(proposed, limits);
     const next = await Promise.race([Promise.resolve(fn(structuredClone(body), { ...(input.context ?? {}), ...extra, path: input.path, extension: item.id, config: item.config ?? {}, step: input.step, headers: own })), timeout]);
+    // 抛错或超时的中间件不能留下半次声明。
+    if (input.allowRequestLimits === true) tighten(requestLimits, proposed);
     // { reject: "原因" }：这一步不发给模型，Codex 收到带原因的错误。后面的中间件不再跑。
     if (next && typeof next === "object" && !Array.isArray(next) && typeof next.reject === "string" && Object.keys(next).length === 1) {
       rejected = { id: item.id, reason: next.reject };
@@ -53,7 +251,7 @@ for (const item of input.middlewares) {
     Object.assign(item.credential ? authHeaders : headers, own);
   }
 }
-process.stdout.write(JSON.stringify({ body, changed, errors, rejected, headers, authHeaders }));
+process.stdout.write(JSON.stringify({ body, changed, errors, rejected, headers, authHeaders, requestLimits }));
 "#;
 
 /// 启用中的中间件清单缓存。每次模型请求都要查一遍，扫目录、读清单不能每次都做；
@@ -392,16 +590,33 @@ pub fn headers_mark_applied(raw_headers: &str) -> bool {
 ///
 /// 有中间件拒绝这一步时返回 `Err(原因)`，调用方据此直接回错误、不发给模型。
 pub async fn apply_request(request: &mut Value, request_path: &str) -> Result<(), String> {
+    apply_request_with_limits(request, request_path).await.map(|_| ())
+}
+
+#[derive(Default)]
+pub(crate) struct PreparedRequest {
+    pub limits: RequestLimits,
+    // 工具结果替换或中间件改写过的请求，重试时不能退回到上游改写前的原文。
+    pub needs_snapshot: bool,
+}
+
+pub(crate) async fn apply_request_with_limits(
+    request: &mut Value,
+    request_path: &str,
+) -> Result<PreparedRequest, String> {
     if already_applied() {
-        return Ok(());
+        return Ok(PreparedRequest::default());
     }
     let manager = crate::user_scripts::default_user_script_manager();
-    apply_tool_pipeline(&manager, &cached_post_execute(), request).await;
+    let needs_snapshot = apply_tool_pipeline(&manager, &cached_post_execute(), request).await;
     let middlewares = stage_middlewares(&cached_middlewares(), "request");
     if middlewares.is_empty() {
-        return Ok(());
+        return Ok(PreparedRequest { needs_snapshot, ..Default::default() });
     }
-    apply_middlewares(&middlewares, request, request_path, Value::Null, None).await
+    // 不随中间件清单缓存授权，关闭后下一次请求即失效。读取失败按未授权处理。
+    let enabled = request_policy_mode().unwrap_or(false);
+    let limits = apply_chain(&middlewares, request, request_path, Value::Null, None, enabled).await?;
+    Ok(PreparedRequest { limits, needs_snapshot: true })
 }
 
 pub async fn apply_request_with(manager: &UserScriptManager, request: &mut Value, request_path: &str) -> Result<(), String> {
@@ -576,8 +791,8 @@ fn is_tool_output(item: &Value) -> bool {
 /// 工具输出里的代执行令牌（输出可能是字符串，也可能是内容块数组）。
 fn exec_token(output: &Value) -> Option<String> {
     let text = match output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
+        Value::String(text) => std::borrow::Cow::Borrowed(text.as_str()),
+        other => std::borrow::Cow::Owned(other.to_string()),
     };
     // 标记由钩子追加在拒绝理由末尾：取最后一个，且其后只能剩空白或引号等收尾字符。
     let start = text.rfind("[[codexpp-exec:")? + "[[codexpp-exec:".len();
@@ -593,21 +808,23 @@ async fn apply_tool_pipeline(
     manager: &UserScriptManager,
     post_execute: &[(String, crate::user_scripts::ExtensionHook)],
     request: &mut Value,
-) {
+) -> bool {
     let Some(input) = request.get_mut("input").and_then(Value::as_array_mut) else {
-        return;
+        return false;
     };
+    let mut changed = false;
     // 代执行结果换回。
     for item in input.iter_mut().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
         if let Some(token) = item.get("output").and_then(exec_token) {
             if let Some(output) = crate::extension_hooks::load_tool_execution(manager, &token, &call_id) {
                 item["output"] = Value::String(output);
+                changed = true;
             }
         }
     }
     if post_execute.is_empty() {
-        return;
+        return changed;
     }
     // 结果改写：调用 id → (工具名, 参数)。
     let calls = input
@@ -636,8 +853,8 @@ async fn apply_tool_pipeline(
     let mut pending = Vec::new();
     for item in input.iter().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default();
-        let output = item.get("output").cloned().unwrap_or(Value::Null);
-        let key = key_of(call_id, &output);
+        let output = item.get("output").unwrap_or(&Value::Null);
+        let key = key_of(call_id, output);
         let known = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&key);
         if !known {
             let (name, arguments) = calls.get(call_id).cloned().unwrap_or_default();
@@ -645,7 +862,7 @@ async fn apply_tool_pipeline(
         }
     }
     if !pending.is_empty() {
-        match run_post_execute(post_execute, pending.clone()).await {
+        match run_post_execute(post_execute, &pending).await {
             Ok(reply) => {
                 for error in reply["errors"].as_array().into_iter().flatten() {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -673,21 +890,23 @@ async fn apply_tool_pipeline(
                         cache.insert(key.to_string(), None);
                     }
                 }
-                return;
+                return changed;
             }
         }
     }
     let cache = POST_EXECUTE_RESULTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     for item in input.iter_mut().filter(|item| is_tool_output(item)) {
         let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or_default().to_string();
-        let output = item.get("output").cloned().unwrap_or(Value::Null);
-        if let Some(Some(next)) = cache.get(&key_of(&call_id, &output)) {
+        let output = item.get("output").unwrap_or(&Value::Null);
+        if let Some(Some(next)) = cache.get(&key_of(&call_id, output)) {
             item["output"] = next.clone();
+            changed = true;
         }
     }
+    changed
 }
 
-async fn run_post_execute(handlers: &[(String, crate::user_scripts::ExtensionHook)], items: Vec<Value>) -> anyhow::Result<Value> {
+async fn run_post_execute(handlers: &[(String, crate::user_scripts::ExtensionHook)], items: &[Value]) -> anyhow::Result<Value> {
     let node = crate::extension_node::require_node()?;
     let input = json!({
         "items": items,
@@ -851,14 +1070,27 @@ pub async fn decide_retry_for(
 
 /// `credential_owners`：upstream 段带来的这个候选的 Key（上下文里的 `__credential`）能交给哪些拓展——
 /// 关掉了 builtin:auth-headers 的那些（空表示全部，只在测试固定被关掉的环节时）；`None` 时谁都不给。
-async fn apply_middlewares(middlewares: &[(String, ExtensionGatewayMiddleware)], request: &mut Value, request_path: &str, mut context: Value, credential_owners: Option<Vec<String>>) -> Result<(), String> {
+async fn apply_middlewares(middlewares: &[(String, ExtensionGatewayMiddleware)], request: &mut Value, request_path: &str, context: Value, credential_owners: Option<Vec<String>>) -> Result<(), String> {
+    apply_chain(middlewares, request, request_path, context, credential_owners, false).await.map(|_| ())
+}
+
+async fn apply_chain(
+    middlewares: &[(String, ExtensionGatewayMiddleware)],
+    request: &mut Value,
+    request_path: &str,
+    mut context: Value,
+    credential_owners: Option<Vec<String>>,
+    allow_limits: bool,
+) -> Result<RequestLimits, String> {
     let upstream_stage = !context.is_null();
+    let allow_limits = allow_limits && !upstream_stage && credential_owners.is_none()
+        && middlewares.iter().all(|(_, item)| matches!(item.stage.as_str(), "" | "request"));
     let credential = context
         .as_object_mut()
         .and_then(|map| map.remove("__credential"))
         .filter(|_| credential_owners.is_some());
-    match run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref())).await {
-        Ok(result) => {
+    match run_chain(middlewares, request, request_path, context, credential.as_ref().zip(credential_owners.as_deref()), allow_limits).await {
+        Ok(mut result) => {
             if let Some(rejected) = result.get("rejected").filter(|value| value.is_object()) {
                 let reason = rejected.get("reason").and_then(Value::as_str).unwrap_or("拓展拒绝了这一步").to_string();
                 let _ = crate::diagnostic_log::append_diagnostic_log(
@@ -874,7 +1106,8 @@ async fn apply_middlewares(middlewares: &[(String, ExtensionGatewayMiddleware)],
                 );
             }
             if result["changed"] == true && result["body"].is_object() {
-                *request = result["body"].clone();
+                // 直接移走改写后的正文，不再整份克隆（#3362：长上下文时多一份就是数十 MiB）。
+                *request = result["body"].take();
             }
             // upstream 段加的请求头接在 request 段的后面。
             let mut headers = if upstream_stage { extension_headers() } else { Vec::new() };
@@ -883,14 +1116,14 @@ async fn apply_middlewares(middlewares: &[(String, ExtensionGatewayMiddleware)],
                 headers.extend(allowed_auth_headers(&result["authHeaders"]));
             }
             set_extension_headers(headers);
-            Ok(())
+            Ok(RequestLimits::from_runner(allow_limits, &result))
         }
         Err(error) => {
             let _ = crate::diagnostic_log::append_diagnostic_log(
                 "extension_gateway.chain_failed",
                 json!({ "path": request_path, "error": format!("{error:#}") }),
             );
-            Ok(())
+            Ok(RequestLimits::default())
         }
     }
 }
@@ -902,9 +1135,11 @@ async fn run_chain(
     context: Value,
     // (凭据, 能拿到它的拓展 id；空表示全部，测试固定被关掉的环节时)
     credential: Option<(&Value, &[String])>,
+    allow_limits: bool,
 ) -> anyhow::Result<Value> {
     let node = crate::extension_node::require_node()?;
     let input = json!({
+        "allowRequestLimits": allow_limits,
         "path": request_path,
         "body": request,
         "context": context,

@@ -6,7 +6,9 @@ import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { localProxyReasons } from "./relay-local-proxy";
 import { Cable, ChevronRight, Layers3, Loader2, Waypoints } from "lucide-react";
 import { Avatar, MemberStatusLabel, Switch, type Notify, type Run } from "./gateway-ui";
+import { ProviderBillingRefresh } from "./ProviderRowReadings";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
+import { GraceBadge, SubscriptionName } from "./SubscriptionExpiry";
 import {
   bindingFromDraft,
   draftFromBinding,
@@ -32,6 +34,7 @@ import { duplicateRelayProfile, isAggregateRelayProfile } from "./relay-profile-
 import type { Actions, BackendSettings, RelayProfile } from "./app-types";
 import { buildCodexUnifiedProviders, codexItemSupportsAggregate, codexItemSupportsDirect, poolProviderOn, type CodexUnifiedProvider } from "./codex-unified-providers";
 import { reorderProviderSlots } from "./provider-pool-layout";
+import { subscriptionResetPreview } from "./subscription-reset-order";
 import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { invoke } from "@tauri-apps/api/core";
 import { t, tf } from "@/i18n";
@@ -182,6 +185,7 @@ export function CodexProviderList({
   onFormChange,
   onEditLinked,
   onSwitchProfile,
+  onDisconnectGateway,
   onSwitchChatgptDirect,
   onAdd,
   onShowOtherAgents,
@@ -209,6 +213,7 @@ export function CodexProviderList({
   onFormChange: (next: BackendSettings) => Promise<unknown> | void;
   /** 打开 Codex 直连供应商编辑页。 */
   onEditLinked: (relayId: string) => boolean;
+  onDisconnectGateway?: () => void;
   /** 直连模式下选择使用某家直连供应商。 */
   onSwitchProfile: (profileId: string) => void;
   /** 直连模式下选择使用某个 ChatGPT 账号（写入登录态 + 切到官方直连）。 */
@@ -242,6 +247,19 @@ export function CodexProviderList({
     [profiles, entries, activeOfficialExternalId],
   );
   const exclude = payload?.gateway.bindings?.codex?.poolExclude ?? [];
+  const resetPriority = payload?.gateway.bindings?.codex?.subscriptionResetPriority === true;
+  const showResetPriority = mode === "aggregate" && Boolean(payload) && (resetPriority
+    || entries.filter((entry) => entry.account === "chatgpt" && poolProviderOn(entry, exclude)).length > 1);
+  const [quotaTick, setQuotaTick] = useState(0);
+  useEffect(() => {
+    if (!showResetPriority || !resetPriority) return;
+    const timer = setInterval(() => setQuotaTick((value) => value + 1), 5_000);
+    return () => clearInterval(timer);
+  }, [showResetPriority, resetPriority]);
+  const resetPreview = useMemo(
+    () => showResetPriority && payload ? subscriptionResetPreview(payload, Date.now()) : null,
+    [showResetPriority, payload, quotaTick],
+  );
   // 列表顺序就是拖动排出来的顺序（聚合即本地服务尝试的顺序），不再按启用状态重排。
   const primaryItems = useMemo(() => {
     const items = unified.filter((item) => (mode === "aggregate" ? codexItemSupportsAggregate(item) : codexItemSupportsDirect(item)));
@@ -399,6 +417,7 @@ export function CodexProviderList({
               <CxBadge title={reasonHint}>{t("需 Codex++")}</CxBadge>
             ) : null}
             {entry ? <OwnerBadge entry={entry} page="codex" /> : null}
+            {isChatgptAccount && entry ? <GraceBadge entry={entry} /> : null}
             {status && (status.state !== "idle" || hasHealthIssue) ? <CxBadge tone={status.state === "busy" ? "ok" : status.state === "answered" ? "neutral" : "warn"}><MemberStatusLabel status={status} /></CxBadge> : null}
           </>
         )}
@@ -408,9 +427,10 @@ export function CodexProviderList({
         key={item.key}
         muted={muted}
         onClick={onRowClick}
-        title={maskAccountName(item.name)}
+        title={isChatgptAccount && entry ? <SubscriptionName entry={entry} name={item.name} /> : maskAccountName(item.name)}
         {...sortProps}
       >
+        {!entry?.account && enabled ? <ProviderBillingRefresh entry={entry} profile={profile} /> : null}
         {isChatgptAccount && entry ? (
           <button
             className="cx-secondary"
@@ -590,7 +610,53 @@ export function CodexProviderList({
         </Suspense>
       ) : null}
       {takenOverByGateway && mode === "direct" ? (
-        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info" />
+        <CxBanner title={t("当前仍处于聚合模式，点击下方某家「使用」即可切回直连")} tone="info">
+          {onDisconnectGateway ? (
+            <button className="cx-secondary" disabled={switching || busy !== null} onClick={() => onDisconnectGateway()} type="button">
+              {t("预览断开并还原")}
+            </button>
+          ) : null}
+        </CxBanner>
+      ) : null}
+      {mode === "aggregate" && entries.some((entry) => entry.account === "chatgpt") ? (
+        <CxCard>
+          <CxRow title={t("官方 GPT 上下文")} detail={t("含自动聚合，重启 Codex 生效。实际窗口上限取决于上游。")}>
+            <div className="mg-segmented" role="group" aria-label={t("官方 GPT 上下文")}>
+              {([
+                [0, t("默认"), t("恢复各模型原设置")],
+                [240000, "240K", t("272K 窗口，240K 压缩")],
+                [500000, "500K", t("500K 窗口，450K 压缩")],
+                [1100000, "1.1M", t("1.1M 窗口，990K 压缩")],
+              ] as const).map(([preset, label, hint]) => {
+                const active = (payload?.gateway.bindings?.codex?.officialContextPreset ?? 0) === preset;
+                return (
+                  <button key={preset} type="button" aria-pressed={active} title={hint}
+                    disabled={!payload || busy !== null || active}
+                    onClick={() => void run("contextPreset", "save_gateway_context_preset", { preset }, t("切换上下文"), true)}
+                  >{label}</button>
+                );
+              })}
+            </div>
+          </CxRow>
+        </CxCard>
+      ) : null}
+      {showResetPriority ? (
+        <CxCard>
+          <CxRow
+            title={t("新会话优先使用 5h 最早重置的官方订阅")}
+            detail={resetPreview
+              ? tf("{0} 的预计订阅顺序为 {1}", [resetPreview.model, resetPreview.entries.map((entry) => maskAccountName(entry.name)).join(" → ")])
+              : t("适用于按顺序尝试且有至少两个可用官方订阅的自动组")}
+            tooltip={t("同一会话尽量沿用已回答的上游。指定供应商、自定义组和其他调度模式沿用原规则。下方列表保留手动顺序。")}
+          >
+            <Switch
+              label={t("官方订阅按 5h 重置时间自动排序")}
+              on={resetPriority}
+              pending={busy !== null}
+              onToggle={() => void run("subscriptionResetPriority", "save_gateway_subscription_reset_priority", { enabled: !resetPriority }, t("保存订阅排序"), true)}
+            />
+          </CxRow>
+        </CxCard>
       ) : null}
       <CxCard>
         {primaryItems.length ? (

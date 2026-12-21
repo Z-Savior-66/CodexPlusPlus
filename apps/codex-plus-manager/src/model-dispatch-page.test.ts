@@ -91,9 +91,18 @@ test("模型组编辑器有「图像输入」下拉（#3150）：跟随默认 / 
   assert.match(page, /\{ value: "", label: t\("跟随默认"\), hint: t\("图片能力取各成员的交集"\) \}/);
   assert.match(page, /listed\.map\(\(member\) => option\(member\.model, t\("组内成员"\)\)\)/);
   assert.match(page, /if \(value === IMAGE_INPUT_PICK\) setPickingImage\(true\);/);
-  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel \}\)/);
+  assert.match(page, /onSave\(\{ id: group\?\.id \?\? "", name: name\.trim\(\), mode, sticky, members, imageInputModel, sharedWith: owner\?\.sharedFrom \? sharedWith : undefined \}\)/);
   assert.match(page, /"save_gateway_group", \{ group, agent \}, t\("保存组"\)/);
   assert.match(read("gateway-model.ts"), /imageInputModel\?: string;/);
   const en = read("i18n-en.ts");
   for (const key of ["图像输入", "跟随默认", "选择其他模型…", "请求里带图片时改发给 {0}"]) assert.ok(en.includes(`"${key}":`), key);
+});
+
+test("自动组切换到按权重后支持在成员行直接编辑并保存权重 (#3846)", () => {
+  const page = read("GatewayPage.tsx");
+  const css = read("GatewayPage.css");
+  assert.match(page, /onWeightChange=\{\(model, weight\) => saveAuto\(group, \{ memberWeights: \{ \[model\]: weight \} \}\)\}/);
+  assert.match(page, /className="gw-inline-field gw-route-member-weight gw-route-member-weight-editor"/);
+  assert.match(page, /const parsed = parseWeight\(raw\);/);
+  assert.doesNotMatch(css, /\.gw-route-member-row > \.gw-route-member-weight\s*\{\s*display:\s*none;/);
 });

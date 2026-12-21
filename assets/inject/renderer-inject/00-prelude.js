@@ -71,8 +71,13 @@
     const config = window.__CODEX_PLUS_FORCE_CHINESE_LOCALE__;
     if (!config) return;
     const enabled = config.enabled === true;
-    const locale = typeof config.locale === "string" && config.locale ? config.locale : "zh-CN";
-    const installationKey = `2:${enabled ? "on" : "off"}:${locale}`;
+    // locale 語義：字串＝強制該語種；null＝跟隨系統（localeOverride 寫回預設 null、
+    // 不覆寫 navigator）；缺陣列／舊版無此鍵＝"zh-CN" 相容舊配置。
+    const locale = typeof config.locale === "string" && config.locale
+      ? config.locale
+      : (config.locale === null ? null : "zh-CN");
+    // key 升版：locale 可能是字串或 null，模式變更（含 off→system）都要觸發重裝。
+    const installationKey = `3:${enabled ? "on" : "off"}:${locale === null ? "null" : locale}`;
     if (window.__codexPlusForceChineseLocaleInstalled === installationKey) return;
     window.__codexPlusForceChineseLocaleInstalled = installationKey;
     const languages = [locale, "zh", "en-US", "en"];
@@ -85,14 +90,21 @@
         const value = JSON.parse(window.localStorage.getItem(managedLocaleStorageKey) || "null");
         if (!value || typeof value !== "object") return null;
         // 兼容旧版受管记录键名 `applied`（#3523）。
-        const appliedLocale = typeof value.appliedLocale === "string"
-          ? value.appliedLocale
-          : (typeof value.applied === "string" ? value.applied : null);
-        if (!appliedLocale) return null;
-        return {
-          appliedLocale,
-          previousValue: value.previousValue ?? null,
-        };
+        // `appliedLocale` 键存在即为受管记录：值可为 null（跟随系统模式写回
+        // 默认值），回滚只还原自己写过的值。
+        if ("appliedLocale" in value) {
+          return {
+            appliedLocale: typeof value.appliedLocale === "string" ? value.appliedLocale : null,
+            previousValue: value.previousValue ?? null,
+          };
+        }
+        if (typeof value.applied === "string") {
+          return {
+            appliedLocale: value.applied,
+            previousValue: value.previousValue ?? null,
+          };
+        }
+        return null;
       } catch {
         return null;
       }
@@ -190,10 +202,15 @@
     // 后续即使 gate 变成 true，React memo 也不会重算拉取中文语言包，界面仍停留在英文壳。
     const isCodexUiStuckInEnglish = () => {
       try {
-        if (!/^zh(?:\b|[-_])/i.test(locale)) return false;
+        // 跟随系统模式 locale 为 null，读真实系统语种（navigator 未被覆写）。
+        const effectiveLocale = locale || navigator.language || "";
+        if (!/^zh(?:\b|[-_])/i.test(effectiveLocale)) return false;
         const text = String(document?.body?.innerText || "");
         if (!text) return false;
-        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")) {
+        // 前三个是简中语言包标记，后三个是繁中（zh-TW.json）标记：界面已渲染
+        // 任一中文即不算卡英文。
+        if (text.includes("新聊天") || text.includes("跳转到内容") || text.includes("我们要构建什么")
+          || text.includes("新對話") || text.includes("跳至內容") || text.includes("我們要打造什麼")) {
           return false;
         }
         return (
@@ -225,8 +242,14 @@
           }
           return;
         }
-        if (!managed) {
-          writeManagedLocale({ appliedLocale: locale, previousValue: currentValue });
+        // 受管记录描述的模式与本次要应用的 locale 不一致（例如上一轮是别的
+        // 模式写的）时要刷新：当前值正是上次自己写的就保留原始回滚值，否则
+        // 把当前值当作新的回滚目标。
+        if (!managed || managed.appliedLocale !== locale) {
+          const previousValue = managed && currentValue === managed.appliedLocale
+            ? (managed.previousValue ?? null)
+            : currentValue;
+          writeManagedLocale({ appliedLocale: locale, previousValue });
         }
         await writeLocaleOverride(locale);
         reloadAfterLocaleChange(locale);
@@ -240,6 +263,14 @@
         return;
       }
       const previousValue = managed.previousValue ?? null;
+      if (currentValue === previousValue) {
+        // 当前值已等于要还原的值（例如用户自己改回了默认）：只清受管记录，
+        // 不写不刷新。
+        writeManagedLocale(null);
+        clearLocaleReloadMarker();
+        clearLateLocalePatchReload();
+        return;
+      }
       await writeLocaleOverride(previousValue);
       writeManagedLocale(null);
       clearLateLocalePatchReload();
@@ -266,8 +297,12 @@
       }
     };
 
-    defineNavigatorGetter("language", locale);
-    defineNavigatorGetter("languages", languages);
+    // 跟随系统模式（locale 为 null）：Statsig gate 照常补（语言包仍要加载），
+    // 但不覆写 navigator.language / languages，让 App 按真实系统语种渲染。
+    if (locale !== null) {
+      defineNavigatorGetter("language", locale);
+      defineNavigatorGetter("languages", languages);
+    }
 
     const patchI18nConfig = (dynamicConfig) => {
       if (!dynamicConfig || typeof dynamicConfig !== "object") return dynamicConfig;
@@ -493,7 +528,7 @@
   const codexPlusWindowZoomVar = "--codex-window-zoom";
   const codexDeleteVersion = "7";
   const codexExportVersion = "1";
-  const codexActionGroupVersion = "8";
+  const codexActionGroupVersion = "9";
   const codexArchiveRowActionsVersion = "1";
   const codexArchiveDeleteAllVersion = "2";
   const codexConversationViewVersion = "1";
@@ -521,7 +556,7 @@
   const codexThreadScrollStreamGraceMs = 12000;
   const codexThreadScrollProgrammaticGuardVersion = "dispatcher:3";
   const codexThreadScrollRouteHooksVersion = "dispatcher:3";
-  const codexThreadScrollListenerVersion = "6";
+  const codexThreadScrollListenerVersion = "7";
   const codexThreadScrollUserIntentVersion = "dispatcher:2";
   const codexPlusDreamSkinStyleId = "codex-dream-skin-style";
   const codexPlusDreamSkinPlatform = String(window.__CODEX_PLUS_DREAM_SKIN_PLATFORM__ || "macos");
@@ -546,6 +581,7 @@
   window.__codexPlusConversationViewCleanup = null;
   const selectors = {
     sidebarThread: "[data-app-action-sidebar-thread-id]",
+    sidebarScrollRoot: 'aside.app-shell-left-panel, nav.sidebar-foreground, nav[aria-label="聊天历史记录"], nav[aria-label="Chat history"], [data-app-action-sidebar-thread-id]',
     threadTitle: "[data-thread-title]",
     appHeader: '[data-app-shell-titlebar], [class*="ApplicationMenuTopBar"], .app-header-tint',
     archiveNav: 'button[aria-label="已归档对话"], button[aria-label="Archived conversations"]',
@@ -630,45 +666,89 @@
   } catch (_) {}
 
   /**
-   * 注入端界面语言判断：
-   * 1. 管理器显式切到英文（settings.uiLanguage === "en"）时返回 true；
-   * 2. Codex 宿主显式声明英文（<html lang="en...">）时返回 true；
-   * 3. 中文界面及未声明 lang 的单测环境默认走中文，避免影响既有断言。
+   * 注入端界面语言判断（三态）：
+   * 1. 管理器显式把 uiLanguage 切到 "en" / "zh-TW" 时跟随；
+   * 2. Codex 宿主显式声明 <html lang="en..."> 或 "zh-TW"/"zh-Hant..." 时跟随；
+   * 3. 中文界面及未声明 lang 的单测环境默认走简体中文，避免影响既有断言。
    */
-  function codexPlusUiIsEnglish() {
+  function codexPlusUiLanguage() {
     try {
       const pref = typeof codexPlusBackendSettings === "object" && codexPlusBackendSettings
         ? String(codexPlusBackendSettings.uiLanguage || "").trim().toLowerCase()
         : "";
-      if (pref === "en") return true;
+      if (pref === "en") return "en";
+      if (pref === "zh-tw" || pref === "zh-hant") return "zh-tw";
       const lang = String(document?.documentElement?.lang || "").trim();
-      return /^en(?:\b|[-_])/i.test(lang);
+      if (/^en(?:\b|[-_])/i.test(lang)) return "en";
+      if (/^zh(?:[-_](?:tw|hant))(?:$|[-_])/i.test(lang)) return "zh-tw";
+      return "zh";
     } catch (_) {
-      return false;
+      return "zh";
     }
   }
 
-  /** 注入端轻量双语文本选择：英文 Codex 下显示英文，中文下显示中文。 */
+  /** 兼容入口：界面是否英文（既有分片与测试依赖这个语义）。 */
+  function codexPlusUiIsEnglish() {
+    return codexPlusUiLanguage() === "en";
+  }
+
+  /** 是否需要走词典翻译：英文与繁中都翻译，简中零开销。 */
+  function codexPlusUiWantsTranslation() {
+    return codexPlusUiLanguage() !== "zh";
+  }
+
+  /** 注入端轻量双语文本选择：英文界面显示英文，繁中界面按词典转换，简中显示原文。 */
   function codexPlusL(zh, en) {
-    return codexPlusUiIsEnglish() && en ? en : zh;
+    const language = codexPlusUiLanguage();
+    if (language === "en" && en) return en;
+    if (language === "zh-tw") return codexPlusT(zh);
+    return zh;
   }
 
   const codexPlusHasChineseRe = /[\u4e00-\u9fff]/;
 
-  function codexPlusLookupPlainDict(text) {
-    if (typeof codexPlusInjectEnDict === "object" && codexPlusInjectEnDict && typeof codexPlusInjectEnDict[text] === "string") {
-      return codexPlusInjectEnDict[text];
+  /**
+   * 当前语言的翻译剖面：词典、后缀拼接表、正则模式表、模板表与复合标签分隔符。
+   * EN 机制最全；TW 只有词典与模板（正则与后缀拼接无法机械转换，未命中回退简中原文）；简中返回 null。
+   */
+  function codexPlusTranslationProfile() {
+    const language = codexPlusUiLanguage();
+    if (language === "en") {
+      return {
+        dict: typeof codexPlusInjectEnDict === "object" && codexPlusInjectEnDict ? codexPlusInjectEnDict : null,
+        appended: typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended ? codexPlusInjectEnAppended : null,
+        patterns: typeof codexPlusInjectEnPatterns !== "undefined" && Array.isArray(codexPlusInjectEnPatterns) ? codexPlusInjectEnPatterns : null,
+        templates: typeof codexPlusInjectEnTemplates === "object" && codexPlusInjectEnTemplates ? codexPlusInjectEnTemplates : null,
+        separators: [[" · ", " · "], ["：", ": "], [" / ", " / "], ["，", ", "]],
+      };
     }
-    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended && typeof codexPlusInjectEnAppended[text] === "string") {
-      return codexPlusInjectEnAppended[text];
+    if (language === "zh-tw") {
+      return {
+        dict: typeof codexPlusInjectTwDict === "object" && codexPlusInjectTwDict ? codexPlusInjectTwDict : null,
+        appended: null,
+        patterns: null,
+        templates: typeof codexPlusInjectTwTemplates === "object" && codexPlusInjectTwTemplates ? codexPlusInjectTwTemplates : null,
+        separators: [[" · ", " · "], ["：", "："], [" / ", " / "], ["，", "，"]],
+      };
     }
     return null;
   }
 
-  /** 按英文词典、后缀拼接表和正则模式表把一段中文翻译成英文（含递归翻译捕获组与复合短语）。 */
+  function codexPlusLookupPlainDict(text) {
+    const profile = codexPlusTranslationProfile();
+    if (!profile) return null;
+    if (profile.dict && typeof profile.dict[text] === "string") return profile.dict[text];
+    // EN 的后缀拼接表同时充当精确匹配词典（历史行为，保持不变）。
+    if (profile.appended && typeof profile.appended[text] === "string") return profile.appended[text];
+    return null;
+  }
+
+  /** 按当前语言的词典、后缀拼接表和正则模式表把一段中文翻译过去（含递归翻译捕获组与复合短语）。 */
   function codexPlusTranslatePlainText(raw, depth = 0) {
     if (typeof raw !== "string" || !raw || depth > 4) return raw;
     if (!codexPlusHasChineseRe.test(raw)) return raw;
+    const profile = codexPlusTranslationProfile();
+    if (!profile) return raw;
     const trimmed = raw.trim();
     if (!trimmed) return raw;
     const preserveWrap = (translated) => (translated === trimmed ? raw : raw.replace(trimmed, translated));
@@ -676,17 +756,17 @@
     const direct = codexPlusLookupPlainDict(trimmed);
     if (direct !== null) return preserveWrap(direct);
 
-    if (typeof codexPlusInjectEnAppended === "object" && codexPlusInjectEnAppended) {
-      for (const [suffix, english] of Object.entries(codexPlusInjectEnAppended)) {
+    if (profile.appended) {
+      for (const [suffix, translated] of Object.entries(profile.appended)) {
         if (trimmed.length > suffix.length && trimmed.endsWith(suffix)) {
           const head = codexPlusTranslatePlainText(trimmed.slice(0, -suffix.length), depth + 1);
-          return preserveWrap(`${head} ${english}`);
+          return preserveWrap(`${head} ${translated}`);
         }
       }
     }
 
-    if (typeof codexPlusInjectEnPatterns !== "undefined" && Array.isArray(codexPlusInjectEnPatterns)) {
-      for (const [pattern, replacement] of codexPlusInjectEnPatterns) {
+    if (profile.patterns) {
+      for (const [pattern, replacement] of profile.patterns) {
         if (!pattern.test(trimmed)) continue;
         const replaced = trimmed.replace(pattern, (...args) => {
           const captures = args.slice(1, -2);
@@ -703,7 +783,7 @@
     }
 
     // 复合标签兜底（如 "状态：已启用"、"模型 · 已保存"、"启用 / 停用"）
-    for (const [sep, outSep] of [[" · ", " · "], ["：", ": "], [" / ", " / "], ["，", ", "]]) {
+    for (const [sep, outSep] of profile.separators) {
       if (!trimmed.includes(sep)) continue;
       const parts = trimmed.split(sep);
       if (parts.length < 2 || parts.length > 6) continue;
@@ -720,27 +800,25 @@
     return raw;
   }
 
-  /** 注入页文本翻译入口：中文界面零开销原样返回，英文界面按词典与模式表翻译。 */
+  /** 注入页文本翻译入口：简中界面零开销原样返回，英文 / 繁中界面按词典与模式表翻译。 */
   function codexPlusT(zh) {
-    if (!codexPlusUiIsEnglish() || typeof zh !== "string") return zh;
+    if (typeof zh !== "string") return zh;
+    if (!codexPlusUiWantsTranslation()) return zh;
     return codexPlusTranslatePlainText(zh, 0);
   }
 
   /** 注入页模板翻译入口（对齐管理器 tf(key, args) 签名）。 */
   function codexPlusTf(key, args = []) {
     const list = Array.isArray(args) ? args : [];
-    const english = codexPlusUiIsEnglish();
-    const template = english
-      && typeof codexPlusInjectEnTemplates === "object"
-      && codexPlusInjectEnTemplates
-      && typeof codexPlusInjectEnTemplates[key] === "string"
-      ? codexPlusInjectEnTemplates[key]
+    const profile = codexPlusTranslationProfile();
+    const template = profile && profile.templates && typeof profile.templates[key] === "string"
+      ? profile.templates[key]
       : String(key);
     const rendered = template.replace(/\{(\d+)\}/g, (match, index) => {
       const value = list[Number(index)];
       return value === undefined || value === null ? match : String(value);
     });
-    if (!english) return rendered;
+    if (!profile) return rendered;
     return template === String(key) && codexPlusHasChineseRe.test(rendered)
       ? codexPlusTranslatePlainText(rendered, 0)
       : rendered;
@@ -750,7 +828,7 @@
   globalThis.__codexPlusTranslateText = codexPlusT;
   globalThis.__codexPlusTranslateTemplate = codexPlusTf;
 
-  /** 按词表与模式表把单条中文文案翻成英文；非英文界面或未命中时原样返回。 */
+  /** 按词表与模式表把单条中文文案翻成目标语言；简中界面或未命中时原样返回。 */
   function codexPlusTr(text) {
     return codexPlusT(text);
   }
@@ -779,60 +857,56 @@
     return style;
   }
 
-  // 原始中文快照（WeakMap 不泄露脱离节点）：英文下翻成英文，切回中文时原样还原。
+  // 只在当前值仍是上次译文时复用原文。宿主复用节点显示新数据后，旧记录立即失效。
   const codexPlusOriginTextMap = new WeakMap();
   const codexPlusOriginAttrMap = new WeakMap();
   const codexPlusObservedTranslateContainers = new WeakMap();
 
   /**
-   * 同步注入页容器的界面语言：
-   * - 英文模式下，把文本节点与 placeholder/aria-label/title 按词典+模式表翻译，并记住原始中文；
-   * - 切回中文模式时，把之前翻译过的节点无损恢复为原始中文；
-   * - 跳过 script/style/code/pre/textarea，绝不改写用户输入或代码片段。
+   * 同步注入页容器的界面语言。简繁同形或词典缺词时也要恢复原文，
+   * 避免切换语言后保留上一种译文。跳过用户输入和代码片段。
    */
   function codexPlusTranslateInjectedSubtree(root) {
     if (!root || typeof document === "undefined") return;
-    const english = codexPlusUiIsEnglish();
+    const translating = codexPlusUiWantsTranslation();
     const attrs = ["placeholder", "aria-label", "title"];
+    const sourceText = (cur, saved) => saved && cur === saved.out ? saved.zh : cur;
+    const translate = (zh) => translating && zh ? codexPlusTranslatePlainText(zh, 0) || zh : zh;
     const visitElement = (el) => {
       if (!el || el.nodeType !== 1) return;
       const tag = el.tagName;
       if (tag === "SCRIPT" || tag === "STYLE" || tag === "CODE" || tag === "PRE" || tag === "TEXTAREA") return;
       let attrRecord = codexPlusOriginAttrMap.get(el);
       for (const attr of attrs) {
+        const saved = attrRecord?.[attr];
+        if (!translating && !saved) continue;
         const cur = el.getAttribute(attr);
-        if (english) {
-          if (!cur) continue;
-          const orig = codexPlusHasChineseRe.test(cur) ? cur : (attrRecord?.[attr]?.zh ?? null);
-          if (!orig) continue;
-          const next = codexPlusTranslatePlainText(orig, 0);
-          if (next && next !== orig) {
-            if (!attrRecord) {
-              attrRecord = {};
-              codexPlusOriginAttrMap.set(el, attrRecord);
-            }
-            attrRecord[attr] = { zh: orig, en: next };
-            if (cur !== next) el.setAttribute(attr, next);
+        const zh = sourceText(cur, saved);
+        const next = translate(zh);
+        if (next !== zh) {
+          if (!attrRecord) {
+            attrRecord = {};
+            codexPlusOriginAttrMap.set(el, attrRecord);
           }
-        } else if (attrRecord?.[attr] && cur === attrRecord[attr].en) {
-          el.setAttribute(attr, attrRecord[attr].zh);
+          if (!saved || saved.zh !== zh || saved.out !== next) attrRecord[attr] = { zh, out: next };
+        } else if (saved) {
+          delete attrRecord[attr];
         }
+        if (cur !== next) el.setAttribute(attr, next);
       }
       for (const child of el.childNodes) {
         if (child.nodeType === 3) {
-          const cur = child.nodeValue || "";
           const saved = codexPlusOriginTextMap.get(child);
-          if (english) {
-            const orig = codexPlusHasChineseRe.test(cur) ? cur : (saved?.zh ?? null);
-            if (!orig) continue;
-            const next = codexPlusTranslatePlainText(orig, 0);
-            if (next && next !== orig) {
-              codexPlusOriginTextMap.set(child, { zh: orig, en: next });
-              if (cur !== next) child.nodeValue = next;
-            }
-          } else if (saved && cur === saved.en) {
-            child.nodeValue = saved.zh;
+          if (!translating && !saved) continue;
+          const cur = child.nodeValue || "";
+          const zh = sourceText(cur, saved);
+          const next = translate(zh);
+          if (next !== zh) {
+            if (!saved || saved.zh !== zh || saved.out !== next) codexPlusOriginTextMap.set(child, { zh, out: next });
+          } else if (saved) {
+            codexPlusOriginTextMap.delete(child);
           }
+          if (cur !== next) child.nodeValue = next;
         } else if (child.nodeType === 1) {
           visitElement(child);
         }
@@ -841,17 +915,17 @@
     visitElement(root);
   }
 
-  /** 对动态重绘的注入容器挂轻量微任务合并观察器，仅英文模式激活，中文零开销。 */
+  /** 对动态重绘的注入容器挂轻量微任务合并观察器，仅英文 / 繁中模式激活，简中零开销。 */
   function codexPlusObserveInjectedContainer(root) {
     if (!root || typeof MutationObserver !== "function") return;
     if (codexPlusObservedTranslateContainers.has(root)) return;
     let scheduled = false;
     const observer = new MutationObserver(() => {
-      if (!codexPlusUiIsEnglish() || scheduled) return;
+      if (!codexPlusUiWantsTranslation() || scheduled) return;
       scheduled = true;
       queueMicrotask(() => {
         scheduled = false;
-        if (root.isConnected && codexPlusUiIsEnglish()) {
+        if (root.isConnected && codexPlusUiWantsTranslation()) {
           codexPlusTranslateInjectedSubtree(root);
         }
       });
@@ -860,7 +934,7 @@
     codexPlusObservedTranslateContainers.set(root, observer);
   }
 
-  /** 刷新页面上所有 Codex++ 注入容器的语言（中↔英即时切换，无需重启）。 */
+  /** 刷新页面上所有 Codex++ 注入容器的语言（简中↔英↔繁中即时切换，无需重启）。 */
   function codexPlusRefreshInjectedLocale() {
     if (typeof document === "undefined") return;
     const selector = [

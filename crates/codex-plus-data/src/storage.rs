@@ -8,10 +8,14 @@ use serde_json::{Map, Value, json};
 use std::collections::HashSet;
 use std::fs;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 mod session_paging;
+mod usage_tail;
+use usage_tail::read_rollout_usage_tail;
+#[cfg(test)]
+mod usage_tail_tests;
 pub mod session_retention;
 pub use session_paging::{
     LocalSessionFilter, LocalSessionPage, LocalSessionPager, normalized_project_path,
@@ -683,7 +687,7 @@ impl SQLiteStorageAdapter {
                 thread_id,
                 rollout_path,
                 rollout,
-            }) => match read_rollout_usage_tail(&rollout, USAGE_TAIL_EVENT_LIMIT) {
+            }) => match read_rollout_usage_tail(&rollout) {
                 Ok(events) => json!({
                     "status": "ok",
                     "session_id": thread_id,
@@ -835,9 +839,12 @@ impl SQLiteStorageAdapter {
             &file_sources,
             DeleteIntent::Manual,
         )? {
+            // 引用方只报 UUID 时用户无从下手（#3796）：能查到标题就带上，
+            // 并明确给出处理路径——先删引用方，再删本会话。
+            let who = dependent_display(db, &dependent);
             return Ok(failed(
                 &thread_id,
-                format!("forked history still references it (referenced by {dependent})"),
+                format!("forked history still references it (referenced by {who})；请先删除该会话，再删除本会话"),
             ));
         }
         self.add_thread_sidebar_backups(&mut tables, &thread_id)?;
@@ -1239,42 +1246,10 @@ const USAGE_TAIL_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 返回给渲染侧的 token_count 事件条数上限，够算速度与最近一轮用量即可。
 const USAGE_TAIL_EVENT_LIMIT: usize = 24;
 
-/// 只读 rollout 尾部，取出最近的 `token_count` 事件。
-fn read_rollout_usage_tail(rollout: &Path, limit: usize) -> anyhow::Result<Vec<Value>> {
-    let file = File::open(rollout)?;
-    let len = file.metadata()?.len();
-    let mut window = USAGE_TAIL_INITIAL_BYTES;
-    loop {
-        let start = len.saturating_sub(window);
-        let mut events = Vec::new();
-        read_rollout_usage_window(&file, start, limit, &mut events)?;
-        // 至少两条事件渲染侧才算得出输出吞吐。还要找到真实轮边界：
-        // total_token_usage 是会话累计，不能靠输出计数回落判断换轮。
-        let latest_turn_known = events
-            .last()
-            .and_then(|event| event.get("turn_id"))
-            .and_then(Value::as_str)
-            .is_some();
-        // 到顶或已经从头开始读时不再尝试，避免退化成整文件解析。
-        if events.len() >= 2 && latest_turn_known || start == 0 || window >= USAGE_TAIL_MAX_BYTES {
-            return Ok(events);
-        }
-        window = (window * 4).min(USAGE_TAIL_MAX_BYTES);
-    }
-}
-
-fn read_rollout_usage_window(
-    file: &File,
-    start: u64,
-    limit: usize,
-    out: &mut Vec<Value>,
-) -> anyhow::Result<()> {
-    let mut handle = file.try_clone()?;
-    handle.seek(SeekFrom::Start(start))?;
-    let mut buffer = Vec::new();
-    handle.read_to_end(&mut buffer)?;
-    // 起始处多半落在行中间；UTF-8 的续字节不会等于 b'\n'，按字节切行不会切坏字符。
-    let text = String::from_utf8_lossy(&buffer);
+fn parse_rollout_usage_window(buffer: &[u8], start: u64, limit: usize) -> Vec<Value> {
+    let mut out = std::collections::VecDeque::<Value>::new();
+    // start 非零时 buffer 包含起点前一字节。越过首个换行，只解析完整行。
+    let text = String::from_utf8_lossy(buffer);
     let mut lines = text.split('\n');
     if start > 0 {
         lines.next();
@@ -1327,7 +1302,7 @@ fn read_rollout_usage_window(
             ) => {
                 // 起始标记可能在尾部窗口之外，结束标记仍可确认它前面的用量归属。
                 if let Some(id) = turn_id {
-                    for event in &mut out[segment_start..] {
+                    for event in out.iter_mut().skip(segment_start) {
                         if event.get("turn_id").is_none() {
                             event["turn_id"] = json!(id);
                         }
@@ -1340,13 +1315,14 @@ fn read_rollout_usage_window(
             _ => {}
         }
         if let Some(event) = rollout_usage_event(&value, current_turn_id.as_deref()) {
-            out.push(event);
+            out.push_back(event);
+            if out.len() > limit {
+                out.pop_front();
+                segment_start = segment_start.saturating_sub(1);
+            }
         }
     }
-    if out.len() > limit {
-        out.drain(..out.len() - limit);
-    }
-    Ok(())
+    out.into()
 }
 
 fn rollout_usage_event(value: &Value, turn_id: Option<&str>) -> Option<Value> {
@@ -2275,6 +2251,26 @@ fn find_history_base_dependent(
     Ok(None)
 }
 
+/// 把引用方标识展示成「标题 (id)」；查不到标题（引用方是孤儿 rollout 或不在当前库）
+/// 时原样返回 id（#3796）。
+fn dependent_display(db: &Connection, dependent: &str) -> String {
+    let Ok(uuid) = uuid::Uuid::parse_str(dependent.trim()) else {
+        return dependent.to_string();
+    };
+    let Ok(title) = db.query_row(
+        "SELECT title FROM threads WHERE id = ?1 LIMIT 1",
+        [dependent.trim()],
+        |row| row.get::<_, String>(0),
+    ) else {
+        return dependent.to_string();
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return dependent.to_string();
+    }
+    format!("「{title}」({uuid})")
+}
+
 fn history_scan_meta(
     path: &Path,
     intent: DeleteIntent,
@@ -2661,7 +2657,7 @@ mod history_base_delete_guard_tests {
     fn create_threads_db(path: &Path) -> Connection {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
-            "CREATE TABLE threads (
+            "CREATE TABLE IF NOT EXISTS threads (
                 id TEXT PRIMARY KEY,
                 rollout_path TEXT NOT NULL,
                 title TEXT NOT NULL DEFAULT ''
@@ -2791,6 +2787,81 @@ mod history_base_delete_guard_tests {
             result.message
         );
         assert!(leaf_path.exists(), "被拒绝时不应删除 rollout 文件");
+    }
+
+    /// issue #3796：拒绝删除时提示要能操作——引用方是本地库里的会话就带标题，
+    /// 是查不到的孤儿 rollout 时至少保留 id。
+    #[test]
+    fn forked_history_block_message_names_referencing_thread_title() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join(".codex");
+        let sessions = home.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let db_path = home.join("state_5.sqlite");
+        let db = create_threads_db(&db_path);
+
+        let logical = "00000000-0000-4000-8000-000000000c01";
+        let leaf_seg = "00000000-0000-4000-8000-000000000c02";
+        let external = "00000000-0000-4000-8000-000000000c03";
+        let leaf_path = sessions.join(format!("rollout-2026-12-03T10-00-00-{leaf_seg}.jsonl"));
+        let external_path = sessions.join(format!("rollout-2026-12-03T11-00-00-{external}.jsonl"));
+        write_meta(&leaf_path, json!({ "id": logical }));
+        write_meta(
+            &external_path,
+            json!({"id": external, "history_base": {"thread_id": logical}}),
+        );
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [external, external_path.to_str().unwrap(), "外部分支会话"],
+        )
+        .unwrap();
+        drop(db);
+
+        let adapter = SQLiteStorageAdapter::new(
+            db_path.clone(),
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home.clone());
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains("外部分支会话"),
+            "引用方在本地库里时应带标题：{}",
+            result.message
+        );
+        assert!(
+            result.message.contains("请先删除该会话"),
+            "应给出处理路径：{}",
+            result.message
+        );
+
+        // 引用方只剩孤儿 rollout（库里没行）：消息仍含 id，便于对照排查。
+        let db = create_threads_db(&db_path);
+        // 孤儿场景要求库里没有引用方行：清掉第一段插入的两行后只保留目标会话。
+        db.execute("DELETE FROM threads", []).unwrap();
+        db.execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, ?3)",
+            [logical, leaf_path.to_str().unwrap(), "目标会话"],
+        )
+        .unwrap();
+        drop(db);
+        let adapter = SQLiteStorageAdapter::new(
+            db_path,
+            BackupStore::new(temp.path().join("backups")),
+        )
+        .with_codex_home(home);
+        let result = adapter.delete_local(&SessionRef::new(logical, "conversation").unwrap());
+        assert_eq!(result.status, DeleteStatus::Failed);
+        assert!(
+            result.message.contains(external),
+            "孤儿 rollout 引用时至少应保留 id：{}",
+            result.message
+        );
     }
 
     #[test]

@@ -874,6 +874,31 @@ fn compaction_converter_accepts_complete_chat_message_without_delta() {
 }
 
 #[test]
+fn compaction_unframed_tail_still_requires_a_real_success_event() {
+    for (chat, tail, success) in [
+        (true, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n", true),
+        (true, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}", false),
+        (true, "data: [DONE]", false),
+        (true, "data: {\"choices\":[{\"finish_reason\":\"stop\"", false),
+        (false, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}", true),
+        (false, "event: response.completed\r\ndata: {", false),
+        (false, "data: [DONE]", false),
+    ] {
+        let mut converter = CompactionSseConverter::new("fixture");
+        if chat {
+            converter = converter.with_chat_upstream();
+        }
+        converter.push_summary_text("summary");
+        for bytes in tail.as_bytes().chunks(3) {
+            converter.push_upstream_bytes(bytes);
+        }
+        let events = compaction_sse_events(&converter.finish());
+        assert_eq!(events.last().unwrap()["type"], if success { "response.completed" } else { "response.failed" });
+        assert_eq!(events.iter().any(|e| e["type"] == "response.output_item.done"), success);
+    }
+}
+
+#[test]
 fn compaction_converter_never_completes_a_failed_partial_summary() {
     for upstream_error in [
         json!({"type":"response.failed","response":{"error":{"code":"upstream_failed","message":"Upstream failed"}}}),
@@ -2065,6 +2090,62 @@ fn responses_request_converts_to_chat_completions() {
             ]
         })
     );
+}
+
+#[test]
+fn responses_chat_conversion_preserves_terminal_tool_definitions() {
+    for model in ["gpt-6.3-astra", "gpt-6.2-sol"] {
+        let parameters = json!({"type":"object", "properties":{"cmd":{"type":"string"}}, "required":["cmd"]});
+        let request = json!({
+            "model": model, "input": "tool schema test", "tool_choice":"auto",
+            "tools": [
+                {"type":"function", "name":"exec_command", "parameters":parameters},
+                {"type":"function", "name":"shell_command", "parameters":parameters}
+            ]
+        });
+        let converted = responses_to_chat_completions(request.clone()).unwrap();
+        assert!(converted.get("tool_choice").is_none());
+        let tools = converted["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        for (tool, expected) in tools.iter().zip(["exec_command", "shell_command"]) {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["function"]["name"], expected);
+            assert_eq!(tool["function"]["parameters"]["required"], json!(["cmd"]));
+        }
+        let reply = chat_completion_to_response_with_request(
+            json!({
+                "id":"chatcmpl_fixture", "model":model,
+                "choices":[{"finish_reason":"tool_calls", "message":{
+                    "role":"assistant", "tool_calls":[{
+                        "type":"function", "id":"call_terminal",
+                        "function":{"name":"exec_command", "arguments":"{\"cmd\":\"fixture\"}"}
+                    }]
+                }}]
+            }),
+            &request,
+        )
+        .unwrap();
+        assert_eq!(reply["output"][0]["type"], "function_call");
+        assert_eq!(reply["output"][0]["name"], "exec_command");
+        assert_eq!(reply["output"][0]["call_id"], "call_terminal");
+    }
+}
+
+#[test]
+fn terminal_tool_choice_keeps_flat_and_nested_function_names() {
+    for choice in [
+        json!({"type":"function", "name":"exec_command"}),
+        json!({"type":"function", "function":{"name":"exec_command"}}),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":"fixture",
+            "tools":[{"type":"function", "name":"exec_command", "parameters":{"type":"object"}}],
+            "tool_choice":choice
+        }))
+        .unwrap();
+        assert_eq!(converted["tool_choice"]["function"]["name"], "exec_command");
+        assert_eq!(converted["tools"][0]["function"]["name"], "exec_command");
+    }
 }
 
 #[test]
@@ -4964,6 +5045,61 @@ data: [DONE]
     assert!(converted.contains("\"item_id\":\"ctc_call_custom_split\""));
     assert!(!converted.contains("fc_call_custom_split"));
     assert!(converted.contains("\"input\":\"pwd\""));
+}
+
+#[test]
+fn chat_unframed_last_chunk_is_consumed_once_without_inventing_a_terminal() {
+    let stop = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}";
+    for suffix in ["", "\n", "\r\n", "\r\n\r\ndata: [DONE]"] {
+        let mut converter = ChatSseToResponsesConverter::default();
+        let mut bytes = Vec::new();
+        for byte in format!("{stop}{suffix}").as_bytes().chunks(1) {
+            bytes.extend(converter.push_bytes(byte));
+        }
+        bytes.extend(converter.finish());
+        assert!(converter.finish().is_empty());
+        let output = String::from_utf8(bytes).unwrap();
+        assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+        assert_eq!(output.matches("event: response.completed").count(), 1);
+        assert!(output.contains("\"delta\":\"你好\""));
+    }
+    for input in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"\"}]}\r\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12}}\r\n\r\ndata: [DONE]",
+        "data: {\"choices\":[{\"finish_reason\":\"stop\"",
+    ] {
+        let output = chat_sse_to_responses_sse(input);
+        assert_eq!(output.matches("event: response.failed").count(), 1);
+        assert!(output.contains("\"code\":\"stream_incomplete\""));
+        assert!(!output.contains("event: response.completed"));
+    }
+}
+
+#[test]
+fn chat_done_ends_the_stream_even_if_more_events_share_the_chunk() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}],\"error\":null}\n\n",
+        "data: [DONE]\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\n",
+        "data: {\"error\":{\"message\":\"late error\"}}\n\n"
+    ));
+    assert_eq!(output.matches("event: response.completed").count(), 1);
+    assert_eq!(output.matches("event: response.output_text.delta").count(), 1);
+    assert!(!output.contains("event: response.failed"));
+}
+
+#[test]
+fn chat_resource_failure_followed_by_done_is_not_a_success() {
+    let output = chat_sse_to_responses_sse(concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\r\n\r\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"insufficient_system_resource\"}]}\r\n\r\n",
+        "data: [DONE]\r\n\r\n"
+    ));
+    assert_eq!(output.matches("event: response.failed").count(), 1);
+    assert!(output.contains("\"code\":\"insufficient_system_resource\""));
+    assert!(!output.contains("event: response.completed"));
 }
 
 #[test]
@@ -7954,6 +8090,38 @@ fn tool_output_images_do_not_break_tool_call_pairing() {
 }
 
 #[test]
+fn tool_replay_preserves_images_before_and_between_results_across_turns() {
+    let converted = responses_to_chat_completions(json!({
+        "model":"fixture",
+        "input":[
+            {"type":"function_call","call_id":"a","name":"view_image","arguments":"{}"},
+            {"type":"function_call","call_id":"b","name":"lookup","arguments":"{}"},
+            {"role":"user","content":[{"type":"input_image","image_url":"https://example.org/before"}]},
+            {"type":"function_call_output","call_id":"a","output":[{"type":"input_image","image_url":TEST_PNG_DATA_URL}]},
+            {"role":"user","content":"between"},
+            {"type":"function_call_output","call_id":"b","output":"first"},
+            {"type":"function_call","call_id":"a","name":"lookup","arguments":"{}"},
+            {"role":"user","content":"second notice"},
+            {"type":"function_call_output","call_id":"a","output":"second"}
+        ]
+    }))
+    .unwrap();
+    let messages = converted["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 9);
+    assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 2);
+    assert_eq!(messages[1]["tool_call_id"], "a");
+    assert_eq!(messages[2]["tool_call_id"], "b");
+    assert_eq!(messages[3]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+    assert_eq!(messages[4]["content"][0]["image_url"]["url"], "https://example.org/before");
+    assert_eq!(messages[5]["content"], "between");
+    assert_eq!(messages[6]["tool_calls"][0]["id"], "a");
+    assert_eq!(messages[7]["tool_call_id"], "a");
+    assert_eq!(messages[7]["content"], "second");
+    assert_eq!(messages[8]["content"], "second notice");
+    assert_no_base64_in_text(&converted);
+}
+
+#[test]
 fn orphan_tool_output_image_stays_inline_in_user_message() {
     // 没有配对 function_call 的 output 会降级成 user 消息；它本就是 user 角色，
     // 图片可以直接内联，不必再搬一次。
@@ -7980,6 +8148,34 @@ fn orphan_tool_output_image_stays_inline_in_user_message() {
     assert_eq!(message["content"][1]["type"], "image_url");
     assert_eq!(message["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
     assert_no_base64_in_text(&converted);
+}
+
+#[test]
+fn replay_deduplicates_custom_and_legacy_images_only_within_each_call() {
+    let image = json!([{"type":"input_image", "image_url":TEST_PNG_DATA_URL}]);
+    for (call, result) in [
+        (
+            json!({"type":"custom_tool_call", "call_id":"same", "name":"view_image", "input":"a"}),
+            json!({"type":"custom_tool_call_output", "call_id":"same", "output":image}),
+        ),
+        (
+            json!({"type":"tool_call", "tool_use":{"id":"same", "name":"view_image", "input":{}}}),
+            json!({"type":"tool_result", "content":{"tool_use_id":"same", "content":image}}),
+        ),
+    ] {
+        let converted = responses_to_chat_completions(json!({
+            "model":"fixture", "input":[call, result, result, call, result, result]
+        }))
+        .unwrap();
+        let messages = converted["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 6);
+        for turn in messages.chunks_exact(3) {
+            assert_eq!(turn[0]["tool_calls"][0]["id"], "same");
+            assert_eq!(turn[1]["tool_call_id"], "same");
+            assert_eq!(turn[2]["content"].as_array().unwrap().len(), 2);
+            assert_eq!(turn[2]["content"][1]["image_url"]["url"], TEST_PNG_DATA_URL);
+        }
+    }
 }
 
 #[test]
@@ -9315,6 +9511,75 @@ async fn buffered_mode_recognizes_json_completion_with_generic_event_name() {
     assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
     assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
     assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn pre_read_transport_failure_cannot_become_clean_eof_or_replay() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let prefix = "data: {\"type\":\"response.created\"}\n\n";
+    let body = format!("{prefix}data: {{\"type\":\"response.completed\"}}");
+    // 完整 HTTP 数据块后直接断开，缺少 HTTP 分块结束标记和 SSE 空行。
+    let reply = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{body}\r\n",
+        body.len()
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener, vec![reply]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.stream_prefix, prefix.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_mode_does_not_retry_a_complete_terminal_json_at_eof() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = success_stream().replace('\n', "\r\n");
+    let server = tokio::spawn(serve_scripted_responses(
+        listener,
+        vec![proxy_sse_response(body.strip_suffix("\r\n").unwrap())],
+    ));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".to_string();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+        settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts, 1);
+    assert_eq!(result.read_body().await.unwrap(), body.as_bytes());
+    assert_eq!(server.await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn buffered_mode_delivers_joined_tail_once_without_charging_for_a_retry() {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let body = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"end\"}\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"id\":\"resp_one\"}}",
+    );
+    let server = tokio::spawn(serve_scripted_responses(listener,vec![proxy_sse_response(body)]));
+    let mut settings = single_relay_proxy_settings(&format!("http://{address}/v1"));
+    settings.protocol_proxy_auto_retry_mode = "buffered".into();
+    settings.protocol_proxy_auto_retry = true;
+    settings.protocol_proxy_auto_retry_max_attempts = 2;
+    let mut result = open_responses_proxy_request_with_settings(
+        r#"{"model":"gpt-6.3-astra","input":"hi","stream":true}"#, settings,
+    ).await.unwrap();
+    assert_eq!(result.request_trace.as_ref().unwrap().attempts,1);
+    let bytes = result.read_body().await.unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    assert!(text.contains("\"end\"}\n\ndata: {\"type\":\"response.completed\""),"{text}");
+    assert_eq!(server.await.unwrap().len(),1);
 }
 
 #[tokio::test]
@@ -10657,4 +10922,122 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
     );
 
     server.abort();
+}
+
+/// #3879：第三方中转回 413（openresty HTML 页）时，代理自动带 Zstd 重发一次就成功；
+/// 请求轨迹记下请求体大小、413 缩小重发的尝试详情与重试原因。
+#[tokio::test]
+async fn upstream_413_is_recovered_with_zstd_and_recorded_in_trace() {
+    use codex_plus_core::protocol_proxy::{ForcedRelay, open_responses_proxy_request_for_relay};
+    use std::sync::{Arc, Mutex};
+
+    const PAGE: &str = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<(bool, Value)>>> = Arc::default();
+    let record = seen.clone();
+    let server = tokio::spawn(async move {
+        let mut index = 0;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(socket.read_u8().await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map(|value| value.trim().parse::<usize>().unwrap())
+                .unwrap_or(0);
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let zstd = head.contains("content-encoding: zstd");
+            let raw = if zstd {
+                zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+            } else {
+                body
+            };
+            record.lock().unwrap().push((zstd, serde_json::from_slice(&raw).unwrap()));
+            let response = if index == 0 {
+                format!(
+                    "HTTP/1.1 413 Request Entity Too Large\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                )
+            } else {
+                let ok = r#"{"id":"resp_it413","object":"response","status":"completed","output":[]}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok}",
+                    ok.len()
+                )
+            };
+            index += 1;
+            socket.write_all(response.as_bytes()).await.unwrap();
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let relay = RelayProfile {
+        id: format!("it-413-shrink-{}", addr.port()),
+        name: "IT 413".to_string(),
+        relay_mode: RelayMode::PureApi,
+        protocol: RelayProtocol::Responses,
+        base_url: format!("http://{addr}/v1"),
+        api_key: "sk-test".to_string(),
+        ..Default::default()
+    };
+    let request = json!({"model": "gpt-5", "input": "hello ".repeat(2048)});
+    let response = tokio::time::timeout(
+        Duration::from_secs(20),
+        open_responses_proxy_request_for_relay(
+            &request.to_string(),
+            BackendSettings::default(),
+            ForcedRelay { relay, upstream_model: None, auto_retry: false, gateway_retry: None },
+            None,
+            "/responses",
+            ProxySessionHeaders::default(),
+            None,
+        ),
+    )
+    .await
+    .expect("413 自救不能打转")
+    .unwrap();
+    assert_eq!(response.status_code, 200);
+    let trace = response.request_trace.clone().unwrap();
+    assert!(trace.request_body_bytes.is_some_and(|bytes| bytes > 10_000), "{trace:?}");
+    assert_eq!(trace.payload_shrunk, Some(false));
+    assert_eq!(trace.inline_image_count, None);
+    assert!(trace.retry_reasons.iter().any(|reason| reason == "payload_too_large_shrink"));
+    assert!(trace.attempt_details.iter().any(|detail| {
+        detail.code.as_deref() == Some("413")
+            && detail
+                .message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("payload_too_large_shrink"))
+    }));
+    // 请求轨迹序列化后带上新字段（只有数字），旧字段不受影响。
+    let serialized = serde_json::to_value(&trace).unwrap();
+    assert!(serialized["requestBodyBytes"].as_u64().is_some());
+    assert_eq!(serialized["payloadShrunk"], false);
+
+    let seen = seen.lock().unwrap().clone();
+    server.abort();
+    assert_eq!(seen.len(), 2, "最初 413 + 一次 Zstd 重发");
+    assert!(!seen[0].0);
+    assert!(seen[1].0);
+    assert_eq!(seen[1].1["input"], request["input"]);
+}
+
+/// #3879：只有 413 的 HTML 错误页会被摘成一句话；502 的 HTML 原样保留。
+#[test]
+fn upstream_413_html_error_is_summarized_but_502_html_is_untouched() {
+    let page = b"<html><head><title>413 Request Entity Too Large</title></head><body><center><h1>413 Request Entity Too Large</h1></center><hr><center>nginx</center></body></html>";
+    let error = responses_error_from_upstream(413, "text/html", page);
+    assert_eq!(error["error"]["message"], "413 Request Entity Too Large (nginx)");
+    assert_eq!(error["error"]["type"], "upstream_error");
+    assert_eq!(error["error"]["code"], "413");
+
+    let bad_gateway = responses_error_from_upstream(502, "text/html", b"<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["message"], "<html>bad gateway</html>");
+    assert_eq!(bad_gateway["error"]["code"], "502");
 }

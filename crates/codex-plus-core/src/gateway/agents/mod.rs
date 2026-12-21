@@ -19,7 +19,7 @@ pub mod connect;
 pub mod editor;
 pub mod env;
 pub mod files;
-mod jsonc_edit;
+pub(crate) mod jsonc_edit;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -139,6 +139,16 @@ impl Preferences {
         fields: &[
             ("theme", PreferenceKind::Text),
             ("hideBanner", PreferenceKind::Bool),
+        ],
+    };
+    // 仅在用户明确保存偏好时写入。接入模型不切换框架，不提供向远程主机传递端点的开关。
+    const VSCODE_CHAT: Self = Self::Editable {
+        section: None,
+        fields: &[
+            ("editor.fontSize", PreferenceKind::PositiveNumber),
+            ("editor.minimap.enabled", PreferenceKind::Bool),
+            ("chat.agentHost.byokModels.enabled", PreferenceKind::Bool),
+            ("chat.editor.codex.preferAgentHost", PreferenceKind::Bool),
         ],
     };
     const VSCODE: Self = Self::Editable {

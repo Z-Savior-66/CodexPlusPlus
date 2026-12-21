@@ -15,8 +15,10 @@ use serde_json::{Map, Value, json};
 use crate::relay_rotation::{RotationContext, RotationEvent};
 use crate::settings::{RelayProtocol, SettingsStore};
 
+pub(crate) mod inline_reasoning;
 mod local_compaction;
 mod responses_tool_retry;
+mod sse_repair;
 
 pub const DEFAULT_PROTOCOL_PROXY_PORT: u16 = 57321;
 
@@ -302,9 +304,117 @@ pub(crate) fn managed_protocol_proxy_base_urls() -> Vec<String> {
     ports.into_iter().map(local_responses_proxy_base_url).collect()
 }
 
+/// 仅校验当前直连供应商列表与启用中的网关供应商池是否全部为原生 Responses 协议。
+/// 不看临时 HTTP 回退窗口，避免 30 分钟上游回退把已写入 `config.toml` 的 `supports_websockets = true` 清掉。
+pub fn websocket_protocol_pool_compatible(
+    settings: &crate::settings::BackendSettings,
+    gateway: &crate::gateway::store::GatewaySettings,
+) -> bool {
+    let native_responses = |relay: &crate::settings::RelayProfile| {
+        relay.protocol == crate::settings::RelayProtocol::Responses
+    };
+    if settings.relay_profiles_enabled
+        && !settings.relay_profiles.iter().all(native_responses)
+    {
+        return false;
+    }
+    // 网关成员各自有协议；池里只要有一位是 Chat / Anthropic，升级成功也可能在路由阶段失败。
+    gateway
+        .clone()
+        .with_extension_providers()
+        .providers
+        .iter()
+        .filter(|provider| provider.enabled)
+        .all(|provider| native_responses(&provider.relay))
+}
+
+/// 检查当前进程是否仍处于最近一次上游 WS HTTP 回退窗口内（由 `responses_websocket` 写入诊断日志）。
+fn recent_ws_http_fallback_active() -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    const TAIL_BYTES: u64 = 64 * 1024;
+    const DEFAULT_WINDOW_SECS: u64 = 30 * 60;
+    const EVENT_NAME: &str = "helper.responses_websocket_http_fallback";
+
+    let path = crate::diagnostic_log::diagnostic_log_path();
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(len) = file.metadata().map(|meta| meta.len()) else {
+        return false;
+    };
+    if len == 0 {
+        return false;
+    }
+    let start = len.saturating_sub(TAIL_BYTES);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    if !text.contains(EVENT_NAME) {
+        return false;
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let current_pid = u64::from(std::process::id());
+    for line in text.lines().rev() {
+        if !line.contains(EVENT_NAME) {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if record.get("event").and_then(serde_json::Value::as_str) != Some(EVENT_NAME) {
+            continue;
+        }
+        if record.get("pid").and_then(serde_json::Value::as_u64) != Some(current_pid) {
+            continue;
+        }
+        let Some(timestamp_ms) = record.get("timestamp_ms").and_then(serde_json::Value::as_u64)
+        else {
+            continue;
+        };
+        let window_ms = record
+            .pointer("/detail/windowSecs")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(DEFAULT_WINDOW_SECS)
+            .saturating_mul(1000);
+        return timestamp_ms <= now_ms.saturating_add(60_000)
+            && now_ms.saturating_sub(timestamp_ms) < window_ms;
+    }
+    false
+}
+
 /// 本地 WS 入口只能把 `response.create` 转给原生 Responses 上游；Chat Completions /
 /// Anthropic 兼容路由只能走 HTTP/SSE。混合协议池一律在握手阶段回 426，让客户端继续
 /// 用 HTTP，而不是升级成功后在路由阶段把整轮请求打成失败（#2963 的能力边界）。
+/// 给定设置与网关配置下，不允许 WS 升级的原因；`None` 表示可以升级。
+/// 握手、配置同步与诊断共用这一份判断口径。
+pub fn websocket_upgrade_block_reason_for(
+    settings: &crate::settings::BackendSettings,
+    gateway: &crate::gateway::store::GatewaySettings,
+) -> Option<&'static str> {
+    // 默认关：Codex 走 HTTP/SSE，与 2.6 一致（见 `GatewaySettings::responses_websocket`）。
+    if !gateway.responses_websocket {
+        return Some("websocket_disabled");
+    }
+    if !websocket_protocol_pool_compatible(settings, gateway) {
+        return Some("mixed_protocol_relays");
+    }
+    if recent_ws_http_fallback_active() {
+        return Some("upstream_requires_http");
+    }
+    None
+}
+
 /// 不允许 WS 升级的原因（诊断日志用）；`None` 表示可以升级。
 pub(crate) fn websocket_upgrade_block_reason(
     settings: &crate::settings::BackendSettings,
@@ -313,26 +423,7 @@ pub(crate) fn websocket_upgrade_block_reason(
     let Ok(gateway) = crate::gateway::store::GatewayStore::default().load() else {
         return Some("gateway_settings_unreadable");
     };
-    // 默认关：Codex 走 HTTP/SSE，与 2.6 一致（见 `GatewaySettings::responses_websocket`）。
-    if !gateway.responses_websocket {
-        return Some("websocket_disabled");
-    }
-    let native_responses = |relay: &crate::settings::RelayProfile| {
-        relay.protocol == crate::settings::RelayProtocol::Responses
-    };
-    if settings.relay_profiles_enabled
-        && !settings.relay_profiles.iter().all(native_responses)
-    {
-        return Some("mixed_protocol_relays");
-    }
-    // 网关成员各自有协议；池里只要有一位是 Chat / Anthropic，升级成功也可能在路由阶段失败。
-    let all_native = gateway
-        .with_extension_providers()
-        .providers
-        .iter()
-        .filter(|provider| provider.enabled)
-        .all(|provider| native_responses(&provider.relay));
-    (!all_native).then_some("mixed_protocol_relays")
+    websocket_upgrade_block_reason_for(settings, &gateway)
 }
 
 pub(crate) fn is_managed_protocol_proxy_base_url(value: &str) -> bool {
@@ -543,8 +634,6 @@ const UPSTREAM_STALE_CONNECTION_RETRY_WINDOW: Duration = Duration::from_secs(1);
 const PROXY_AUTO_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 /// 即使用户把间隔设成 0 秒，也给一个短地板值，避免容量错误被打成热循环。
 const PROXY_AUTO_RETRY_MIN_DELAY: Duration = Duration::from_millis(250);
-/// 自动重试的固定累计等待上限：次数可设为无限，但单个请求不会无限期占住客户端。
-const PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET: Duration = Duration::from_secs(120);
 
 /// HTTP 错误重试前预读错误体的上限：用来认出额度耗尽 / 登录失效并记请求日志；
 /// 不重试时连同原响应头原样交回。
@@ -560,6 +649,7 @@ struct ProxyAutoRetry {
     next_delay: Duration,
     retry_index: u32,
     waited: Duration,
+    total_wait_budget: Duration,
     status_codes: Vec<u16>,
     /// 网关候选的 Key 与发往上游的模型（冷却表的键）；直连经本地代理时为 None。
     gateway_key: Option<(crate::gateway::key_pool::KeyRef, String)>,
@@ -574,11 +664,17 @@ impl ProxyAutoRetry {
             .then_some(settings.protocol_proxy_auto_retry_max_attempts);
         let base = Duration::from_secs(settings.protocol_proxy_auto_retry_interval_seconds)
             .max(PROXY_AUTO_RETRY_MIN_DELAY);
+        let total_wait_budget = Duration::from_secs(
+            crate::settings::clamp_protocol_proxy_auto_retry_total_wait_seconds(
+                settings.protocol_proxy_auto_retry_total_wait_seconds,
+            ),
+        );
         Some(Self {
             remaining: attempts,
             next_delay: base,
             retry_index: 0,
             waited: Duration::ZERO,
+            total_wait_budget,
             status_codes: settings.protocol_proxy_auto_retry_status_codes.clone(),
             gateway_key: None,
         })
@@ -588,8 +684,7 @@ impl ProxyAutoRetry {
     /// 避免次数不限但累计预算耗尽后还继续等待提交窗口或吞读错误响应体。
     fn has_budget(&self) -> bool {
         self.remaining != Some(0)
-            && PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET.saturating_sub(self.waited)
-                >= PROXY_AUTO_RETRY_MIN_DELAY
+            && self.total_wait_budget.saturating_sub(self.waited) >= PROXY_AUTO_RETRY_MIN_DELAY
     }
 
     fn retries_status(&self, status_code: u16) -> bool {
@@ -616,7 +711,7 @@ impl ProxyAutoRetry {
         let delay = retry_after
             .map_or(backoff, |after| after.max(backoff))
             .clamp(PROXY_AUTO_RETRY_MIN_DELAY, PROXY_AUTO_RETRY_MAX_DELAY);
-        if self.waited.saturating_add(delay) > PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET {
+        if self.waited.saturating_add(delay) > self.total_wait_budget {
             return None;
         }
         if let Some(remaining) = self.remaining.as_mut() {
@@ -854,6 +949,77 @@ pub(crate) fn estimated_tokens_from_chars(chars: usize) -> u64 {
     ((chars as u64) + 3) / 4
 }
 
+// 部分兼容站在 HTTP 200 的 SSE 中只返回顶层 error，既没有 event 名也没有 type。
+// 仅接受明确的错误对象，不能把工具结果或普通响应中的 error: null 当成错误。
+fn untyped_stream_error(data: &Value) -> bool {
+    data.get("type").is_none_or(Value::is_null)
+        && data.get("error").and_then(Value::as_object).is_some_and(|error| {
+            ["code", "type", "message"].iter().any(|key| {
+                error.get(*key).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+            })
+        })
+}
+
+fn explicit_responses_terminal(data: &Value) -> bool {
+    match data["type"].as_str() {
+        Some("response.completed") => {
+            data.pointer("/response/status").is_none_or(|s| s == "completed")
+                && data.pointer("/response/error").is_none_or(Value::is_null)
+                && data.get("error").is_none_or(Value::is_null)
+        }
+        Some("response.failed" | "response.incomplete" | "error") => true,
+        _ => untyped_stream_error(data),
+    }
+}
+
+/// 个别兼容站在最后一个完整 JSON 与 data: [DONE] 之间只写一个换行。
+/// 只在前一段已经是明确终态时修复分帧。普通多行 data、残缺 JSON 和仅有
+/// [DONE] 都不能生成成功事件，失败终态也必须继续按失败处理。
+pub(crate) fn split_joined_done(block: &str, responses: bool) -> Option<(&str, &str)> {
+    let trimmed = block.trim_end_matches(['\r', '\n']);
+    if !trimmed.trim_end().ends_with("[DONE]") {
+        return None;
+    }
+    let split = trimmed.rfind('\n')? + 1;
+    if strip_sse_field(&trimmed[split..], "data")?.trim() != "[DONE]" {
+        return None;
+    }
+    let (event, marker) = block.split_at(split);
+    let data = sse_block_json(event)?;
+    let terminal = if responses {
+        explicit_responses_terminal(&data)
+    } else {
+        data.pointer("/choices/0/finish_reason")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || data.get("error").is_some_and(Value::is_object)
+    };
+    terminal.then_some((event, marker))
+}
+
+/// 部分上游在最后一个 data 行后直接正常结束 HTTP。只给完整 JSON 中明确的
+/// Responses 终态补分隔符，不能仅凭 event 行、[DONE]、残缺 JSON 或 EOF 判成功。
+fn responses_eof_separator(tail: &[u8]) -> Option<&'static [u8]> {
+    if tail.is_empty() || tail.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
+        return None;
+    }
+    let block = std::str::from_utf8(tail).ok()?;
+    if sse_repair::joined(block, true).is_none() {
+        let frame = split_joined_done(block, true).map_or(block, |(event, _)| event);
+        let json = sse_block_json(frame)?;
+        if !explicit_responses_terminal(&json) && sse_repair::terminal_name(frame, &json).is_none() {
+            return None;
+        }
+    }
+    Some(if tail.ends_with(b"\r\n") {
+        b"\r\n"
+    } else if tail.ends_with(b"\n") {
+        b"\n"
+    } else {
+        b"\n\n"
+    })
+}
+
 /// 整段读取 Responses SSE：用于 buffered 模式在转发前识别过载并整段重试。
 async fn read_responses_stream_for_buffering(
     upstream: &mut reqwest::Response,
@@ -873,19 +1039,24 @@ async fn read_responses_stream_for_buffering(
                 first_output_at_ms,
             };
         }
-        let chunk = match tokio::time::timeout(remaining, upstream.chunk()).await {
-            Ok(Ok(Some(chunk))) => chunk,
-            // 没见到终态就 EOF / 读流出错：上游半途断流。整段缓冲时还没向客户端写出任何字节，
-            // 记成可重试的终态失败，交给「请求避震」重发（#3563）；不能当成正常结束。
-            Ok(Ok(None)) | Ok(Err(_)) => {
-                return BufferedResponsesStream::Complete {
-                    body: buffered,
-                    first_output_at_ms,
-                    terminal_failure: Some((
-                        Some(STREAM_INCOMPLETE_CODE.to_string()),
-                        Some("upstream stream ended before response.completed".to_string()),
-                    )),
-                };
+        let mut resume = buffered.len().saturating_sub(2);
+        match tokio::time::timeout(remaining, upstream.chunk()).await {
+            Ok(Ok(Some(chunk))) => buffered.extend_from_slice(&chunk),
+            Ok(end) => {
+                // 只在正常 EOF 补分隔符，让真实终态走下方同一套判定，避免重发已完成的请求。
+                if end.is_ok() && let Some(separator) = responses_eof_separator(&buffered[scanned..]) {
+                    buffered.extend_from_slice(separator);
+                } else {
+                    // 未见终态或传输失败，保留既有整段缓冲的断流处理（#3563）。
+                    return BufferedResponsesStream::Complete {
+                        body: buffered,
+                        first_output_at_ms,
+                        terminal_failure: Some((
+                            Some(STREAM_INCOMPLETE_CODE.to_string()),
+                            Some("upstream stream ended before response.completed".to_string()),
+                        )),
+                    };
+                }
             }
             // 等满了整段缓冲时限：上游还在输出，已读部分作为前缀接着流式转发，不截断。
             Err(_) => {
@@ -895,16 +1066,23 @@ async fn read_responses_stream_for_buffering(
                 };
             }
         };
-        buffered.extend_from_slice(&chunk);
         if buffered.len() > BUFFERED_STREAM_MAX_BYTES {
             return BufferedResponsesStream::Overflow {
                 prefix: buffered,
                 first_output_at_ms,
             };
         }
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned) {
-            let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
-            scanned = boundary;
+        while let Some(boundary) = sse_repair::next_boundary(&mut buffered, scanned, &mut resume) {
+            let raw = &buffered[scanned..boundary];
+            // 只在 UTF-8 有效时用文本字节偏移修改原始流，不能拿替换字符的长度定位。
+            let split = std::str::from_utf8(raw).ok()
+                .and_then(|text| split_joined_done(text, true))
+                .map(|(event, _)| event.len());
+            let block = String::from_utf8_lossy(&raw[..split.unwrap_or(raw.len())]).into_owned();
+            if let Some(offset) = split {
+                buffered.insert(scanned + offset, b'\n');
+            }
+            scanned = boundary + usize::from(split.is_some());
             let Some(event) = sse_block_type(&block) else {
                 continue;
             };
@@ -1227,8 +1405,8 @@ fn normalized_overload_failure_event(data_json: &Value) -> Option<String> {
 /// Codex 只把 `response.failed` / `response.incomplete` 当终态；裸 `error`
 /// 事件会被当成网络断流（stream closed before response.completed）自动重试，
 /// 而策略拒绝重试也不会成功，只会反复触发。只认明确的策略/审核类 code，
-/// 其它 `error` 事件保持原样转发，不改变既有行为。
-fn normalized_policy_failure_event(data_json: &Value) -> Option<String> {
+/// 另处理上游明确拒绝输入长度的错误，其它事件保持原样。
+fn normalized_permanent_failure_event(data_json: &Value) -> Option<String> {
     let error = data_json.get("error")?;
     let code = error.get("code").and_then(Value::as_str).unwrap_or_default();
     let message = error
@@ -1240,7 +1418,13 @@ fn normalized_policy_failure_event(data_json: &Value) -> Option<String> {
         || lowered.contains("cyber policy")
         || lowered.contains("content_policy")
         || lowered.contains("moderation");
-    if !is_policy_rejection {
+    // 已超出窗口的同一份输入也不能靠重连恢复。仅匹配明确错误码，避免把
+    // 过载、网关超时等可重试问题一并归为不可重试。
+    let context_exceeded = matches!(
+        code.to_ascii_lowercase().as_str(),
+        "context_length_exceeded" | "max_context_length_exceeded" | "request_too_large"
+    );
+    if !is_policy_rejection && !context_exceeded {
         return None;
     }
     let response_id = data_json
@@ -1328,12 +1512,20 @@ const STREAM_INCOMPLETE_CODE: &str = "stream_incomplete";
 
 /// 流内只重试断流、容量与过载错误。额度耗尽、登录失效即使带 overloaded 也不重试。
 fn stream_failure_is_retryable(code: Option<&str>, message: Option<&str>) -> bool {
+    if code.is_some_and(|c| c.trim().eq_ignore_ascii_case(STREAM_INCOMPLETE_CODE)) {
+        return !failure_is_quota_or_auth(code, message);
+    }
+    stream_failure_is_overload(code, message)
+}
+
+// 断流可参与既有的预读重试判定，但不能把断流错误转译成 server_overloaded。
+fn stream_failure_is_overload(code: Option<&str>, message: Option<&str>) -> bool {
     if failure_is_quota_or_auth(code, message) {
         return false;
     }
     let code = code.unwrap_or("").trim().to_ascii_lowercase();
     if code == STREAM_INCOMPLETE_CODE {
-        return true;
+        return false;
     }
     // 官方至少见过两种拼法：server_overloaded 与 server_is_overloaded；
     // 其它上游也会用 capacity / overloaded 系列 code。
@@ -1408,12 +1600,19 @@ async fn peek_responses_stream_start(
                     first_output_at_ms,
                 };
             }
-            Ok(Ok(None)) | Ok(Err(_)) | Err(_) => {
+            Ok(Err(_)) => {
+                // 此处已消费读错误，后续 bytes_stream 可能只见 EOF。只交付完整帧，
+                // 避免转发层把传输中断的残帧当成正常 EOF 的末帧，也不重发。
+                buffered.truncate(scanned);
+                return forward_replay_safe(buffered, first_output_at_ms);
+            }
+            Ok(Ok(None)) | Err(_) => {
                 return forward_replay_safe(buffered, first_output_at_ms);
             }
         };
+        let mut resume = buffered.len().saturating_sub(2);
         buffered.extend_from_slice(&chunk);
-        while let Some(boundary) = next_sse_boundary(&buffered, scanned) {
+        while let Some(boundary) = sse_repair::next_boundary(&mut buffered, scanned, &mut resume) {
             let block = String::from_utf8_lossy(&buffered[scanned..boundary]).into_owned();
             scanned = boundary;
             let Some(event) = sse_block_type(&block) else {
@@ -1519,6 +1718,36 @@ const LOCAL_COMPACTION_PREFIX: &str = "codexplusplus:summary:v1:";
 pub const COMPACTION_SUMMARY_INSTRUCTION: &str = "You are performing a CONTEXT CHECKPOINT COMPACTION. Create a handoff summary for another LLM that will resume the task.\n\nInclude:\n- Current progress and key decisions made\n- Important context, constraints, or user preferences\n- What remains to be done (clear next steps)\n- Any critical data, examples, or references needed to continue\n\nBe concise, structured, and focused on helping the next LLM seamlessly continue the work.";
 /// 历史回放时 `compaction` item 展开成的文本前缀（对齐 codex SUMMARY_PREFIX 语义）。
 const COMPACTION_REPLAY_PREFIX: &str = "Another language model started to solve this problem and produced a summary of its thinking process. Here is the summary produced by the other language model:\n";
+
+/// 请求日志建好后，响应侧不再需要整份历史。上游、重试和请求中间件仍从原文取数。
+/// 保留工具发现结果、压缩标记和响应中间件的最后一条用户文本及 inputItems。
+pub(crate) fn trim_response_context(request: &mut Value) {
+    let Some(input) = request.get_mut("input") else { return };
+    let Some(items) = input.as_array_mut() else {
+        // 非数组输入不参与工具还原，request_summary 对它也不提取历史。
+        *input = Value::Null;
+        return;
+    };
+    let mut found_user = false;
+    for item in items.iter_mut().rev() {
+        let last_user = !found_user && item.get("role").and_then(Value::as_str) == Some("user");
+        found_user |= last_user;
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("tool_search_output" | COMPACTION_TRIGGER_TYPE)
+        ) {
+            continue;
+        }
+        if last_user {
+            if let Some(blocks) = item.get_mut("content").and_then(Value::as_array_mut) {
+                blocks.retain(|block| block.get("text").is_some_and(Value::is_string));
+            }
+        } else {
+            // 保持项数，不让中间件观察到的 inputItems 发生变化。
+            *item = Value::Null;
+        }
+    }
+}
 
 /// 判断 Responses 请求体是否为 codex v2 远程压缩请求。
 /// 当前 Codex 把 trigger 追加在 input 末尾；这里仍接受任意位置，避免漏检。
@@ -1804,8 +2033,8 @@ fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
     }
     let required = choice.and_then(Value::as_str) == Some("required");
     let choice_search_name = choice
-        .and_then(|value| value.get("name"))
-        .and_then(Value::as_str)
+        .filter(|value| chat_function_namespace(value).is_empty())
+        .and_then(chat_function_name)
         .filter(|name| matches!(*name, "web_search" | "web_search_preview"))
         .map(str::to_string);
     let mut clear_dangling_choice = false;
@@ -1826,7 +2055,7 @@ fn remove_unsupported_native_search(body: &mut Value) -> anyhow::Result<()> {
             if let Some(target_name) = choice_search_name.as_deref() {
                 if !tools
                     .iter()
-                    .any(|tool| tool.get("name").and_then(Value::as_str) == Some(target_name))
+                    .any(|tool| chat_function_name(tool) == Some(target_name))
                 {
                     clear_dangling_choice = true;
                 }
@@ -2594,13 +2823,17 @@ fn chat_completion_to_response_with_context(
         output.push(reasoning);
     }
     let tool_items = chat_tool_calls_to_response_output_items(message, tool_context);
-    if let Some(mut message) = chat_message_to_response_output_item(message, &response_id) {
-        // 与流式转换一致：无工具调用的消息即本轮最终回答（issue #2659，设置里打开才补）。
-        if message_phase_fill_enabled() {
-            let text = response_message_item_text(&message);
-            message["phase"] = json!(filled_message_phase(&text, !tool_items.is_empty()));
+    if let Some(message) = chat_message_to_response_output_item(message, &response_id) {
+        let items = inline_reasoning::split_message(&message, output.len() as u64)
+            .unwrap_or_else(|| vec![message]);
+        for mut item in items {
+            // 与流式转换一致：只给拆分后的可见消息补阶段标记（#2659）。
+            if item["type"] == "message" && message_phase_fill_enabled() {
+                let text = response_message_item_text(&item);
+                item["phase"] = json!(filled_message_phase(&text, !tool_items.is_empty()));
+            }
+            output.push(item);
         }
-        output.push(message);
     }
     output.extend(tool_items);
 
@@ -2674,7 +2907,8 @@ pub struct UpstreamProxyResponse {
     /// 原生 WS 的准备结果；HTTP 调用始终为 None。
     pub(crate) websocket: Option<Box<crate::responses_websocket::PreparedWebsocket>>,
     /// live 上游响应需要由 launcher 做服务端 Web Search 流式编排时携带。
-    pub(crate) web_search_context: Option<WebSearchExecutionContext>,
+    /// 按需分配，避免每条响应（包括错误与非搜索请求）在多层异步转发中携带整份配置的栈空间。
+    pub(crate) web_search_context: Option<Box<WebSearchExecutionContext>>,
     pub response: Option<reqwest::Response>,
 }
 
@@ -2815,19 +3049,27 @@ impl UpstreamProxyResponse {
         (200..300).contains(&self.status_code) || self.websocket.is_some()
     }
 
+    /// 读出完整响应体。已缓冲的正文直接移交（#3362：不再整份 clone，读过即清空；
+    /// 需要再用的调用方自己放回 `buffered_body`）。上游错误响应最多读 4 MiB，超出部分截断丢弃，
+    /// 防止异常的超大错误页把内存撑爆。
     pub async fn read_body(&mut self) -> anyhow::Result<Vec<u8>> {
         let prefix = std::mem::take(&mut self.stream_prefix);
-        if let Some(body) = &self.buffered_body {
+        if let Some(body) = self.buffered_body.take() {
             if prefix.is_empty() {
-                return Ok(body.clone());
+                return Ok(body);
             }
             let mut bytes = prefix;
-            bytes.extend_from_slice(body);
+            bytes.extend_from_slice(&body);
             return Ok(bytes);
         }
-        let response = self.response.take().context("缺少上游响应")?;
+        let mut response = self.response.take().context("缺少上游响应")?;
         let mut bytes = prefix;
-        bytes.extend_from_slice(&response.bytes().await?);
+        if self.is_success() {
+            bytes.extend_from_slice(&response.bytes().await?);
+        } else {
+            let body = read_truncated_upstream_body(&mut response, UPSTREAM_ERROR_BODY_READ_LIMIT).await?;
+            bytes.extend_from_slice(&body);
+        }
         Ok(bytes)
     }
 
@@ -3004,11 +3246,25 @@ pub async fn send_upstream_request_with_header_timeout(
         let (client, request) = builder.build_split();
         let mut request = request.context("构造上游请求失败")?;
         crate::extension_gateway::refresh_response_passthrough(&mut request);
+        let body_bytes = request.body().and_then(|body| body.as_bytes()).map_or(0, |b| b.len());
+        let loopback = matches!(request.url().host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+        let zstd = request.headers().get(reqwest::header::CONTENT_ENCODING)
+            .is_some_and(|encoding| encoding == "zstd");
         let attempt_started = Instant::now();
+        let record_attempt = |status: Option<u16>| {
+            if body_bytes >= 512 * 1024 {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "protocol_proxy.large_request",
+                    json!({"bodyBytes": body_bytes, "status": status, "loopback": loopback, "zstd": zstd,
+                        "sendToHeadersMs": attempt_started.elapsed().as_millis()}),
+                );
+            }
+        };
         let execute_result = match attempt_timeout {
             Some(limit) => match tokio::time::timeout(limit, client.execute(request)).await {
                 Ok(result) => result,
                 Err(_) => {
+                    record_attempt(None);
                     return Err(anyhow::anyhow!(
                         "上游请求超过 {} 秒未返回响应头",
                         timeout.unwrap_or(limit).as_secs()
@@ -3017,6 +3273,7 @@ pub async fn send_upstream_request_with_header_timeout(
             },
             None => client.execute(request).await,
         };
+        record_attempt(execute_result.as_ref().ok().map(|response| response.status().as_u16()));
         match execute_result {
             Ok(response) => return Ok(response),
             Err(error) => {
@@ -3104,6 +3361,7 @@ pub struct ChatSseToResponsesConverter {
     failed: bool,
     defer_completion: bool,
     saw_done: bool,
+    trailing_after_done: bool,
 }
 
 /// 原生 Responses 只旁路观察终止事件，不改写任何响应字节，也不保存诊断正文。
@@ -3119,6 +3377,37 @@ pub(crate) struct NativeResponsesSseObserver {
 }
 
 const NATIVE_SSE_DIAGNOSTIC_PREFIX_LIMIT: usize = 64 * 1024;
+const UNKNOWN_LARGE_EVENT_STATUS: &str =
+    "原生 Responses 流终止状态未知（诊断事件超限），未观察到完成事件";
+
+fn sse_data_type_from_prefix(data: &str) -> Option<String> {
+    // 只观察已完整解析的顶层 type；后续大 payload 超过前缀上限时，
+    // 忽略其解析错误，保留此前读到的类型。它不是原生响应的有效性校验器。
+    struct EventType<'a>(&'a mut Option<String>);
+    impl<'de> serde::de::Visitor<'de> for EventType<'_> {
+        type Value = ();
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an SSE event object")
+        }
+        fn visit_map<M: serde::de::MapAccess<'de>>(
+            self,
+            mut map: M,
+        ) -> Result<Self::Value, M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "type" {
+                    *self.0 = Some(map.next_value::<String>()?);
+                } else {
+                    map.next_value::<serde::de::IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(data);
+    let mut event_type = None;
+    let _ = serde::Deserializer::deserialize_map(&mut deserializer, EventType(&mut event_type));
+    event_type
+}
 
 impl NativeResponsesSseObserver {
     pub(crate) fn push_bytes(&mut self, bytes: &[u8]) {
@@ -3149,31 +3438,7 @@ impl NativeResponsesSseObserver {
             .filter_map(|line| strip_sse_field(line, "data"))
             .collect::<Vec<_>>()
             .join("\n");
-        // 只观察已完整解析的顶层 type；后续大 payload 超过前缀上限时，
-        // 忽略其解析错误，保留此前读到的类型。它不是原生响应的有效性校验器。
-        struct EventType<'a>(&'a mut Option<String>);
-        impl<'de> serde::de::Visitor<'de> for EventType<'_> {
-            type Value = ();
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an SSE event object")
-            }
-            fn visit_map<M: serde::de::MapAccess<'de>>(
-                self,
-                mut map: M,
-            ) -> Result<Self::Value, M::Error> {
-                while let Some(key) = map.next_key::<String>()? {
-                    if key == "type" {
-                        *self.0 = Some(map.next_value::<String>()?);
-                    } else {
-                        map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(())
-            }
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(&data);
-        let mut event_type = None;
-        let _ = serde::Deserializer::deserialize_map(&mut deserializer, EventType(&mut event_type));
+        let event_type = sse_data_type_from_prefix(&data);
         match event_type.as_deref().or(event_name.map(str::trim)) {
             Some("response.completed") => self.completed = true,
             Some("response.failed") => {
@@ -3195,7 +3460,7 @@ impl NativeResponsesSseObserver {
                 if self.completed {
                     None
                 } else if self.unclassified_large_event {
-                    Some("原生 Responses 流终止状态未知（诊断事件超限），未观察到完成事件")
+                    Some(UNKNOWN_LARGE_EVENT_STATUS)
                 } else {
                     Some("原生 Responses 上游在完成事件前结束了响应流")
                 }
@@ -3323,16 +3588,25 @@ impl CompactionSseConverter {
             self.fail("压缩响应包含无效 UTF-8".to_string(), Some("compaction_invalid_stream".to_string()));
             return;
         }
-        append_utf8_safe(&mut self.sse_buffer, &mut self.sse_utf8_remainder, bytes);
-        while let Some(block) = take_sse_block(&mut self.sse_buffer) {
-            if block.trim().is_empty() {
-                continue;
-            }
-            self.handle_upstream_sse_block(&block);
-        }
+        let mut buffer = std::mem::take(&mut self.sse_buffer);
+        let previous = buffer.len();
+        append_utf8_safe(&mut buffer, &mut self.sse_utf8_remainder, bytes);
+        consume_sse_blocks(&mut buffer, previous, |block| {
+            self.handle_upstream_sse_block(block);
+            true
+        });
+        self.sse_buffer = buffer;
     }
 
     fn handle_upstream_sse_block(&mut self, block: &str) {
+        if let Some(frames) = sse_repair::joined(block, self.responses_wire) {
+            for frame in frames {
+                self.handle_upstream_sse_block(frame);
+                if self.failed.is_some() { break; }
+            }
+            return;
+        }
+        let block = split_joined_done(block, self.responses_wire).map_or(block, |(event, _)| event);
         let mut event_name = "";
         let mut data_parts: Vec<&str> = Vec::new();
         for line in block.lines() {
@@ -3464,6 +3738,21 @@ impl CompactionSseConverter {
     }
 
     pub fn finish_with_outcome(mut self) -> CompactionSseOutcome {
+        // 传输失败、UTF-8 残片不得生成 checkpoint。正常 EOF 的末帧仍须通过
+        // 原协议的成功判定，单独的 [DONE] 或 usage 不能使摘要生效。
+        if self.failed.is_none()
+            && self.sse_utf8_remainder.is_empty()
+            && !self.sse_buffer.is_empty()
+            && (if self.responses_wire {
+                responses_eof_separator(self.sse_buffer.as_bytes()).is_some()
+                    || extract_sse_data(&self.sse_buffer).is_some_and(|data| data.trim() == "[DONE]")
+            } else {
+                self.sse_buffer.lines().any(|line| line.starts_with("data:"))
+            })
+        {
+            let block = std::mem::take(&mut self.sse_buffer);
+            self.handle_upstream_sse_block(&block);
+        }
         if let Some(final_summary) = self.final_summary.take() {
             self.summary = final_summary;
         }
@@ -3710,6 +3999,26 @@ pub(crate) async fn read_limited_upstream_body(
     read_limited_body_with_wait(response, limit, None).await?
 }
 
+/// 上游错误响应体的读取上限（#3362）：错误页 / 错误 JSON 正常只有几 KB。
+pub(crate) const UPSTREAM_ERROR_BODY_READ_LIMIT: usize = 4 * 1024 * 1024;
+
+/// 读上游响应体，最多 `limit` 字节；超出部分截断丢弃（错误体只用于展示与分类，截断比失败更有用）。
+pub(crate) async fn read_truncated_upstream_body(
+    response: &mut reqwest::Response,
+    limit: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(reqwest::Error::without_url)? {
+        let room = limit.saturating_sub(body.len());
+        if chunk.len() >= room {
+            body.extend_from_slice(&chunk[..room]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// 外层错误是用户取消或空闲超时，必须立刻结束编排，不能触发搜索降级或重试。
 /// 内层保留原有的响应体读取错误处理。
 pub(crate) async fn read_limited_body_with_wait(
@@ -3883,15 +4192,22 @@ fn sse_block_type(block: &str) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct EventType {
         #[serde(rename = "type")]
-        name: String,
+        name: Option<String>,
+        error: Option<serde::de::IgnoredAny>,
     }
     // 只反序列化顶层类型，不为完成事件中回显的长消息、图片等再次构建整棵 JSON。
     let data = data_parts.join("\n");
-    serde_json::from_str::<EventType>(data.trim())
-        .ok()
-        .map(|event| event.name)
-        .filter(|name| !name.is_empty())
-        .or_else(|| event_name.filter(|name| !name.is_empty()))
+    if let Ok(event) = serde_json::from_str::<EventType>(data.trim()) {
+        if let Some(name) = event.name.filter(|name| !name.is_empty()) {
+            return Some(name);
+        }
+        if event.error.is_some() && matches!(event_name.as_deref(), None | Some("" | "message" | "error"))
+            && serde_json::from_str(&data).is_ok_and(|value| untyped_stream_error(&value))
+        {
+            return Some("error".into());
+        }
+    }
+    event_name.filter(|name| !name.is_empty())
 }
 
 fn upstream_has_terminal_failure(body: &[u8], content_type: &str) -> bool {
@@ -4241,6 +4557,7 @@ impl Default for ChatSseToResponsesConverter {
             failed: false,
             defer_completion: false,
             saw_done: false,
+            trailing_after_done: false,
         }
     }
 }
@@ -4297,39 +4614,97 @@ impl ChatSseToResponsesConverter {
     }
 
     pub(crate) fn final_response_usage(&self) -> Option<crate::request_log::FinalResponseUsage> {
-        if self.failed { None } else { self.state.final_response_usage.clone() }
+        if self.failed
+            || self.trailing_after_done
+            || !self.buffer.trim().is_empty()
+            || !self.utf8_remainder.is_empty()
+        {
+            return None;
+        }
+        self.state.final_response_usage.clone()
     }
 
     pub fn push_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        if self.failed {
+        if self.failed || self.saw_done {
+            if self.saw_done && bytes.iter().any(|byte| !byte.is_ascii_whitespace()) {
+                self.trailing_after_done = true;
+            }
+            self.buffer = String::new();
+            self.utf8_remainder = Vec::new();
             return Vec::new();
         }
-        append_utf8_safe(&mut self.buffer, &mut self.utf8_remainder, bytes);
+        let mut buffer = std::mem::take(&mut self.buffer);
+        let previous = buffer.len();
+        append_utf8_safe(&mut buffer, &mut self.utf8_remainder, bytes);
         let mut output = String::new();
-        while let Some(block) = take_sse_block(&mut self.buffer) {
-            if block.trim().is_empty() {
-                continue;
+        consume_sse_blocks(&mut buffer, previous, |block| {
+            self.handle_block(block, &mut output, false);
+            !self.failed && !self.saw_done
+        });
+        if self.failed || self.saw_done {
+            // [DONE] 后若有非空白尾部，只记布尔标志供 final_response_usage 拒绝回执，
+            // 立即释放缓冲并忽略后续字节，不再保留 4 MiB 也不再调用 shrink_to_fit（#3362）。
+            if self.saw_done && (!buffer.trim().is_empty() || !self.utf8_remainder.is_empty()) {
+                self.trailing_after_done = true;
             }
-            self.handle_block(&block, &mut output);
-            if self.failed {
-                break;
-            }
+            self.utf8_remainder = Vec::new();
+            return output.into_bytes();
+        }
+        // #3362：未结束的事件最多缓冲 4 MiB（与 ResponsesSseTransformer 的单事件上限一致），
+        // 畸形 / 不换行的上游流不能把缓冲无限撑大。
+        if buffer.len() > CHAT_SSE_MAX_BUFFER_BYTES {
+            self.failed = true;
+            self.state.failed_with_code(
+                &mut output,
+                format!(
+                    "上游 SSE 事件超过 {} MiB 仍未结束，已中止转换",
+                    CHAT_SSE_MAX_BUFFER_BYTES / (1024 * 1024)
+                ),
+                Some("stream_error".to_string()),
+                Some(CHAT_SSE_EVENT_TOO_LARGE_CODE),
+            );
+            self.utf8_remainder = Vec::new();
+            return output.into_bytes();
+        }
+        self.buffer = buffer;
+        output.into_bytes()
+    }
+
+    /// 只在 HTTP 正常结束后消费缺空行的最后一帧。先处理尾帧，再由调用方判定
+    /// finish_reason / [DONE]，不能把 usage 或 EOF 本身当作完成信号。
+    pub(crate) fn flush_eof(&mut self) -> Vec<u8> {
+        if self.failed || self.saw_done || self.state.completed {
+            return Vec::new();
+        }
+        let block = std::mem::take(&mut self.buffer);
+        let mut output = String::new();
+        if !self.utf8_remainder.is_empty() {
+            self.fail_incomplete_into(&mut output);
+        } else if !block.trim().is_empty() {
+            self.handle_block(&block, &mut output, true);
         }
         output.into_bytes()
     }
 
-    pub fn finish(&mut self) -> Vec<u8> {
-        if !self.utf8_remainder.is_empty() {
-            self.buffer
-                .push_str(&String::from_utf8_lossy(&self.utf8_remainder));
-            self.utf8_remainder.clear();
-        }
+    fn fail_incomplete_into(&mut self, output: &mut String) {
+        self.failed = true;
+        self.state.failed_into(
+            output,
+            crate::launcher::STREAM_CUT_MESSAGE.to_string(),
+            Some(STREAM_INCOMPLETE_CODE.to_string()),
+        );
+    }
 
-        let mut output = String::new();
-        if !self.failed {
-            self.state.finalize_into(&mut output);
+    pub fn finish(&mut self) -> Vec<u8> {
+        let mut output = self.flush_eof();
+        let mut tail = String::new();
+        if !self.defer_completion && !self.has_terminal_event() {
+            self.fail_incomplete_into(&mut tail);
+        } else if !self.failed {
+            self.state.finalize_into(&mut tail);
         }
-        output.into_bytes()
+        output.extend_from_slice(tail.as_bytes());
+        output
     }
 
     /// 从已流式转换的第一轮 Chat SSE 中提取消息，用于构造二段请求。
@@ -4421,6 +4796,7 @@ impl ChatSseToResponsesConverter {
         // 新搜索调用后再 finish。
         self.defer_completion = true;
         self.saw_done = false;
+        self.trailing_after_done = false;
         self.state.completed = false;
     }
 
@@ -4450,10 +4826,26 @@ impl ChatSseToResponsesConverter {
         let mut output = String::new();
         self.state.failed_into(&mut output, message, error_type);
         self.failed = true;
+        self.buffer = String::new();
+        self.utf8_remainder = Vec::new();
         output.into_bytes()
     }
 
-    fn handle_block(&mut self, block: &str, output: &mut String) {
+    fn handle_block(&mut self, block: &str, output: &mut String, at_eof: bool) {
+        if let Some(frames) = sse_repair::joined(block, false) {
+            for frame in frames {
+                self.handle_block(frame, output, at_eof);
+                if self.failed || self.saw_done { break; }
+            }
+            return;
+        }
+        if let Some((event, marker)) = split_joined_done(block, false) {
+            self.handle_block(event, output, at_eof);
+            if !self.failed {
+                self.handle_block(marker, output, at_eof);
+            }
+            return;
+        }
         let mut event_name: Option<String> = None;
         let mut data_parts = Vec::new();
         for line in block.lines() {
@@ -4474,20 +4866,43 @@ impl ChatSseToResponsesConverter {
             if self.defer_completion {
                 return;
             }
+            // 兼容省略 finish_reason 的正文流，但单独的 usage + [DONE] 没有回答。
+            if self.state.finish_reason.is_none()
+                && self.state.text.text.is_empty()
+                && self.state.inline_think.buffer.is_empty()
+                && self.state.tools.is_empty()
+            {
+                self.fail_incomplete_into(output);
+                return;
+            }
             self.state.finalize_into(output);
             return;
         }
 
         let Ok(chunk) = serde_json::from_str::<Value>(&data) else {
+            if at_eof {
+                self.fail_incomplete_into(output);
+            }
             return;
         };
-        if event_name.as_deref() == Some("error") || chunk.get("error").is_some() {
+        if event_name.as_deref() == Some("error") || chunk.get("error").is_some_and(|e| !e.is_null()) {
             let (message, error_type) = extract_chat_sse_error(&chunk);
-            self.state.failed_into(output, message, error_type);
+            let error = chunk.get("error").unwrap_or(&chunk);
+            let code = error.get("code").and_then(Value::as_str).filter(|s| !s.is_empty());
+            self.state.failed_with_code(output, message, error_type, code);
             self.failed = true;
             return;
         }
         self.state.handle_chat_chunk_into(&chunk, output);
+        // DeepSeek 会以 finish_reason 表示推理资源不足，后续仍可能有 [DONE]。
+        if self.state.finish_reason.as_deref() == Some("insufficient_system_resource") {
+            self.state.failed_into(
+                output,
+                "上游推理资源不足，响应未完成".to_string(),
+                self.state.finish_reason.clone(),
+            );
+            self.failed = true;
+        }
     }
 }
 
@@ -4755,8 +5170,10 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
     live_request_id: Option<&str>,
     forced: Option<ForcedRelay>,
 ) -> anyhow::Result<UpstreamProxyResponse> {
+    // 网关在候选循环外层处理取消，避免把取消算成供应商失败并换 Key。
+    let gateway_attempt = forced.as_ref().is_some_and(|relay| relay.gateway_retry.is_some());
     // 拓展中间件加的请求头只在这一次请求里有效。
-    crate::extension_gateway::EXTENSION_HEADERS
+    let open = crate::extension_gateway::EXTENSION_HEADERS
         // 装箱：整条代理请求的 future 很大，debug 构建下内联在栈上会把常驻 helper 的线程栈撑爆。
         .scope(
             std::cell::RefCell::new(Vec::new()),
@@ -4766,8 +5183,15 @@ async fn open_responses_proxy_request_with_settings_and_user_agent(
                     body, settings, original_user_agent, request_path, beta_features, session_headers, live_request_id, forced,
                 )),
             ),
-        )
-        .await
+        );
+    // 直连在响应头、预读、退避阶段还没进入流式转发，也要能中断整个请求（#3667）。
+    tokio::select! {
+        biased;
+        _ = crate::request_log::wait_cancelled(live_request_id), if !gateway_attempt => {
+            anyhow::bail!("请求已在请求日志中手动取消");
+        }
+        result = open => result,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4787,39 +5211,136 @@ async fn open_responses_proxy_request_with_extensions(
     if let Some(session) = request_json.get("prompt_cache_key").and_then(Value::as_str) {
         crate::extension_gateway::set_request_session(session);
     }
-    if let Err(reason) = crate::extension_gateway::apply_request(&mut request_json, request_path).await {
-        // 拓展拒绝了这一步：不发给模型、也不进失败重试，直接回一个 Codex 能显示原因的错误。
-        return extension_rejected_response(&reason);
+    let prepared = match crate::extension_gateway::apply_request_with_limits(&mut request_json, request_path).await {
+        Ok(prepared) => prepared,
+        Err(reason) => return extension_rejected_response(&reason),
+    };
+    Box::pin(open_with_request_limits(
+        request_json, (!prepared.needs_snapshot).then_some(body),
+        settings, original_user_agent, request_path, beta_features,
+        session_headers, live_request_id, forced, prepared.limits,
+    )).await
+}
+
+// 用户设置里的 0 表示不限次数，拓展上限 0 必须关掉本次重试，不能直接写回次数。
+fn restrict_auto_retries(settings: &mut crate::settings::BackendSettings, remaining: Option<u32>) {
+    let Some(limit) = remaining else { return };
+    if limit == 0 {
+        settings.protocol_proxy_auto_retry = false;
+    } else if settings.protocol_proxy_auto_retry_max_attempts == 0
+        || settings.protocol_proxy_auto_retry_max_attempts > limit
+    {
+        settings.protocol_proxy_auto_retry_max_attempts = limit;
     }
-    let mut body = request_json.to_string();
-    let mut attempt = 0;
-    loop {
-        let mut response = Box::pin(open_responses_proxy_request_once(
-            &body,
-            settings.clone(),
-            original_user_agent,
-            request_path,
-            beta_features,
-            session_headers,
-            live_request_id,
-            forced.clone(),
-        ))
-        .await?;
-        if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT {
-            return Ok(response);
-        }
-        // 拓展说要重试就按它给的间隔重发，要降级就换模型重发；没有拓展声明 gateway.error 时直接返回，零开销。
-        match crate::extension_gateway::decide_retry(&mut response, request_path, attempt).await {
-            Some(decision) => {
-                attempt += 1;
-                if let Some(model) = decision.model {
-                    request_json["model"] = json!(model);
-                    body = request_json.to_string();
-                }
-                tokio::time::sleep(decision.delay).await;
+}
+
+/// 首次请求移交已解析的 JSON。只在拓展明确要求重试时重新解析，避免在等响应头时
+/// 同时保留两棵 JSON 和额外的序列化正文（#3362）。失败降级选择的模型沿用到后续尝试。
+struct RequestReplay<'a> {
+    body: std::borrow::Cow<'a, str>,
+    model: Option<String>,
+}
+
+impl<'a> RequestReplay<'a> {
+    /// 拷贝重放用的正文走可失败序列化（#3362）：申请不到内存时回 503，而不是 abort。
+    fn new(request: &Value, original: Option<&'a str>) -> Result<Self, LocalMemoryPressure> {
+        let body = match original {
+            Some(body) => std::borrow::Cow::Borrowed(body),
+            None => {
+                let bytes = serialize_json_fallible(request, 0)?;
+                // serde_json 只写出合法 UTF-8；from_utf8 只校验、不复制。
+                let text = String::from_utf8(bytes)
+                    .map_err(|error| LocalMemoryPressure { written_bytes: error.as_bytes().len() })?;
+                std::borrow::Cow::Owned(text)
             }
-            None => return Ok(response),
+        };
+        Ok(Self { body, model: None })
+    }
+
+    fn retry(&mut self, model: Option<String>) -> anyhow::Result<Value> {
+        if model.is_some() {
+            self.model = model;
         }
+        let mut body = serde_json::from_str::<Value>(&self.body)?;
+        if let Some(model) = &self.model {
+            anyhow::ensure!(body.is_object(), "重试换模型需要 JSON 对象");
+            body["model"] = Value::String(model.clone());
+        }
+        Ok(body)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn open_with_request_limits(
+    mut request_json: Value,
+    original: Option<&str>,
+    settings: crate::settings::BackendSettings,
+    original_user_agent: Option<&str>,
+    request_path: &str,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    live_request_id: Option<&str>,
+    forced: Option<ForcedRelay>,
+    limits: crate::extension_gateway::RequestLimits,
+) -> anyhow::Result<UpstreamProxyResponse> {
+    let mut remaining = limits.max_retries;
+    let open = async {
+        let _permit = match limits.enter().await {
+            Ok(permit) => permit,
+            Err(reason) => return extension_rejected_response(reason),
+        };
+        let mut replay = match (remaining != Some(0))
+            .then(|| RequestReplay::new(&request_json, original))
+            .transpose()
+        {
+            Ok(replay) => replay,
+            Err(pressure) => return local_memory_pressure_response(&pressure),
+        };
+        let mut attempt = 0;
+        loop {
+            let mut current = settings.clone();
+            restrict_auto_retries(&mut current, remaining);
+            let mut response = match Box::pin(open_responses_proxy_request_once(
+                request_json, current, original_user_agent, request_path, beta_features,
+                session_headers, live_request_id, forced.clone(),
+            )).await {
+                Ok(response) => response,
+                Err(error) => match local_memory_pressure_of(&error) {
+                    Some(pressure) => return local_memory_pressure_response(&pressure),
+                    None => return Err(error),
+                },
+            };
+            // 请求避震和 gateway.error 共用拓展声明的上限，重试或降级时不重置。
+            if let Some(left) = remaining.as_mut()
+                && let Some(trace) = &response.request_trace
+            {
+                *left = left.saturating_sub(trace.auto_retries);
+            }
+            if response.is_success() || attempt >= EXTENSION_RETRY_LIMIT || remaining == Some(0) {
+                return Ok(response);
+            }
+            match crate::extension_gateway::decide_retry(&mut response, request_path, attempt).await {
+                Some(decision) => {
+                    attempt += 1;
+                    remaining = remaining.map(|left| left.saturating_sub(1));
+                    let Some(replay) = replay.as_mut() else { return Ok(response) };
+                    tokio::time::sleep(decision.delay).await;
+                    request_json = replay.retry(decision.model)?;
+                }
+                None => return Ok(response),
+            }
+        }
+    };
+    // 截止时间包住整条重试链，不修改各阶段原有超时。到期按本地拒绝结束，
+    // 不能作为网络故障再进 gateway.error 或触发网关切换候选。
+    match limits.open_timeout {
+        Some(timeout) => match tokio::time::timeout(timeout, open).await {
+            Ok(result) => result,
+            Err(_) => extension_rejected_response(&format!(
+                "网关拓展设置的请求等待上限已到（{} 毫秒），已停止等待上游响应", timeout.as_millis()
+            )),
+        },
+        None => open.await,
     }
 }
 
@@ -4848,7 +5369,7 @@ fn extension_rejected_response(reason: &str) -> anyhow::Result<UpstreamProxyResp
 
 #[allow(clippy::too_many_arguments)]
 async fn open_responses_proxy_request_once(
-    body: &str,
+    mut request_json: Value,
     settings: crate::settings::BackendSettings,
     original_user_agent: Option<&str>,
     request_path: &str,
@@ -4863,7 +5384,6 @@ async fn open_responses_proxy_request_once(
             && !crate::extension_gateway::builtin_replaced("builtin:reasoning-collapse")
             && !crate::builtin_takeover::replaced("reasoning-collapse"),
     );
-    let mut request_json: Value = serde_json::from_str(body)?;
     expand_local_compaction_history(&mut request_json);
     let local_compaction_request = !is_responses_compact_proxy_path(request_path)
         && !request_has_compaction_trigger(&request_json)
@@ -5043,6 +5563,8 @@ async fn open_responses_proxy_request_once(
     let mut merge_namespaces_for = None;
     // 聚合中转在 200 流里偶发拒收 image_gen 命名空间工具（#3565）：同一成员内原样重发、再去掉生图工具重发。
     let mut tool_retry = responses_tool_retry::ResponsesToolRetry::default();
+    // #3879：哪个候选已经做过 413 缩小重发。每个候选最多一轮，重跑同一候选时不再做。
+    let mut payload_shrink_attempted_for: Option<usize> = None;
     let mut request_trace = crate::request_log::RequestTrace {
         model: source_model.clone(),
         ..Default::default()
@@ -5134,7 +5656,15 @@ async fn open_responses_proxy_request_once(
             && !crate::extension_gateway::builtin_replaced("builtin:local-compaction");
         let cache_key = relay.local_compaction_prompt_at_end_enabled()
             .then(|| local_compaction::key(&relay, &logical_body, session_headers))
-            .flatten();
+            .flatten()
+            .map(|key| {
+                // 共享池可引用同 ID 的直连供应商，仍要隔离两个入口和不同的 Key 槽位。
+                if let Some(scope) = forced.as_ref().and_then(|forced| forced.gateway_retry.as_ref()) {
+                    json!(["gateway", scope.key.key_id, key]).to_string()
+                } else {
+                    key
+                }
+            });
         let cache_context = if !local_compaction_request {
             cache_key.as_ref()
                 .and_then(|_| local_compaction::RequestContext::from_request(&logical_body))
@@ -5212,7 +5742,7 @@ async fn open_responses_proxy_request_once(
             );
         }
         let (mut endpoint, mut upstream_body, mut wire_api, compaction) =
-            match upstream_request_parts(
+            match Box::pin(upstream_request_parts(
                 &relay,
                 logical_body,
                 request_path,
@@ -5221,7 +5751,7 @@ async fn open_responses_proxy_request_once(
                 official_base.as_deref(),
                 session_headers,
                 web_search_execution,
-            )
+            ))
             .await
             {
                 Ok(parts) => parts,
@@ -5375,8 +5905,13 @@ async fn open_responses_proxy_request_once(
                 );
             }
         }
-        let header_timeout =
-            responses_request_header_timeout(is_stream, is_compaction_request, via_gateway);
+        let header_timeout = responses_request_header_timeout(
+            settings.upstream_stream_header_timeout_secs,
+            is_stream,
+            is_compaction_request,
+            via_gateway,
+            &request_json,
+        );
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.upstream_request",
             json!({
@@ -5441,6 +5976,7 @@ async fn open_responses_proxy_request_once(
             dedupe_responses_tool_search_outputs(&mut upstream_body);
         }
         request_trace.bind_upstream_model(&upstream_body);
+        record_request_payload_stats(&mut request_trace, &upstream_body, live_request_id);
         if let Some(id) = live_request_id {
             crate::request_log::update_running_route(id, &request_trace, is_stream);
         }
@@ -5452,10 +5988,11 @@ async fn open_responses_proxy_request_once(
                 &relay, &endpoint, &upstream_body, wire_api, false,
                 original_user_agent, beta_features, session_headers, official_credential.as_ref(),
             )?;
-            let mut prepared = crate::responses_websocket::prepare(
+            // HTTP 和 WS 共用这个 async 函数，避免把握手和发送的 Future 内联进 Windows 调试栈。
+            let mut prepared = Box::pin(crate::responses_websocket::prepare(
                 &relay.id, builder, upstream_body.clone(), header_timeout,
                 official_credential.as_ref().and_then(|credential| credential.account_scope.as_deref()),
-            ).await;
+            )).await;
             // 尚未提交 response.create，401 刷新与握手失败换候选仍是安全的。
             if official_member && matches!(&prepared, Ok(crate::responses_websocket::PreparedUpstream::Rejected(response)) if response.status() == reqwest::StatusCode::UNAUTHORIZED) {
                 if let Ok(credential) = crate::official_login::resolve_official_credential(&relay, true).await {
@@ -5465,10 +6002,10 @@ async fn open_responses_proxy_request_once(
                         original_user_agent, beta_features, session_headers, official_credential.as_ref(),
                     )?;
                     request_attempt += 1;
-                    prepared = crate::responses_websocket::prepare(
+                    prepared = Box::pin(crate::responses_websocket::prepare(
                         &relay.id, builder, upstream_body, header_timeout,
                         official_credential.as_ref().and_then(|credential| credential.account_scope.as_deref()),
-                    ).await;
+                    )).await;
                 }
             }
             let (websocket, response, status_code) = match prepared {
@@ -5509,11 +6046,11 @@ async fn open_responses_proxy_request_once(
         let mut key = None;
         let mut exec_adapted = forced_adapted;
         let send = async {
-            let builder = build_responses_upstream_request(
-                &relay, &endpoint, &upstream_body, wire_api, is_stream,
-                original_user_agent, beta_features, session_headers, official_credential.as_ref(),
-            )?;
             if eligible {
+                let builder = build_responses_upstream_request(
+                    &relay, &endpoint, &upstream_body, wire_api, is_stream,
+                    original_user_agent, beta_features, session_headers, official_credential.as_ref(),
+                )?;
                 key = Some(crate::responses_exec_transport::cache_key(
                     &relay.id, &builder.build()?, &upstream_body, &user_agent,
                 ));
@@ -5531,8 +6068,26 @@ async fn open_responses_proxy_request_once(
                 header_timeout,
             ).await
         };
-        let mut upstream = match send.await {
+        // 网关在候选循环中监听取消。直连搜索首轮尚未进入流转发，取消时直接退出，
+        // 避免把用户取消计为供应商故障或切到下一候选。
+        let sent = if web_search_execution && is_stream && !gateway_forced {
+            tokio::select! {
+                biased;
+                _ = crate::request_log::wait_cancelled(live_request_id) => {
+                    anyhow::bail!("请求已在请求日志中手动取消");
+                }
+                result = Box::pin(send) => result,
+            }
+        } else {
+            Box::pin(send).await
+        };
+        let mut upstream = match sent {
             Ok(upstream) => upstream,
+            Err(error) if local_memory_pressure_of(&error).is_some() => {
+                // 本机连请求体都序列化不出来：不是上游的错，不记失败、不切换候选。
+                let pressure = local_memory_pressure_of(&error).unwrap_or(LocalMemoryPressure { written_bytes: 0 });
+                return local_memory_pressure_response(&pressure);
+            }
             Err(error) => {
                 if exec_adapted && let Some(key) = key.as_ref() {
                     crate::responses_exec_transport::evict(key);
@@ -5655,6 +6210,75 @@ async fn open_responses_proxy_request_once(
                     );
                 }
             }
+        }
+
+        // #3879：第三方中转回 413 Payload Too Large：有限次数地缩小请求体（图片转 JPEG / Zstd）后重发。
+        // 每个候选只做一轮，连同最初的 413 最多 3 次上游请求；官方端点与本机一跳不做。
+        if status_code == 413
+            && payload_shrink_attempted_for != Some(attempt)
+            && payload_shrink_eligible(&relay, &endpoint, official_member)
+        {
+            payload_shrink_attempted_for = Some(attempt);
+            let recovery = Box::pin(recover_payload_too_large(
+                &relay,
+                &endpoint,
+                &upstream_body,
+                wire_api,
+                is_stream,
+                original_user_agent,
+                beta_features,
+                session_headers,
+                header_timeout,
+                upstream,
+            ))
+            .await;
+            upstream = recovery.response;
+            status_code = upstream.status().as_u16();
+            content_type = upstream
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let payload_shrunk = recovery.shrunk_body.is_some();
+            if let Some(body) = recovery.shrunk_body {
+                upstream_body = body;
+            }
+            request_trace.payload_shrunk = (recovery.extra_sends > 0).then_some(payload_shrunk);
+            request_trace.request_body_bytes = Some(recovery.raw_bytes);
+            if let Some(id) = live_request_id {
+                crate::request_log::update_running_payload_stats(id, &request_trace);
+            }
+            if recovery.extra_sends > 0 {
+                retry_reasons.push(PAYLOAD_TOO_LARGE_SHRINK_REASON.to_string());
+            }
+            let detail = attempt_detail(
+                request_attempt,
+                Some("413"),
+                Some(&format!("{PAYLOAD_TOO_LARGE_SHRINK_REASON}:{}", recovery.action)),
+                Duration::ZERO,
+            );
+            if let Some(id) = live_request_id {
+                crate::request_log::update_running_attempt_detail(id, detail.clone());
+            }
+            request_trace.attempt_details.push(detail);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.payload_too_large",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                    "wireApi": wire_api,
+                    "rawBytes": recovery.raw_bytes,
+                    "sentBytes": recovery.sent_bytes,
+                    "zstd": recovery.zstd,
+                    "inlineImageCount": recovery.images.inline_image_count,
+                    "inlineImageBytes": recovery.images.inline_image_bytes,
+                    "imagesShrunk": recovery.images_shrunk,
+                    "extraSends": recovery.extra_sends,
+                    "action": recovery.action,
+                    "finalStatus": status_code,
+                }),
+            );
         }
 
         // #2777：上游明确说历史里的加密内容校验不过（多半是同一对话里上一家签发的），
@@ -6052,7 +6676,7 @@ async fn open_responses_proxy_request_once(
                     "statusCode": status_code,
                 }),
             );
-            let fallback = upstream_request_parts(
+            let fallback = Box::pin(upstream_request_parts(
                 &relay,
                 request_json.clone(),
                 request_path,
@@ -6061,7 +6685,7 @@ async fn open_responses_proxy_request_once(
                 official_base.as_deref(),
                 session_headers,
                 false,
-            )
+            ))
             .await;
             let (fallback_endpoint, fallback_body, fallback_wire, _) = match fallback {
                 Ok(parts) => parts,
@@ -6210,6 +6834,9 @@ async fn open_responses_proxy_request_once(
             // 已经没有可切换的成员：命中用户在「请求避震」里选的状态码就退避后对这同一个候选重发。
             // 此时还没向 Agent 写出任何字节，可以整次重发。网关模式下 429 交给网关冷却这个模型；
             // 网关后面还有候选时也不在这里等，交回去立即换；409 owner conflict 严禁重发（#3509）。
+            // #3879：413 已缩小重发过仍是 413，原样重发只会再挨一次，不再退避重试。
+            let payload_shrink_exhausted =
+                status_code == 413 && payload_shrink_attempted_for == Some(attempt);
             if !owner_conflict
                 && let Some(retry) = auto_retry.as_ref().filter(|retry| {
                     retry.retries_status(status_code)
@@ -6234,6 +6861,13 @@ async fn open_responses_proxy_request_once(
                     _ => crate::gateway::key_pool::retry_after(&headers),
                 };
                 let skipped_because = match &class {
+                    _ if payload_shrink_exhausted => Some("payload_shrink_exhausted"),
+                    // 本机第二跳已做完 413 缩小自救，第一跳不再对 413 触发通用退避重发（#3879）。
+                    _ if relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                        && status_code == 413 => Some("gateway_payload_too_large"),
+                    // 本机第二跳已因提交余量不足拒绝。第一跳立即释放正文，不在同一进程内持有并重发。
+                    _ if relay.id == crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+                        && status_code == 503 && code == "local_memory_pressure" => Some("local_memory_pressure"),
                     crate::gateway::key_pool::FailureClass::QuotaExhausted { .. } => Some("quota_exhausted"),
                     crate::gateway::key_pool::FailureClass::AuthInvalid => Some("auth_invalid"),
                     _ if failure_is_quota_or_auth(Some(&code), Some(&message)) => Some("quota_or_auth"),
@@ -6680,17 +7314,18 @@ async fn open_responses_proxy_request_once(
                     "stream": true
                 }),
             );
+            // 马上要 return：直接移交请求体，不再整份 clone（#3362）。
             return Ok(UpstreamProxyResponse {
-                web_search_context: Some(WebSearchExecutionContext {
+                web_search_context: Some(Box::new(WebSearchExecutionContext {
                     relay: relay.clone(),
                     endpoint: endpoint.clone(),
-                    chat_request: upstream_body.clone(),
-                    original_request: request_json.clone(),
+                    chat_request: upstream_body,
+                    original_request: request_json,
                     settings,
                     original_user_agent: original_user_agent.map(str::to_string),
                     beta_features: beta_features.map(str::to_string),
                     search_endpoint: None,
-                }),
+                })),
                 status_code,
                 is_stream: true,
                 content_type,
@@ -6733,7 +7368,7 @@ async fn open_responses_proxy_request_once(
                 upstream,
                 relay.clone(),
                 endpoint,
-                upstream_body.clone(),
+                upstream_body,
                 &request_json,
                 &settings,
                 original_user_agent,
@@ -7702,15 +8337,16 @@ fn response_header_timeout(is_stream: bool) -> Option<Duration> {
 /// - 自定义正数时覆盖流式与非流式模型请求，压缩/网关跳至少保持 [`UPSTREAM_SLOW_HEADER_TIMEOUT`]；
 /// - 未配置时沿用内置默认（压缩/网关跳/非流式 600s，流式 120s）。
 fn responses_request_header_timeout(
+    configured: Option<u64>,
     is_stream: bool,
     compaction: bool,
     via_gateway: bool,
+    request: &Value,
 ) -> Option<Duration> {
-    let configured = SettingsStore::default()
-        .load()
-        .ok()
-        .and_then(|settings| settings.upstream_stream_header_timeout_secs);
-    resolve_responses_request_header_timeout(configured, is_stream, compaction, via_gateway)
+    // Codex 在普通 /responses 上发内联摘要时仍带 stream=true。只让它和原生
+    // 压缩共用响应头等待预算；返回内容仍按普通文字流处理，不能封装成 checkpoint。
+    let summary = local_compaction::is_summary_request(request, COMPACTION_SUMMARY_INSTRUCTION);
+    resolve_responses_request_header_timeout(configured, is_stream, compaction || summary, via_gateway)
 }
 
 fn image_header_timeout() -> Option<Duration> {
@@ -8135,14 +8771,6 @@ async fn upstream_request_parts(
     ) {
         request_json["model"] = json!(auto_review_model);
     }
-    // 部分 Responses 上游不认 Codex 的 input_image.detail（#2870），收到会返回
-    // 泛化的 invalid_request。供应商级开关打开后在转发前剥离。
-    if relay.strips_responses_image_detail() && strip_input_image_details(&mut request_json) {
-        let _ = crate::diagnostic_log::append_diagnostic_log(
-            "protocol_proxy.strip_responses_image_detail",
-            json!({ "relayId": relay.id }),
-        );
-    }
     let request_model = request_json
         .get("model")
         .and_then(Value::as_str)
@@ -8164,6 +8792,15 @@ async fn upstream_request_parts(
         }
     };
     let relay = effective_relay_owned.as_ref().unwrap_or(relay);
+    // 部分 Responses 上游不认 Codex 的 input_image.detail（#2870 / #3878），收到会返回
+    // 泛化的 invalid_request。供应商级开关打开后在转发前剥离（放在按模型解析协议之后，
+    // 使单模型覆盖为 Responses 的场景同样生效）。
+    if relay.strips_responses_image_detail() && strip_input_image_details(&mut request_json) {
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.strip_responses_image_detail",
+            json!({ "relayId": relay.id }),
+        );
+    }
     let compatibility_enabled = relay.request_compatibility_enabled();
     let reasoning_mode = if compatibility_enabled { relay.model_reasoning_parameters(model) } else { "auto" }.to_string();
     let requested_effort = request_json.pointer("/reasoning/effort").cloned();
@@ -8295,7 +8932,23 @@ async fn upstream_request_parts(
             ImageHandling::SendAsIs => {
                 // 供应商开了大图压缩时，超过阈值的 base64 图片缩放转 JPEG，
                 // 避免撑爆上游请求体上限（413）。失败/不支持时原样放行。
-                if relay.compresses_large_images() {
+                if relay.image_compress == crate::settings::ImageCompression::History
+                    && relay.compresses_large_images()
+                    && !compact
+                    && !crate::responses_websocket::active()
+                    && let Some(input) = body.get_mut("input").and_then(Value::as_array_mut)
+                {
+                    let start = Instant::now();
+                    let (count, saved) = Box::pin(crate::image_compress::compress_tool_history(input)).await;
+                    if count > 0 {
+                        let _ = crate::diagnostic_log::append_diagnostic_log(
+                            "gateway.history_images",
+                            json!({"count": count, "savedBytes": saved, "elapsedMs": start.elapsed().as_millis()}),
+                        );
+                    }
+                } else if relay.image_compress == crate::settings::ImageCompression::Standard(true)
+                    && relay.compresses_large_images()
+                {
                     let mut replaced = 0;
                     for key in &["messages", "input"] {
                         if let Some(arr) = body.get_mut(key).and_then(Value::as_array_mut) {
@@ -8381,8 +9034,163 @@ async fn upstream_request_parts(
 /// 上游 Zstd 请求体压缩等级（#3578）：与原版 Codex 一致使用 Level 3，兼顾压缩率与低延迟。
 pub(crate) const UPSTREAM_ZSTD_COMPRESSION_LEVEL: i32 = 3;
 
+fn official_responses_endpoint(endpoint: &str) -> bool {
+    endpoint.strip_prefix(crate::official_login::OFFICIAL_LOGIN_BASE_URL) == Some("/responses")
+}
+
+/// 本机内存不足：序列化请求体时申请不到内存（#3362）。不 panic / abort，
+/// 由调用方映射成 503 `local_memory_pressure`（请求尚未转发，可安全重试）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LocalMemoryPressure {
+    /// 申请失败时已经写出的字节数（只用于诊断，不含任何请求内容）。
+    pub(crate) written_bytes: usize,
+}
+
+impl std::fmt::Display for LocalMemoryPressure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "本机内存不足，序列化请求体失败（已写出 {} 字节），本次请求尚未转发",
+            self.written_bytes
+        )
+    }
+}
+
+impl std::error::Error for LocalMemoryPressure {}
+
+pub(crate) const LOCAL_MEMORY_PRESSURE_CODE: &str = "local_memory_pressure";
+
+/// 只用 `try_reserve` 扩容的 `Vec<u8>` 写入器：申请不到内存时返回 `OutOfMemory`，
+/// 而不是像 `Vec::extend` / `serde_json::to_vec` 那样直接 abort 进程。
+/// `limit` 是长度上限（生产为 `usize::MAX`，测试用它模拟申请失败）。
+struct FallibleVecWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl std::io::Write for FallibleVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let out_of_memory = || std::io::Error::from(std::io::ErrorKind::OutOfMemory);
+        let needed = self
+            .buf
+            .len()
+            .checked_add(data.len())
+            .filter(|needed| *needed <= self.limit)
+            .ok_or_else(out_of_memory)?;
+        if needed > self.buf.capacity() {
+            self.buf.try_reserve(data.len()).map_err(|_| out_of_memory())?;
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 可失败的 JSON 序列化（#3362）：`size_hint == 0` 时先用 `json_encoded_len` 算精确字节数并
+/// `try_reserve_exact` 一次预留，每次写入都走 `try_reserve`，不调用可能 abort 的 `shrink_to_fit`，
+/// 交给 `Bytes::from(Vec)` 时也不会连带保留翻倍扩容留下的空闲容量。
+/// `size_hint` 是预估长度（未知时传 0）。
+pub(crate) fn serialize_json_fallible(
+    value: &Value,
+    size_hint: usize,
+) -> Result<Vec<u8>, LocalMemoryPressure> {
+    serialize_json_fallible_with_limit(value, size_hint, usize::MAX)
+}
+
+fn serialize_json_fallible_with_limit(
+    value: &Value,
+    size_hint: usize,
+    limit: usize,
+) -> Result<Vec<u8>, LocalMemoryPressure> {
+    let mut writer = FallibleVecWriter {
+        buf: Vec::new(),
+        limit,
+    };
+    let reserve = if size_hint > 0 {
+        size_hint
+    } else {
+        usize::try_from(json_encoded_len(value))
+            .map_err(|_| LocalMemoryPressure { written_bytes: 0 })?
+    };
+    let hint = reserve.min(limit);
+    if hint > 0 && writer.buf.try_reserve_exact(hint).is_err() {
+        return Err(LocalMemoryPressure { written_bytes: 0 });
+    }
+    // `Value` 本身总能序列化（键都是字符串、没有 NaN），失败只可能来自写入器申请不到内存。
+    if serde_json::to_writer(&mut writer, value).is_err() {
+        return Err(LocalMemoryPressure {
+            written_bytes: writer.buf.len(),
+        });
+    }
+    Ok(writer.buf)
+}
+
+/// 只数序列化后的字节数，不分配正文（请求日志的 `requestBodyBytes`）。
+fn json_encoded_len(value: &Value) -> u64 {
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len() as u64;
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// 本机内存不足、请求体都没能序列化出来：回 503 `local_memory_pressure`（与 Windows 提交内存
+/// 余量不足时的拒绝同一形状），不把它算作上游失败、不切换候选。
+fn local_memory_pressure_response(error: &LocalMemoryPressure) -> anyhow::Result<UpstreamProxyResponse> {
+    let _ = crate::diagnostic_log::append_diagnostic_log(
+        "protocol_proxy.local_memory_pressure",
+        json!({ "stage": "serialize_request", "writtenBytes": error.written_bytes }),
+    );
+    Ok(UpstreamProxyResponse {
+        web_search_context: None,
+        status_code: 503,
+        content_type: "application/json".to_string(),
+        is_stream: false,
+        wire_api: UpstreamWireApi::Responses,
+        upstream_reasoning_included: false,
+        compaction: false,
+        native_compaction_passthrough: false,
+        buffered_body: Some(
+            json!({
+                "error": {
+                    "type": "server_error",
+                    "code": LOCAL_MEMORY_PRESSURE_CODE,
+                    "message": "本机内存不足，序列化请求体失败，本次请求尚未转发，请释放内存后重试。"
+                }
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        stream_prefix: Vec::new(),
+        request_trace: None,
+        exec_adapted: false,
+        exec_outcome: None,
+        websocket: None,
+        response: None,
+    })
+}
+
+/// 错误链里是否有 [`LocalMemoryPressure`]（带 context 包装时同样认得出）。
+fn local_memory_pressure_of(error: &anyhow::Error) -> Option<LocalMemoryPressure> {
+    error.downcast_ref::<LocalMemoryPressure>().copied()
+}
+
 /// 把 JSON 请求体挂到上游 HTTP 请求上；按供应商开关决定是否做 Zstd 无损压缩（#3578）。
 /// 返回 `(builder, did_compress)`；仅当实际发出了 `Content-Encoding: zstd` 时第二项为 true。
+///
+/// 不可失败的旧签名（网关原生转发在用）：申请不到内存时退回 reqwest 自带的序列化，行为与改动前一致。
+/// 协议代理自己的发送链用 [`try_attach_upstream_json_body`]，申请不到内存时回 503。
 pub(crate) fn attach_upstream_json_body(
     builder: reqwest::RequestBuilder,
     upstream_body: &Value,
@@ -8390,19 +9198,70 @@ pub(crate) fn attach_upstream_json_body(
     relay_name: &str,
     endpoint: &str,
 ) -> (reqwest::RequestBuilder, bool) {
-    if !use_zstd || is_local_protocol_proxy_base_url(endpoint) {
-        return (builder.json(upstream_body), false);
+    match serialize_json_fallible(upstream_body, 0) {
+        Ok(raw) => attach_serialized_json_body(builder, raw, use_zstd, relay_name, endpoint),
+        Err(_) => (builder.json(upstream_body), false),
     }
-    let Ok(raw) = serde_json::to_vec(upstream_body) else {
-        return (builder.json(upstream_body), false);
+}
+
+/// 同 [`attach_upstream_json_body`]，但序列化申请不到内存时返回 [`LocalMemoryPressure`]。
+pub(crate) fn try_attach_upstream_json_body(
+    builder: reqwest::RequestBuilder,
+    upstream_body: &Value,
+    use_zstd: bool,
+    relay_name: &str,
+    endpoint: &str,
+) -> Result<(reqwest::RequestBuilder, bool), LocalMemoryPressure> {
+    let raw = serialize_json_fallible(upstream_body, 0)?;
+    Ok(attach_serialized_json_body(builder, raw, use_zstd, relay_name, endpoint))
+}
+
+/// 与 `RequestBuilder::json` 一致：已有 Content-Type（如用户自定义头）时不覆盖，没有才补 application/json。
+fn attach_plain_json_bytes(builder: reqwest::RequestBuilder, raw: Vec<u8>) -> reqwest::RequestBuilder {
+    let has_content_type = builder
+        .try_clone()
+        .and_then(|probe| probe.build().ok())
+        .is_some_and(|request| request.headers().contains_key(reqwest::header::CONTENT_TYPE));
+    let builder = if has_content_type {
+        builder
+    } else {
+        builder.header(
+            reqwest::header::CONTENT_TYPE,
+            reqwest::header::HeaderValue::from_static("application/json"),
+        )
     };
+    builder.body(raw)
+}
+
+fn attach_serialized_json_body(
+    builder: reqwest::RequestBuilder,
+    raw: Vec<u8>,
+    use_zstd: bool,
+    relay_name: &str,
+    endpoint: &str,
+) -> (reqwest::RequestBuilder, bool) {
+    if !use_zstd || is_local_protocol_proxy_base_url(endpoint) {
+        return (attach_plain_json_bytes(builder, raw), false);
+    }
+    // .body() 不会像 .json() 那样补类型。用 headers 替换已有值，避免重复的
+    // Content-Type 被合并成 "application/json, application/json" 后遭上游拒绝。
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::CONTENT_TYPE,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
+    // 官方 Responses 的长历史才自动压缩；第三方仍按用户开关处理。
+    if official_responses_endpoint(endpoint) && raw.len() < 512 * 1024 {
+        return (builder.headers(headers).body(raw), false);
+    }
     let Ok(compressed) = zstd::stream::encode_all(
         std::io::Cursor::new(&raw),
         UPSTREAM_ZSTD_COMPRESSION_LEVEL,
     ) else {
-        return (builder.json(upstream_body), false);
+        return (attach_plain_json_bytes(builder, raw), false);
     };
     let raw_bytes = raw.len();
+    drop(raw);
     let compressed_bytes = compressed.len();
     let ratio_percent = if raw_bytes > 0 {
         ((compressed_bytes as f64 / raw_bytes as f64) * 1000.0).round() / 10.0
@@ -8419,13 +9278,11 @@ pub(crate) fn attach_upstream_json_body(
             "level": UPSTREAM_ZSTD_COMPRESSION_LEVEL,
         }),
     );
-    (
-        builder
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .header(reqwest::header::CONTENT_ENCODING, "zstd")
-            .body(compressed),
-        true,
-    )
+    headers.insert(
+        reqwest::header::CONTENT_ENCODING,
+        reqwest::header::HeaderValue::from_static("zstd"),
+    );
+    (builder.headers(headers).body(compressed), true)
 }
 
 pub(crate) async fn execute_web_search_round(
@@ -9421,6 +10278,441 @@ fn web_search_failure_response(
     }
 }
 
+/// 上游对 `Content-Encoding: zstd` 的负向能力记忆：relay.id -> 记录时刻。
+/// TTL 内不再先发一次必然失败的压缩请求；供应商配置变化（如改 Base URL/关开关）靠 TTL 过期自然失效。
+fn zstd_unsupported_relays() -> &'static Mutex<BTreeMap<String, Instant>> {
+    static RELAYS: OnceLock<Mutex<BTreeMap<String, Instant>>> = OnceLock::new();
+    RELAYS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+const ZSTD_UNSUPPORTED_TTL: Duration = Duration::from_secs(10 * 60);
+/// 400 invalid_json 判定允许读取的错误正文上限，防止超大响应拖慢回退。
+const ZSTD_400_PROBE_LIMIT: usize = 64 * 1024;
+
+fn zstd_recently_unsupported(relay_id: &str) -> bool {
+    let mut map = zstd_unsupported_relays().lock().expect("zstd relay cache poisoned");
+    map.retain(|_, at| at.elapsed() < ZSTD_UNSUPPORTED_TTL);
+    map.contains_key(relay_id)
+}
+
+fn remember_zstd_unsupported(relay_id: &str) {
+    zstd_unsupported_relays()
+        .lock()
+        .expect("zstd relay cache poisoned")
+        .insert(relay_id.to_string(), Instant::now());
+}
+
+/// 上游把 zstd 二进制正文当 JSON 解析失败时的结构化错误正文特征：
+/// `error.code`/`error.type`/`error.message`（或顶层同名字段）为 `invalid_json`，
+/// 或明确写 request body must be valid JSON。普通参数校验 400 不匹配。
+fn upstream_rejects_compressed_body_json(body: &[u8]) -> bool {
+    if body.len() > ZSTD_400_PROBE_LIMIT {
+        return false;
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").unwrap_or(&value);
+    let fields = [
+        error.get("code").and_then(|v| v.as_str()).unwrap_or(""),
+        error.get("type").and_then(|v| v.as_str()).unwrap_or(""),
+        error.get("message").and_then(|v| v.as_str()).unwrap_or(""),
+    ];
+    fields.iter().any(|text| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("invalid_json") || lower.contains("valid json")
+    })
+}
+
+/// 413 缩小重发记进请求日志的重试原因 / 尝试详情（#3879）。
+pub(crate) const PAYLOAD_TOO_LARGE_SHRINK_REASON: &str = "payload_too_large_shrink";
+
+/// 请求体里的内联 base64 图片概况（只有数字，不含任何内容）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct InlineImageStats {
+    pub(crate) inline_image_count: u32,
+    pub(crate) inline_image_bytes: u64,
+}
+
+/// 是否为整串的 base64 图片 data URL（`data:image/<fmt>;base64,...`）。
+fn is_inline_image_data_url(text: &str) -> bool {
+    text.starts_with(IMAGE_DATA_URL_PREFIX)
+        && text
+            .get(..text.len().min(64))
+            .is_some_and(|head| head.contains(";base64,"))
+}
+
+/// 轻量统计请求体里的内联图片张数与 data URL 总字节数（#3879）。只遍历、不分配。
+pub(crate) fn inspect_inline_images(value: &Value) -> InlineImageStats {
+    fn walk(value: &Value, stats: &mut InlineImageStats) {
+        match value {
+            Value::String(text) if is_inline_image_data_url(text) => {
+                stats.inline_image_count = stats.inline_image_count.saturating_add(1);
+                stats.inline_image_bytes = stats.inline_image_bytes.saturating_add(text.len() as u64);
+            }
+            Value::Array(items) => items.iter().for_each(|item| walk(item, stats)),
+            Value::Object(map) => map.values().for_each(|item| walk(item, stats)),
+            _ => {}
+        }
+    }
+    let mut stats = InlineImageStats::default();
+    walk(value, &mut stats);
+    stats
+}
+
+/// 413 缩小重发时才压的图片下限：再小的图重新编码也省不了几个字节。
+const PAYLOAD_SHRINK_MIN_IMAGE_BYTES: usize = 8 * 1024;
+/// 413 缩小重发时整份请求体图片压缩的最长等待；超时按「没缩小」处理，交回原 413。
+const PAYLOAD_SHRINK_TIMEOUT: Duration = Duration::from_secs(60);
+/// 读 413 原始错误体的上限（nginx / openresty 的错误页只有几百字节）。
+const PAYLOAD_TOO_LARGE_BODY_LIMIT: usize = 64 * 1024;
+
+/// 上游回 413 时把请求体里的内联 base64 图片（png / jpeg）缩放转 JPEG（#3879）。
+///
+/// 与供应商「大图压缩」不同：不看 4 MiB 历史阈值，任何位置的图片 data URL 都处理；
+/// 只替换整串是图片 data URL 的字符串，其余字段一律不碰。输出只取决于输入（JPEG 编码确定），
+/// 同一张图每次结果逐字节一致。只在结果更短时替换。返回 `(替换张数, 省下的字节数)`。
+/// CPU 密集，调用方应放进 `spawn_blocking`。
+pub(crate) fn shrink_for_payload_limit(body: &mut Value) -> (usize, u64) {
+    fn walk(value: &mut Value, replaced: &mut usize, saved: &mut u64) {
+        match value {
+            Value::String(text) => {
+                if text.len() < PAYLOAD_SHRINK_MIN_IMAGE_BYTES || !is_inline_image_data_url(text) {
+                    return;
+                }
+                if let Some(compressed) = crate::image_compress::compress_data_url(text)
+                    && compressed.len() < text.len()
+                {
+                    *saved += (text.len() - compressed.len()) as u64;
+                    *replaced += 1;
+                    *text = compressed;
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| walk(item, replaced, saved)),
+            Value::Object(map) => map.values_mut().for_each(|item| walk(item, replaced, saved)),
+            _ => {}
+        }
+    }
+    let mut replaced = 0;
+    let mut saved = 0;
+    walk(body, &mut replaced, &mut saved);
+    (replaced, saved)
+}
+
+/// 把这次实际发往上游的请求体大小与内联图片概况写进请求轨迹（只记数字）。
+fn record_request_payload_stats(
+    trace: &mut crate::request_log::RequestTrace,
+    body: &Value,
+    live_request_id: Option<&str>,
+) {
+    let stats = inspect_inline_images(body);
+    trace.request_body_bytes = Some(json_encoded_len(body));
+    trace.inline_image_count = (stats.inline_image_count > 0).then_some(stats.inline_image_count);
+    trace.inline_image_bytes = (stats.inline_image_count > 0).then_some(stats.inline_image_bytes);
+    if let Some(id) = live_request_id {
+        crate::request_log::update_running_payload_stats(id, trace);
+    }
+}
+
+/// 413 自动缩小重发只对第三方中转生效：官方 ChatGPT 端点、本机网关 / 本机代理这一跳不做（#3879）。
+fn payload_shrink_eligible(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    official_member: bool,
+) -> bool {
+    !official_member
+        && relay.id != crate::gateway::apply::CODEX_GATEWAY_RELAY_ID
+        && !is_local_protocol_proxy_base_url(endpoint)
+        && !official_responses_endpoint(endpoint)
+        && !endpoint
+            .trim()
+            .starts_with(crate::official_login::OFFICIAL_LOGIN_BASE_URL)
+}
+
+/// 413 后的 Zstd 探测被拒：415，或 400 且正文说请求体不是合法 JSON / UTF-8
+/// （涵盖 Go `encoding/json`、Python/FastAPI/LiteLLM、Rust `serde_json`、Node 等报错）。
+fn upstream_rejects_zstd_probe(status: u16, body: &[u8]) -> bool {
+    if status == 415 {
+        return true;
+    }
+    if status != 400 || body.len() > ZSTD_400_PROBE_LIMIT {
+        return false;
+    }
+    if upstream_rejects_compressed_body_json(body) {
+        return true;
+    }
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    [
+        "invalid character",
+        "looking for beginning of value",
+        "cannot unmarshal",
+        "unexpected end of json",
+        "unexpected token",
+        "not valid json",
+        "'utf-8' codec can't decode",
+        "json decode error",
+        "expecting value: line 1 column 1",
+        "expected value at line 1 column 1",
+        "invalid utf-8",
+        "invalid json",
+        "invalid_json",
+        "valid json",
+        "malformed json",
+        "json parse",
+        "parse json",
+        "unsupported content-encoding",
+        "unsupported content encoding",
+    ]
+    .iter()
+    .any(|hint| lower.contains(hint))
+}
+
+/// 413 自救的结果，见 [`recover_payload_too_large`]。
+pub(crate) struct PayloadTooLargeRecovery {
+    /// 最终交回的上游响应（缩小后仍失败、或无可缩小时就是原来的 413）。
+    pub(crate) response: reqwest::Response,
+    /// 诊断用的动作名。
+    pub(crate) action: &'static str,
+    /// 额外发出的上游请求数（不含最初那次 413）。
+    pub(crate) extra_sends: u32,
+    /// 最终响应用的是图片压缩后的请求体时为 Some，调用方据此替换 `upstream_body`。
+    pub(crate) shrunk_body: Option<Value>,
+    /// 原始请求体字节数（未压缩 JSON）。
+    pub(crate) raw_bytes: u64,
+    /// 最后一次实际发出的请求体字节数（Zstd 时为压缩后大小）。
+    pub(crate) sent_bytes: Option<u64>,
+    /// 最后一次是否带了 `Content-Encoding: zstd`。
+    pub(crate) zstd: bool,
+    pub(crate) images: InlineImageStats,
+    /// 压缩了几张图。
+    pub(crate) images_shrunk: usize,
+}
+
+fn request_builder_body_len(builder: &reqwest::RequestBuilder) -> Option<u64> {
+    let request = builder.try_clone()?.build().ok()?;
+    request.body()?.as_bytes().map(|bytes| bytes.len() as u64)
+}
+
+/// 发一次（不带内部的 415 回退），返回响应、是否压缩、实际正文字节数。
+#[allow(clippy::too_many_arguments)]
+async fn send_payload_attempt(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    header_timeout: Option<Duration>,
+    allow_zstd: bool,
+) -> anyhow::Result<(reqwest::Response, bool, Option<u64>)> {
+    let (builder, compressed) = build_responses_upstream_request_with_zstd(
+        relay, endpoint, body, wire_api, is_stream,
+        original_user_agent, beta_features, session_headers, None,
+        allow_zstd,
+    )?;
+    let sent = request_builder_body_len(&builder);
+    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    Ok((response, compressed, sent))
+}
+
+/// 第三方中转回了 413 Payload Too Large（#3879）：有限次数地缩小请求体后重发，绝不打转。
+///
+/// - 先把内联 base64 图片压成 JPEG（没有图片 / 压不小就不换请求体）；
+/// - 还没用过 Zstd、且这家没被记成不支持：带 `Content-Encoding: zstd` 发一次
+///   （有压小的图就发压小后的）。2xx 即成功；415 / 400 invalid JSON 说明不支持 Zstd，
+///   记下来，有压小的图就未压缩重发一次，否则**交回原来的 413**——不能把清楚的 413 换成费解的 400 / 415；
+/// - 已经用过 Zstd（或已知不支持）：只有压小了图才重发一次。
+///
+/// 连同最初的 413，同一候选最多 3 次上游请求。发送失败一律交回原 413。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recover_payload_too_large(
+    relay: &crate::settings::RelayProfile,
+    endpoint: &str,
+    upstream_body: &Value,
+    wire_api: UpstreamWireApi,
+    is_stream: bool,
+    original_user_agent: Option<&str>,
+    beta_features: Option<&str>,
+    session_headers: ProxySessionHeaders<'_>,
+    header_timeout: Option<Duration>,
+    original: reqwest::Response,
+) -> PayloadTooLargeRecovery {
+    // 先把原 413 读进内存：可能要原样交回，期间连接被对端关掉也不丢正文。
+    let (_, original) = buffer_upstream_error_response(original, PAYLOAD_TOO_LARGE_BODY_LIMIT).await;
+    let raw_bytes = json_encoded_len(upstream_body);
+    let images = inspect_inline_images(upstream_body);
+    let mut recovery = PayloadTooLargeRecovery {
+        response: original,
+        action: "no_shrink_possible",
+        extra_sends: 0,
+        shrunk_body: None,
+        raw_bytes,
+        sent_bytes: Some(raw_bytes),
+        zstd: false,
+        images,
+        images_shrunk: 0,
+    };
+    // 图片压缩：CPU 密集，放进阻塞线程池；超时或失败按没压小处理。
+    let mut shrunk: Option<Value> = None;
+    if images.inline_image_count > 0 {
+        let mut candidate = upstream_body.clone();
+        let shrink = tokio::task::spawn_blocking(move || {
+            let result = shrink_for_payload_limit(&mut candidate);
+            (candidate, result)
+        });
+        if let Ok(Ok((candidate, (replaced, saved)))) =
+            tokio::time::timeout(PAYLOAD_SHRINK_TIMEOUT, shrink).await
+            && replaced > 0
+            && saved > 0
+        {
+            recovery.images_shrunk = replaced;
+            shrunk = Some(candidate);
+        }
+    }
+    let zstd_probe = !relay.compresses_zstd_request_body() && !zstd_recently_unsupported(&relay.id);
+    if zstd_probe {
+        let body = shrunk.as_ref().unwrap_or(upstream_body);
+        let attempt = send_payload_attempt(
+            relay, endpoint, body, wire_api, is_stream,
+            original_user_agent, beta_features, session_headers, header_timeout, true,
+        )
+        .await;
+        let Ok((mut response, compressed, sent)) = attempt else {
+            recovery.action = "zstd_probe_send_failed";
+            recovery.extra_sends = 1;
+            return recovery;
+        };
+        recovery.extra_sends = 1;
+        let status = response.status().as_u16();
+        let mut rejected = status == 415;
+        if status == 400 {
+            let (probe, rebuilt) =
+                buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+            response = rebuilt;
+            rejected = upstream_rejects_zstd_probe(status, &probe);
+        }
+        if !rejected {
+            // 2xx 成功；仍 413（压缩后也放不下）或其它上游错误：都是这次真实发出请求的结果，原样交回。
+            recovery.response = response;
+            recovery.sent_bytes = sent;
+            recovery.zstd = compressed;
+            recovery.action = if shrunk.is_some() { "image_shrink_zstd_retry" } else { "zstd_retry" };
+            recovery.shrunk_body = shrunk;
+            return recovery;
+        }
+        drop(response);
+        remember_zstd_unsupported(&relay.id);
+        let _ = crate::diagnostic_log::append_diagnostic_log(
+            "protocol_proxy.zstd_fallback",
+            json!({
+                "relayId": relay.id,
+                "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                "triggerStatus": 413,
+                "reason": "payload_too_large_probe",
+                "status": status,
+            }),
+        );
+        let Some(shrunk_body) = shrunk else {
+            // 没有更小的东西可发：交回原来的 413，不把它换成费解的 400 / 415。
+            recovery.action = "zstd_rejected_original_413";
+            return recovery;
+        };
+        match send_payload_attempt(
+            relay, endpoint, &shrunk_body, wire_api, is_stream,
+            original_user_agent, beta_features, session_headers, header_timeout, false,
+        )
+        .await
+        {
+            Ok((response, compressed, sent)) => {
+                recovery.response = response;
+                recovery.sent_bytes = sent;
+                recovery.zstd = compressed;
+                recovery.shrunk_body = Some(shrunk_body);
+                recovery.action = "image_shrink_retry_after_zstd_rejected";
+            }
+            Err(_) => recovery.action = "image_shrink_send_failed",
+        }
+        recovery.extra_sends = 2;
+        return recovery;
+    }
+    let Some(shrunk_body) = shrunk else {
+        return recovery;
+    };
+    // 已用过 Zstd（或已知不支持）：照这家原来的压缩设置，用压小后的请求体发一次；
+    // 若用户开了 Zstd 且压小后过了网关 413 却被后端以 415 / 400 拒收压缩正文，
+    // 记下不支持 Zstd 并用压小后的正文未压缩再重发一次；重发失败或未变小时交回原 413（绝不泄漏 415/400）。
+    let use_zstd = relay.compresses_zstd_request_body() && !zstd_recently_unsupported(&relay.id);
+    match send_payload_attempt(
+        relay, endpoint, &shrunk_body, wire_api, is_stream,
+        original_user_agent, beta_features, session_headers, header_timeout, use_zstd,
+    )
+    .await
+    {
+        Ok((mut response, compressed, sent)) => {
+            recovery.extra_sends = 1;
+            let status = response.status().as_u16();
+            let mut zstd_rejected = false;
+            if compressed {
+                if status == 415 {
+                    zstd_rejected = true;
+                } else if status == 400 {
+                    let (probe, rebuilt) =
+                        buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+                    response = rebuilt;
+                    zstd_rejected = upstream_rejects_zstd_probe(status, &probe);
+                }
+            }
+            if !zstd_rejected {
+                recovery.response = response;
+                recovery.sent_bytes = sent;
+                recovery.zstd = compressed;
+                recovery.shrunk_body = Some(shrunk_body);
+                recovery.action = "image_shrink_retry";
+                return recovery;
+            }
+            drop(response);
+            remember_zstd_unsupported(&relay.id);
+            let _ = crate::diagnostic_log::append_diagnostic_log(
+                "protocol_proxy.zstd_fallback",
+                json!({
+                    "relayId": relay.id,
+                    "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
+                    "triggerStatus": 413,
+                    "reason": "payload_too_large_image_shrink",
+                    "status": status,
+                }),
+            );
+            if json_encoded_len(&shrunk_body) >= raw_bytes {
+                recovery.action = "zstd_rejected_original_413";
+                return recovery;
+            }
+            match send_payload_attempt(
+                relay, endpoint, &shrunk_body, wire_api, is_stream,
+                original_user_agent, beta_features, session_headers, header_timeout, false,
+            )
+            .await
+            {
+                Ok((response, compressed, sent)) => {
+                    recovery.response = response;
+                    recovery.sent_bytes = sent;
+                    recovery.zstd = compressed;
+                    recovery.shrunk_body = Some(shrunk_body);
+                    recovery.action = "image_shrink_retry_after_zstd_rejected";
+                }
+                Err(_) => recovery.action = "image_shrink_send_failed",
+            }
+            recovery.extra_sends = 2;
+        }
+        Err(_) => {
+            recovery.extra_sends = 1;
+            recovery.action = "image_shrink_send_failed";
+        }
+    }
+    recovery
+}
+
 async fn send_responses_upstream_request(
     relay: &crate::settings::RelayProfile,
     endpoint: &str,
@@ -9434,25 +10726,46 @@ async fn send_responses_upstream_request(
     header_timeout: impl Into<Option<Duration>>,
 ) -> anyhow::Result<reqwest::Response> {
     let header_timeout = header_timeout.into();
-    let want_zstd = relay.compresses_zstd_request_body();
+    let want_zstd = relay.compresses_zstd_request_body()
+        && (official_credential.is_none() || official_responses_endpoint(endpoint))
+        && !zstd_recently_unsupported(&relay.id);
     let (builder, compressed) = build_responses_upstream_request_with_zstd(
         relay, endpoint, upstream_body, wire_api, is_stream,
         original_user_agent, beta_features, session_headers, official_credential,
         want_zstd,
     )?;
-    let response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
+    let mut response = send_upstream_request_with_header_timeout(builder, header_timeout).await?;
     // 上游明确返回 415 Unsupported Media Type 表示不支持 Content-Encoding: zstd，
     // 在解析请求体前即被拒收、无业务副作用，安全回退一次未压缩 JSON 重发。
-    if compressed && response.status() == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+    // 部分上游（如 OpenDesign）不回 415，而是把 zstd 二进制正文当 JSON 解析、
+    // 在应用层返回 400 invalid_json：此时同样进入一次未压缩重发（#3804）。
+    let mut fallback_reason: Option<&'static str> = None;
+    if compressed {
+        let status = response.status();
+        if status == reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE {
+            fallback_reason = Some("415");
+        } else if status == reqwest::StatusCode::BAD_REQUEST {
+            // 多探测一个字节以识别超限正文。未命中时把已读前缀和剩余流一起交还。
+            let (body, rebuilt) = buffer_upstream_error_response(response, ZSTD_400_PROBE_LIMIT + 1).await;
+            response = rebuilt;
+            if upstream_rejects_compressed_body_json(&body) {
+                fallback_reason = Some("400-invalid_json");
+            }
+        }
+    }
+    if let Some(reason) = fallback_reason {
+        drop(response);
+        remember_zstd_unsupported(&relay.id);
         let _ = crate::diagnostic_log::append_diagnostic_log(
             "protocol_proxy.zstd_fallback",
             json!({
                 "relayId": relay.id,
                 "relayName": crate::gateway::accounts::mask_account_name(&relay.name),
-                "status": 415,
+                "triggerStatus": if reason == "415" { 415 } else { 400 },
+                "reason": reason,
+                "status": if reason == "415" { 415 } else { 400 },
             }),
         );
-        drop(response);
         let (fallback_builder, _) = build_responses_upstream_request_with_zstd(
             relay, endpoint, upstream_body, wire_api, is_stream,
             original_user_agent, beta_features, session_headers, official_credential,
@@ -9510,7 +10823,7 @@ fn build_responses_upstream_request_with_zstd(
         upstream_body,
         official_credential,
         allow_zstd,
-    );
+    )?;
     builder = with_client_session_headers(builder, relay, session_headers);
     // 转给 Codex++ 自己的本机网关时打上标记：这一层已经跑过拓展的网关中间件，网关那层不再跑一遍。
     // 只发往本机回环地址，外部中转站看不到这个头。
@@ -9607,7 +10920,7 @@ fn upstream_request_builder(
     official_credential: Option<&crate::official_login::OfficialCredential>,
 ) -> reqwest::RequestBuilder {
     upstream_request_builder_with_zstd(
-        client,
+        client.clone(),
         endpoint,
         relay,
         is_stream,
@@ -9615,7 +10928,9 @@ fn upstream_request_builder(
         official_credential,
         false,
     )
-    .0
+    .map(|(builder, _)| builder)
+    // 只有申请不到内存时才会走到这里：退回不带正文的请求，发送时由上游报错。
+    .unwrap_or_else(|_| client.post(endpoint))
 }
 
 fn upstream_request_builder_with_zstd(
@@ -9626,10 +10941,8 @@ fn upstream_request_builder_with_zstd(
     upstream_body: &Value,
     official_credential: Option<&crate::official_login::OfficialCredential>,
     allow_zstd: bool,
-) -> (reqwest::RequestBuilder, bool) {
-    let mut builder = client
-        .post(endpoint)
-        .header(reqwest::header::CONTENT_TYPE, "application/json");
+) -> Result<(reqwest::RequestBuilder, bool), LocalMemoryPressure> {
+    let mut builder = client.post(endpoint);
     builder = match official_credential {
         Some(credential) => with_official_login_auth(builder, relay, credential),
         // 拓展关掉了 builtin:auth-headers：只带供应商自定义头，鉴权头由拓展的 upstream 段给。
@@ -9646,7 +10959,7 @@ fn upstream_request_builder_with_zstd(
             .header(reqwest::header::ACCEPT, "text/event-stream")
             .header(reqwest::header::CACHE_CONTROL, "no-cache");
     }
-    attach_upstream_json_body(builder, upstream_body, allow_zstd, &relay.name, endpoint)
+    try_attach_upstream_json_body(builder, upstream_body, allow_zstd, &relay.name, endpoint)
 }
 
 fn validate_upstream(relay: &crate::settings::RelayProfile) -> anyhow::Result<()> {
@@ -9860,6 +11173,16 @@ pub async fn handle_responses_proxy_request(body: &str) -> anyhow::Result<ProxyH
             body
         } else {
             upstream_body.to_vec()
+        };
+        let body = if is_stream && inline_reasoning::is_deepseek(request_json.get("model")) {
+            let mut transformer = ResponsesSseTransformer::for_request(Some(&request_json));
+            let mut bytes = transformer.push_bytes(&body);
+            bytes.extend(transformer.flush_eof());
+            bytes
+        } else if is_stream {
+            body
+        } else {
+            inline_reasoning::normalize_bytes(body)
         };
         let (body, invalid_native_web_search) =
             reject_invalid_native_web_search_response(&body, &upstream_content_type)?;
@@ -10259,19 +11582,7 @@ struct ReasoningItemState {
     done: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-enum InlineThinkMode {
-    #[default]
-    Detecting,
-    Reasoning,
-    Text,
-}
-
-#[derive(Debug, Default)]
-struct InlineThinkState {
-    mode: InlineThinkMode,
-    buffer: String,
-}
+type InlineThinkState = inline_reasoning::Prefix;
 
 #[derive(Debug, Default)]
 struct ToolCallState {
@@ -10354,9 +11665,12 @@ impl ChatSseState {
         execute_web_search: bool,
     ) -> Self {
         let tool_context = chat_tool_projection(original_request, execute_web_search).context;
+        // 工具投影完成后，流式转换只需在响应里回填这些字段。
+        let mut fields = json!({});
+        copy_response_request_fields(&mut fields, Some(original_request));
         Self {
             tool_context,
-            original_request: Some(original_request.clone()),
+            original_request: Some(fields),
             ..Self::default()
         }
     }
@@ -10418,94 +11732,62 @@ impl ChatSseState {
                 }
             }
 
-            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array)
+                && !tool_calls.is_empty()
+            {
                 self.flush_inline_think_at_boundary_into(output);
                 self.finalize_reasoning_into(output);
                 for tool_call in tool_calls {
                     self.push_tool_call_delta_into(tool_call, output);
                 }
+                // 遇到工具后的正文属于新的消息，不能复用已结束的文本项或推理项。
+                self.finalize_text_into(output);
             }
         }
 
-        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str) {
+        if let Some(finish_reason) = choice.get("finish_reason").and_then(Value::as_str)
+            && !finish_reason.trim().is_empty()
+        {
             self.finish_reason = Some(finish_reason.to_string());
         }
     }
 
     fn push_content_delta_into(&mut self, delta: &str, output: &mut String) {
-        match self.inline_think.mode {
-            InlineThinkMode::Text => {
-                self.finalize_reasoning_into(output);
-                self.push_text_delta_into(delta, output);
-            }
-            InlineThinkMode::Detecting => {
-                self.inline_think.buffer.push_str(delta);
-                match leading_think_prefix_decision(&self.inline_think.buffer) {
-                    ThinkPrefixDecision::NeedMore => {}
-                    ThinkPrefixDecision::Reasoning => {
-                        self.inline_think.mode = InlineThinkMode::Reasoning;
-                        self.drain_complete_inline_think_into(output);
-                    }
-                    ThinkPrefixDecision::Text => {
-                        self.inline_think.mode = InlineThinkMode::Text;
-                        let text = std::mem::take(&mut self.inline_think.buffer);
-                        self.finalize_reasoning_into(output);
-                        self.push_text_delta_into(&text, output);
-                    }
-                }
-            }
-            InlineThinkMode::Reasoning => {
-                self.inline_think.buffer.push_str(delta);
-                self.drain_complete_inline_think_into(output);
-            }
-        }
-    }
-
-    fn drain_complete_inline_think_into(&mut self, output: &mut String) {
-        let Some((reasoning, answer)) = split_leading_think_block(&self.inline_think.buffer) else {
+        if self.inline_think.plain {
+            self.finalize_reasoning_into(output);
+            self.push_text_delta_into(delta, output);
             return;
-        };
-        self.inline_think.mode = InlineThinkMode::Text;
-        self.inline_think.buffer.clear();
-        if !reasoning.is_empty() {
-            self.push_reasoning_delta_into(&reasoning, output);
+        }
+        self.inline_think.push(delta);
+        for text in std::mem::take(&mut self.inline_think.blocks) {
+            self.finalize_reasoning_into(output);
+            self.push_reasoning_delta_into(&text, output);
             self.finalize_reasoning_into(output);
         }
-        if !answer.is_empty() {
-            self.push_text_delta_into(&answer, output);
+        if self.inline_think.plain {
+            let text = self.inline_think.remainder().to_string();
+            self.inline_think.buffer.clear();
+            if !text.is_empty() {
+                self.finalize_reasoning_into(output);
+                self.push_text_delta_into(&text, output);
+            }
         }
     }
 
     fn flush_inline_think_at_boundary_into(&mut self, output: &mut String) {
-        match self.inline_think.mode {
-            InlineThinkMode::Text => {}
-            InlineThinkMode::Detecting => {
-                self.inline_think.mode = InlineThinkMode::Text;
-                let text = std::mem::take(&mut self.inline_think.buffer);
-                if !text.is_empty() {
-                    self.finalize_reasoning_into(output);
-                    self.push_text_delta_into(&text, output);
-                }
+        let prefix = std::mem::take(&mut self.inline_think);
+        let text = prefix.remainder();
+        if text.is_empty() { return; }
+        // 沿用 Chat 对截断思考的处理，不能把未完成的推理误报成答案。
+        if prefix.unclosed() {
+            let reasoning = text.trim_start().strip_prefix(THINK_OPEN_TAG).unwrap_or(text).trim();
+            if !reasoning.is_empty() {
+                self.push_reasoning_delta_into(reasoning, output);
+                self.finalize_reasoning_into(output);
             }
-            InlineThinkMode::Reasoning => {
-                let buffered = std::mem::take(&mut self.inline_think.buffer);
-                self.inline_think.mode = InlineThinkMode::Text;
-                if let Some((reasoning, answer)) = split_leading_think_block(&buffered) {
-                    if !reasoning.is_empty() {
-                        self.push_reasoning_delta_into(&reasoning, output);
-                        self.finalize_reasoning_into(output);
-                    }
-                    if !answer.is_empty() {
-                        self.push_text_delta_into(&answer, output);
-                    }
-                    return;
-                }
-                let reasoning = strip_leading_think_open_tag(&buffered).unwrap_or(buffered);
-                if !reasoning.is_empty() {
-                    self.push_reasoning_delta_into(&reasoning, output);
-                    self.finalize_reasoning_into(output);
-                }
-            }
+        } else {
+            self.finalize_reasoning_into(output);
+            self.push_text_delta_into(text, output);
         }
     }
 
@@ -10533,9 +11815,14 @@ impl ChatSseState {
     }
 
     fn push_reasoning_delta_into(&mut self, delta: &str, output: &mut String) {
-        if !self.reasoning.added {
+        if !self.reasoning.added || self.reasoning.done {
             let output_index = self.next_output_index();
-            let item_id = format!("rs_{}", self.response_id);
+            let item_id = if self.reasoning.done {
+                self.reasoning = ReasoningItemState::default();
+                format!("rs_{}_{output_index}", self.response_id)
+            } else {
+                format!("rs_{}", self.response_id)
+            };
             self.reasoning.output_index = Some(output_index);
             self.reasoning.item_id = item_id.clone();
             self.reasoning.added = true;
@@ -10584,9 +11871,14 @@ impl ChatSseState {
     }
 
     fn push_text_delta_into(&mut self, delta: &str, output: &mut String) {
-        if !self.text.added {
+        if !self.text.added || self.text.done {
             let output_index = self.next_output_index();
-            let item_id = format!("msg_{}", response_id_body(&self.response_id));
+            let item_id = if self.text.done {
+                self.text = TextItemState::default();
+                format!("msg_{}_{output_index}", response_id_body(&self.response_id))
+            } else {
+                format!("msg_{}", response_id_body(&self.response_id))
+            };
             self.text.output_index = Some(output_index);
             self.text.item_id = item_id.clone();
             self.text.added = true;
@@ -11193,13 +12485,24 @@ impl ChatSseState {
     }
 
     fn failed_into(&mut self, output: &mut String, message: String, error_type: Option<String>) {
+        self.failed_with_code(output, message, error_type, None);
+    }
+
+    fn failed_with_code(&mut self, output: &mut String, message: String, error_type: Option<String>, code: Option<&str>) {
         if !self.completed {
             self.complete_streamed_tool_calls_into(output, "failed");
         }
         self.completed = true;
         let mut error = json!({ "message": message });
         if let Some(error_type) = error_type.filter(|value| !value.is_empty()) {
+            // Responses 客户端按 code 读取断流原因，保留旧的 type 供兼容客户端使用。
+            if matches!(error_type.as_str(), STREAM_INCOMPLETE_CODE | "stream_error" | "insufficient_system_resource") {
+                error["code"] = json!(error_type);
+            }
             error["type"] = json!(error_type);
+        }
+        if let Some(code) = code {
+            error["code"] = json!(code);
         }
         let mut response = self.base_response("failed", self.completed_output_items());
         response["error"] = error;
@@ -11302,11 +12605,17 @@ impl ChatSseState {
     }
 }
 
-fn take_sse_block(buffer: &mut String) -> Option<String> {
-    let end = next_sse_boundary(buffer.as_bytes(), 0)?;
-    let block = buffer[..end].trim_end_matches(['\r', '\n']).to_string();
-    buffer.drain(..end);
-    Some(block)
+/// 旧缓冲区已经检查过，只回看可能跨块的 LF / CRLF 分隔符（最长 \n\r\n）。
+/// 用字节偏移查找，切字符串只在换行后进行。整批处理后一次移走前缀，避免每帧搬运余下正文。
+fn consume_sse_blocks(buffer: &mut String, previous: usize, mut visit: impl FnMut(&str) -> bool) {
+    let mut start = 0;
+    let resume = previous.saturating_sub(2);
+    while let Some(end) = next_sse_boundary(buffer.as_bytes(), start.max(resume)) {
+        let block = buffer[start..end].trim_end_matches(['\r', '\n']);
+        start = end;
+        if !block.trim().is_empty() && !visit(block) { break; }
+    }
+    if start > 0 { buffer.drain(..start); }
 }
 
 fn append_utf8_safe(buffer: &mut String, remainder: &mut Vec<u8>, bytes: &[u8]) {
@@ -11343,26 +12652,6 @@ fn strip_sse_field<'a>(line: &'a str, field: &str) -> Option<&'a str> {
 
 fn chat_delta_reasoning_text(delta: &Value) -> Option<String> {
     extract_reasoning_field_text(delta)
-}
-
-enum ThinkPrefixDecision {
-    NeedMore,
-    Reasoning,
-    Text,
-}
-
-fn leading_think_prefix_decision(buffer: &str) -> ThinkPrefixDecision {
-    let trimmed = buffer.trim_start();
-    if trimmed.is_empty() {
-        return ThinkPrefixDecision::NeedMore;
-    }
-    if trimmed.starts_with(THINK_OPEN_TAG) {
-        return ThinkPrefixDecision::Reasoning;
-    }
-    if THINK_OPEN_TAG.starts_with(trimmed) {
-        return ThinkPrefixDecision::NeedMore;
-    }
-    ThinkPrefixDecision::Text
 }
 
 fn extract_chat_sse_error(value: &Value) -> (String, Option<String>) {
@@ -11530,6 +12819,14 @@ pub(crate) fn upstream_error_parts(
         }
     }
 
+    // #3879：只对 413 把 nginx / openresty 一类的 HTML 错误页摘成一句话（如
+    // `413 Request Entity Too Large (openresty)`），其它状态码的 HTML 原样保留。
+    if status_code == 413
+        && let Some(summary) = payload_too_large_html_summary(content_type, body)
+    {
+        return (summary, None, Some(status_code.to_string()), None);
+    }
+
     let preview = truncate_error_preview(&String::from_utf8_lossy(body));
     let message = if preview.trim().is_empty() {
         format!("Upstream returned HTTP {status_code}")
@@ -11537,6 +12834,159 @@ pub(crate) fn upstream_error_parts(
         preview
     };
     (message, None, Some(status_code.to_string()), None)
+}
+
+/// 从 HTML 错误页里取 `<title>`（没有就 `<h1>`）和最后一个纯文本 `<center>`（nginx 的服务器标识）。
+/// 不是 HTML 或什么都取不到时返回 None。
+fn payload_too_large_html_summary(content_type: &str, body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(&body[..body.len().min(PAYLOAD_TOO_LARGE_BODY_LIMIT)]);
+    let lower = text.to_ascii_lowercase();
+    let head = lower.trim_start();
+    let is_html = content_type.to_ascii_lowercase().contains("text/html")
+        || head.starts_with("<html")
+        || head.starts_with("<!doctype");
+    if !is_html {
+        return None;
+    }
+    // 转小写只改 ASCII，字节偏移与原文一一对应。
+    let inner_texts = |tag: &str| -> Vec<String> {
+        let open = format!("<{tag}");
+        let close = format!("</{tag}>");
+        let mut found = Vec::new();
+        let mut cursor = 0;
+        while let Some(start) = lower[cursor..].find(&open).map(|offset| cursor + offset) {
+            let Some(content_start) = lower[start..].find('>').map(|offset| start + offset + 1) else {
+                break;
+            };
+            let Some(end) = lower[content_start..].find(&close).map(|offset| content_start + offset) else {
+                break;
+            };
+            found.push(strip_html_tags(&text[content_start..end]));
+            cursor = end + close.len();
+        }
+        found
+    };
+    let title = inner_texts("title")
+        .into_iter()
+        .chain(inner_texts("h1"))
+        .find(|value| !value.is_empty())?;
+    let server = inner_texts("center")
+        .into_iter()
+        .rev()
+        .find(|value| !value.is_empty() && *value != title);
+    Some(match server {
+        Some(server) => format!("{title} ({server})"),
+        None => title,
+    })
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in input.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// 413 错误里给用户看的字节数：≥ 1 MiB 用 MiB，否则 KiB。
+fn format_payload_bytes(bytes: u64) -> String {
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= MIB {
+        format!("约 {:.1} MiB", bytes as f64 / MIB)
+    } else {
+        format!("约 {:.1} KiB", bytes as f64 / 1024.0)
+    }
+}
+
+/// 上游 413 Payload Too Large 的错误补上可行动的说明（#3879）：请求体多大、内联图片多少、
+/// 是否已自动缩小重发，以及接下来怎么做。只改 `error.message`；`code` / `type` 保持不变
+/// （绝不改成 `context_length_exceeded`，那会让 Codex 误触发自动压缩）。
+///
+/// 调用方仅在 HTTP 413 时调用；当 `code` 缺失且 `type` 为通用错误类型（或缺失）时也允许补充，
+/// 只跳过明确带有其他非 413 `code`（如 `rate_limit_exceeded` / `context_length_exceeded` / `500`）
+/// 或已经补充过的错误，重复调用不会叠加。
+pub(crate) fn annotate_payload_too_large(
+    error: &mut Value,
+    trace: &crate::request_log::RequestTrace,
+) {
+    let Some(object) = error.get_mut("error").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let field = |key: &str| {
+        object.get(key).and_then(|value| {
+            value
+                .as_str()
+                .map(|text| text.trim().to_ascii_lowercase())
+                .filter(|text| !text.is_empty())
+                .or_else(|| value.as_i64().map(|number| number.to_string()))
+        })
+    };
+    let code = field("code");
+    let error_type = field("type");
+    let is_payload_kind = |value: &str| {
+        matches!(
+            value,
+            "payload_too_large" | "request_entity_too_large" | "request_too_large"
+        )
+    };
+    let payload_error = match code.as_deref() {
+        Some("413") => true,
+        Some(other) => is_payload_kind(other),
+        None => {
+            error_type.as_deref().is_some_and(is_payload_kind)
+                || matches!(
+                    error_type.as_deref(),
+                    None | Some("invalid_request_error" | "upstream_error" | "api_error")
+                )
+        }
+    };
+    if !payload_error {
+        return;
+    }
+    let message = object
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if message.contains("client_max_body_size") {
+        return;
+    }
+    let mut details = Vec::new();
+    if let Some(bytes) = trace.request_body_bytes {
+        details.push(format!("请求体{}", format_payload_bytes(bytes)));
+    }
+    if let Some(count) = trace.inline_image_count.filter(|count| *count > 0) {
+        let size = trace
+            .inline_image_bytes
+            .map(|bytes| format!("，{}", format_payload_bytes(bytes)))
+            .unwrap_or_default();
+        details.push(format!("含内联图片 {count} 张{size}"));
+    }
+    match trace.payload_shrunk {
+        Some(true) => details.push("已自动压缩图片后重发，仍超出上游限制".to_string()),
+        Some(false) => details.push("已自动尝试缩小请求体重发，仍超出上游限制".to_string()),
+        None => {}
+    }
+    let mut annotated = if message.is_empty() {
+        "上游拒收：请求体超过中转站允许的大小（HTTP 413）".to_string()
+    } else {
+        message
+    };
+    if !details.is_empty() {
+        annotated.push_str(&format!("（{}）", details.join("，")));
+    }
+    annotated.push_str(
+        "。可以：在供应商「高级兼容选项」开启大图压缩或上游 Zstd 压缩；在 Codex 中执行 /compact 或新开会话；\
+         或联系中转站调大 client_max_body_size。",
+    );
+    object.insert("message".to_string(), Value::String(annotated));
 }
 
 pub(crate) fn upstream_error_message(
@@ -11905,7 +13355,7 @@ fn append_responses_item(
                 }
             }
         }
-        Some("function_call_output") => {
+        Some("function_call_output" | "custom_tool_call_output") => {
             let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
             if call_id.is_empty() {
                 return Ok(());
@@ -12002,27 +13452,6 @@ fn append_responses_item(
                 "content": tool_output_content(output)
             }));
         }
-        Some("custom_tool_call_output") => {
-            let call_id = item.get("call_id").and_then(Value::as_str).unwrap_or("");
-            if call_id.is_empty() {
-                return Ok(());
-            }
-            if !seen_tool_call_ids.contains(call_id) {
-                flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
-                flush_reasoning(messages, pending_reasoning);
-                messages.push(orphan_tool_output_message(
-                    call_id,
-                    item.get("output").unwrap_or(&Value::Null),
-                ));
-                return Ok(());
-            }
-            flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
-            messages.push(json!({
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": tool_output_content(item.get("output").unwrap_or(&Value::Null))
-            }));
-        }
         Some("tool_call") => {
             if let Some(tool_use) = item.get("tool_use") {
                 let call_id = tool_use
@@ -12036,7 +13465,6 @@ fn append_responses_item(
                 }
                 seen_tool_call_ids.insert(call_id.to_string());
                 seen_tool_output_ids.remove(call_id);
-            seen_tool_output_ids.remove(call_id);
                 pending_tool_calls.push(json!({
                     "id": call_id,
                     "type": "function",
@@ -12048,7 +13476,6 @@ fn append_responses_item(
             }
         }
         Some("tool_result") => {
-            flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
             let content = item.get("content").unwrap_or(&Value::Null);
             let call_id = content
                 .get("tool_use_id")
@@ -12056,9 +13483,10 @@ fn append_responses_item(
                 .or_else(|| item.get("call_id"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            if call_id.is_empty() {
+            if call_id.is_empty() || !seen_tool_output_ids.insert(call_id.to_string()) {
                 return Ok(());
             }
+            flush_tool_calls(messages, pending_tool_calls, pending_reasoning);
             let output = content.get("content").unwrap_or(content);
             if !seen_tool_call_ids.contains(call_id) {
                 flush_reasoning(messages, pending_reasoning);
@@ -12172,7 +13600,7 @@ fn orphan_tool_output_message(call_id: &str, output: &Value) -> Value {
 /// 这里在配对判定**之前**把夹心消息移到 tool 区之后，使 tool 结果重新连续。
 /// system 形态的夹心会被后续的 `collapse_system_messages_to_head` 带到头部（合法），
 /// user 形态的则留在 tool 区之后（同样合法）。
-fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
+fn relocate_interleaved_non_tool_messages(messages: &mut [Value]) {
     let mut index = 0;
     while index < messages.len() {
         let Some(tool_calls) = messages[index].get("tool_calls").and_then(Value::as_array) else {
@@ -12189,43 +13617,33 @@ fn relocate_interleaved_non_tool_messages(messages: &mut Vec<Value>) {
             continue;
         }
 
-        // 从本条 assistant 往后扫，收集本轮的所有 tool 结果与夹在其中的非 tool 消息，
-        // 直到 tool_call 集合配齐、撞上下一条 assistant（新轮次，不能越界）、或到底。
-        let mut tool_messages: Vec<Value> = Vec::new();
-        let mut interleaved: Vec<Value> = Vec::new();
-        let mut scan = index + 1;
-        while scan < messages.len() {
-            let role = messages[scan].get("role").and_then(Value::as_str);
-            if role == Some("assistant") {
-                break;
-            }
-            if role == Some("tool") {
-                if let Some(id) = messages[scan].get("tool_call_id").and_then(Value::as_str) {
-                    unanswered.remove(id);
+        // 首个结果之前也可能有图片或通知。只整理到本轮最后一个匹配结果，
+        // 稳定排序保留两组各自的顺序，也避免克隆整张图片再重建消息区间。
+        let start = index + 1;
+        let mut end = start;
+        let mut first_notice = None;
+        for (pos, message) in messages.iter().enumerate().skip(start) {
+            match message.get("role").and_then(Value::as_str) {
+                Some("assistant") => break,
+                Some("tool") => {
+                    if let Some(id) = message.get("tool_call_id").and_then(Value::as_str)
+                        && unanswered.remove(id)
+                    {
+                        end = pos + 1;
+                        if unanswered.is_empty() {
+                            break;
+                        }
+                    }
                 }
-                tool_messages.push(messages[scan].clone());
-            } else if !tool_messages.is_empty() {
-                // 只有已经收到过 tool 结果之后的夹心才值得搬：
-                // 本条 assistant 尚未收到任何结果时，中间的消息是正常历史，不是夹心。
-                interleaved.push(messages[scan].clone());
-            }
-            scan += 1;
-            if unanswered.is_empty() {
-                break;
+                _ => {
+                    first_notice.get_or_insert(pos);
+                }
             }
         }
-
-        if interleaved.is_empty() {
-            index += 1;
-            continue;
+        if let Some(first) = first_notice.filter(|&first| first < end) {
+            messages[first..end].sort_by_key(|message| message["role"] != "tool");
         }
-
-        // 重建这段区间：tool 结果。配齐时）在前、夹心消息在后。
-        let rebuilt: Vec<Value> = tool_messages.into_iter().chain(interleaved).collect();
-        let rebuilt_len = rebuilt.len();
-        messages.splice(index + 1..scan, rebuilt);
-        // 跳过刚重建的区间，避免在搬动过的消息上重复扫描导致死循环。
-        index += 1 + rebuilt_len;
+        index = end;
     }
 }
 
@@ -12671,11 +14089,19 @@ fn image_part_to_chat(part: &Value) -> Option<Value> {
         return None;
     }
     let raw = part.get("image_url")?;
-    let image_url = if raw.is_object() {
+    let mut image_url = if raw.is_object() {
         raw.clone()
     } else {
         json!({ "url": raw.as_str().unwrap_or_default() })
     };
+    // Chat Completions 只接受 auto / low / high；遇到 Responses 独有的 original 时规范化为 high（#3878）。
+    if image_url
+        .get("detail")
+        .and_then(Value::as_str)
+        .is_some_and(|detail| detail.eq_ignore_ascii_case("original"))
+    {
+        image_url["detail"] = json!("high");
+    }
     if image_url
         .get("url")
         .and_then(Value::as_str)
@@ -13940,6 +15366,20 @@ pub(crate) fn flatten_namespace_tool_name(namespace: &str, name: &str) -> String
     }
 }
 
+// Responses 的扁平定义和已经是 Chat 形态的 function 都会进入转换链路。
+fn chat_function_name(tool: &Value) -> Option<&str> {
+    tool.get("name")
+        .and_then(Value::as_str)
+        .or_else(|| tool.pointer("/function/name").and_then(Value::as_str))
+}
+
+fn chat_function_namespace(tool: &Value) -> &str {
+    tool.get("namespace")
+        .and_then(Value::as_str)
+        .or_else(|| tool.pointer("/function/namespace").and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
 fn responses_tool_choice_to_chat(
     tool_choice: &Value,
     context: &CodexToolContext,
@@ -13956,31 +15396,11 @@ fn responses_tool_choice_to_chat(
             Some(json!({ "type": "function", "function": { "name": "web_search" } }))
         }
         Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("function") => {
-            if let Some(namespace) = object.get("namespace").and_then(Value::as_str) {
-                let name = object.get("name").and_then(Value::as_str).unwrap_or("");
-                return Some(json!({
-                    "type": "function",
-                    "function": {
-                        "name": flatten_namespace_tool_name(namespace, name)
-                    }
-                }));
-            }
-            if let Some(function) = object.get("function").and_then(Value::as_object) {
-                if let Some(namespace) = function.get("namespace").and_then(Value::as_str) {
-                    let name = function.get("name").and_then(Value::as_str).unwrap_or("");
-                    return Some(json!({
-                        "type": "function",
-                        "function": {
-                            "name": flatten_namespace_tool_name(namespace, name)
-                        }
-                    }));
-                }
-            }
+            let name = chat_function_name(tool_choice).unwrap_or_default();
+            let namespace = chat_function_namespace(tool_choice);
             Some(json!({
                 "type": "function",
-                "function": {
-                    "name": object.get("name").and_then(Value::as_str).unwrap_or("")
-                }
+                "function": { "name": flatten_namespace_tool_name(namespace, name) }
             }))
         }
         Value::Object(object) if object.get("type").and_then(Value::as_str) == Some("custom") => {
@@ -14001,7 +15421,7 @@ fn responses_tool_choice_to_chat(
 }
 
 fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
-    let reasoning = chat_reasoning_text(message)?;
+    let reasoning = extract_reasoning_field_text(message)?;
     if reasoning.is_empty() {
         return None;
     }
@@ -14013,28 +15433,9 @@ fn chat_reasoning_to_response_output_item(message: &Value, response_id: &str) ->
     }))
 }
 
-fn chat_reasoning_text(message: &Value) -> Option<String> {
-    if let Some(reasoning) = extract_reasoning_field_text(message) {
-        return Some(reasoning);
-    }
-
-    if let Some(content) = message.get("content").and_then(Value::as_str) {
-        if let Some((reasoning, _answer)) = split_leading_think_block(content) {
-            if !reasoning.is_empty() {
-                return Some(reasoning);
-            }
-        }
-    }
-
-    None
-}
-
 fn chat_message_to_response_output_item(message: &Value, response_id: &str) -> Option<Value> {
     let mut content = Vec::new();
     if let Some(text) = message.get("content").and_then(Value::as_str) {
-        let text = split_leading_think_block(text)
-            .map(|(_reasoning, answer)| answer)
-            .unwrap_or_else(|| text.to_string());
         if !text.is_empty() {
             content.push(json!({ "type": "output_text", "text": text, "annotations": [] }));
         }
@@ -14506,13 +15907,14 @@ fn sse_block_json(block: &str) -> Option<Value> {
 
 fn rewrite_invalid_native_web_search_sse(body: &[u8]) -> Option<Vec<u8>> {
     let text = std::str::from_utf8(body).ok()?;
-    let mut remaining = text.to_string();
     let mut blocks = Vec::new();
-    while let Some(block) = take_sse_block(&mut remaining) {
-        blocks.push(block);
+    let mut start = 0;
+    while let Some(end) = next_sse_boundary(text.as_bytes(), start) {
+        blocks.push(text[start..end].trim_end_matches(['\r', '\n']));
+        start = end;
     }
-    if !remaining.trim().is_empty() {
-        blocks.push(remaining);
+    if !text[start..].trim().is_empty() {
+        blocks.push(&text[start..]);
     }
 
     let mut invalid = false;
@@ -14548,12 +15950,12 @@ fn rewrite_invalid_native_web_search_sse(body: &[u8]) -> Option<Vec<u8>> {
 
     let mut output = String::new();
     for block in blocks {
-        let is_done = extract_sse_data(&block).is_some_and(|data| data.trim() == "[DONE]");
-        let is_completed = sse_block_type(&block).as_deref() == Some("response.completed");
+        let is_done = extract_sse_data(block).is_some_and(|data| data.trim() == "[DONE]");
+        let is_completed = sse_block_type(block).as_deref() == Some("response.completed");
         if is_done || is_completed {
             continue;
         }
-        output.push_str(&block);
+        output.push_str(block);
         output.push_str("\n\n");
     }
 
@@ -14620,31 +16022,8 @@ fn tool_call_item_id(call_id: &str, name: &str, tool_context: &CodexToolContext)
 }
 
 fn split_leading_think_block(text: &str) -> Option<(String, String)> {
-    let leading_ws_len = text.len() - text.trim_start().len();
-    let after_ws = &text[leading_ws_len..];
-    if !after_ws.starts_with(THINK_OPEN_TAG) {
-        return None;
-    }
-    let body_start = leading_ws_len + THINK_OPEN_TAG.len();
-    let close_relative = text[body_start..].find(THINK_CLOSE_TAG)?;
-    let close_start = body_start + close_relative;
-    let answer_start = close_start + THINK_CLOSE_TAG.len();
-    Some((
-        text[body_start..close_start].trim().to_string(),
-        strip_think_answer_separator(&text[answer_start..]).to_string(),
-    ))
-}
-
-fn strip_leading_think_open_tag(text: &str) -> Option<String> {
-    let leading_ws_len = text.len() - text.trim_start().len();
-    let after_ws = &text[leading_ws_len..];
-    after_ws
-        .strip_prefix(THINK_OPEN_TAG)
-        .map(|value| value.trim().to_string())
-}
-
-fn strip_think_answer_separator(text: &str) -> &str {
-    text.trim_start_matches(['\r', '\n', '\t', ' '])
+    let (blocks, answer) = inline_reasoning::split(text)?;
+    Some((blocks.join("\n"), answer))
 }
 
 fn extract_reasoning_field_text(value: &Value) -> Option<String> {
@@ -15899,6 +17278,28 @@ pub(crate) mod response_compatibility_tests {
     }
 
     #[test]
+    fn nested_search_choice_is_removed_only_when_its_target_disappears() {
+        let mut body = json!({
+            "tools":[{"type":"web_search"},{"type":"function","name":"exec_command"}],
+            "tool_choice":{"type":"function","function":{"name":"web_search"}}
+        });
+        let mut client = body.clone();
+        client["tools"][1] = json!({"type":"function","function":{"name":"web_search"}});
+        let mut namespaced = body.clone();
+        namespaced["tools"][1] = json!({"type":"namespace","name":"local","tools":[
+            {"type":"function","name":"web_search"}
+        ]});
+        namespaced["tool_choice"]["function"]["namespace"] = json!("local");
+        remove_unsupported_native_search(&mut body).unwrap();
+        assert!(body.get("tool_choice").is_none());
+        for mut request in [client, namespaced] {
+            let choice = request["tool_choice"].clone();
+            remove_unsupported_native_search(&mut request).unwrap();
+            assert_eq!(request["tool_choice"], choice);
+        }
+    }
+
+    #[test]
     fn native_search_with_query_is_still_not_executed_by_chat_converter() {
         let request = json!({"tools":[{"type":"web_search"}]});
         let response = chat_completion_to_response_with_request(
@@ -15947,6 +17348,44 @@ pub(crate) mod response_compatibility_tests {
             json!(["query"])
         );
         assert_eq!(converted["tool_choice"]["function"]["name"], "web_search");
+    }
+
+    #[tokio::test]
+    async fn web_search_direct_stream_cancels_before_first_response_headers() {
+        use crate::request_log::{cancel_live_request, request_log_test_guard};
+        use tokio::io::AsyncReadExt;
+
+        let _guard = request_log_test_guard();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut settings = non_stream_web_search_settings(1);
+        settings.enhancements_enabled = true;
+        settings.relay_profiles = vec![crate::settings::RelayProfile {
+            id: settings.active_relay_id.clone(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            protocol: RelayProtocol::ChatCompletions,
+            base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+            api_key: "fixture".into(),
+            ..Default::default()
+        }];
+        let request = json!({
+            "model":"fixture-model", "input":"hi", "stream":true, "tools":[{"type":"web_search"}]
+        });
+        let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", Some(&request), None);
+        let body = request.to_string();
+        let open = Box::pin(open_responses_proxy_request_with_settings_and_user_agent(
+            &body, settings, None, "/responses", None, ProxySessionHeaders::default(), Some(&log.entry.id), None,
+        ));
+        let cancel = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read_exact(&mut [0; 1]).await.unwrap();
+            assert!(cancel_live_request(&log.entry.id));
+            socket
+        };
+        let (result, _socket) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(open, cancel)
+        }).await.expect("首轮尚未返回响应头时应能取消");
+        let error = result.err().expect("取消后不应返回上游响应");
+        assert!(error.to_string().contains("手动取消"), "{error:#}");
     }
 
     #[test]
@@ -17600,6 +19039,50 @@ mod relay_custom_header_tests {
     }
 
     #[test]
+    fn official_responses_zstd_only_for_large_requests() {
+        let endpoint = responses_url(crate::official_login::OFFICIAL_LOGIN_BASE_URL);
+        assert!(official_responses_endpoint(&endpoint));
+        assert!(!official_responses_endpoint(&format!("{endpoint}/compact")));
+        assert!(!official_responses_endpoint("https://example.org/v1/responses"));
+        let relay = RelayProfile {
+            relay_mode: RelayMode::Official,
+            ..RelayProfile::default()
+        };
+        let credential = crate::official_login::OfficialCredential {
+            access_token: "fixture".into(),
+            account_id: "fixture".into(),
+            account_scope: None,
+        };
+        for (len, allow_zstd, expected) in [
+            (1024, true, false),
+            (512 * 1024, true, true),
+            (512 * 1024, false, false),
+        ] {
+            let body = json!({"input": "a".repeat(len)});
+            let (builder, compressed) = build_responses_upstream_request_with_zstd(
+                &relay, &endpoint, &body, UpstreamWireApi::Responses, true,
+                None, None, ProxySessionHeaders::default(), Some(&credential), allow_zstd,
+            ).unwrap();
+            assert_eq!(compressed, expected);
+            let request = builder.build().unwrap();
+            let headers = request.headers();
+            assert_eq!(headers.get_all(reqwest::header::CONTENT_TYPE).iter().count(), 1);
+            assert_eq!(headers[reqwest::header::CONTENT_TYPE], "application/json");
+            assert_eq!(
+                headers.get_all(reqwest::header::CONTENT_ENCODING).iter().count(),
+                usize::from(expected),
+            );
+            let bytes = request.body().unwrap().as_bytes().unwrap();
+            let decoded = if compressed {
+                zstd::stream::decode_all(bytes).unwrap()
+            } else {
+                bytes.to_vec()
+            };
+            assert_eq!(decoded, serde_json::to_vec(&body).unwrap());
+        }
+    }
+
+    #[test]
     fn attach_upstream_json_body_compresses_with_zstd_when_enabled() {
         let payload = serde_json::json!({
             "model": "gpt-5",
@@ -17669,6 +19152,10 @@ mod relay_custom_header_tests {
                 let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
                 let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
                 let body = raw[split + 4..].to_vec();
+                assert_eq!(
+                    headers.lines().filter(|line| line.starts_with("content-type:")).collect::<Vec<_>>(),
+                    ["content-type: application/json"],
+                );
                 let has_zstd = headers.contains("content-encoding: zstd");
                 seen.push((has_zstd, body));
                 let resp = if attempt == 0 {
@@ -17715,6 +19202,159 @@ mod relay_custom_header_tests {
         // 收到 415 后自动回退未压缩 JSON 重发一次并成功。
         assert!(!seen[1].0);
         assert_eq!(serde_json::from_slice::<Value>(&seen[1].1).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn send_responses_upstream_request_zstd_and_400_invalid_json_fallback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).await.unwrap();
+                let raw = &buf[..n];
+                let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let headers = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
+                let body = raw[split + 4..].to_vec();
+                let has_zstd = headers.contains("content-encoding: zstd");
+                seen.push((has_zstd, body));
+                let resp = if attempt == 0 {
+                    // OpenDesign 式的非标准拒绝：应用层把 zstd 正文当 JSON 解析，返回 400 invalid_json。
+                    let error_body = r#"{"error":{"code":"invalid_json","message":"[code=invalid_json] The request body must be valid JSON.","type":"invalid_json"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        error_body.len(),
+                        error_body
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}".to_string()
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "opendesign-3804".into();
+        relay.name = "OpenDesign".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = format!("http://{addr}/v1");
+        relay.api_key = "sk-test".into();
+        relay.zstd_request_compression = true;
+
+        let payload = serde_json::json!({ "model": "gpt-5", "input": "compress-me" });
+        let response = send_responses_upstream_request(
+            &relay,
+            &format!("http://{addr}/v1/chat/completions"),
+            &payload,
+            UpstreamWireApi::ChatCompletions,
+            false,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(seen[0].0);
+        assert!(!seen[1].0);
+        assert_eq!(serde_json::from_slice::<Value>(&seen[1].1).unwrap(), payload);
+    }
+
+    #[tokio::test]
+    async fn send_responses_upstream_request_plain_400_does_not_fallback() {
+        check_plain_400(r#"{"error":{"code":"invalid_model","message":"unknown model","type":"invalid_request_error"}}"#.into()).await;
+    }
+
+    #[tokio::test]
+    async fn oversized_chunked_400_preserves_all_bytes() {
+        check_plain_400("x".repeat(ZSTD_400_PROBE_LIMIT + 16384)).await;
+    }
+
+    async fn check_plain_400(expected: String) {
+        let error_body = expected.clone();
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = stream.read(&mut buf).await.unwrap();
+            let raw = &buf[..n];
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let body = raw[split + 4..].to_vec();
+            // 普通参数校验 400：不触发回退，原样返回。
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+                        error_body.len(),
+                        error_body
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            body
+        });
+
+        let mut relay = crate::settings::RelayProfile::default();
+        relay.id = "plain-400-3804".into();
+        relay.name = "Plain400".into();
+        relay.relay_mode = crate::settings::RelayMode::PureApi;
+        relay.base_url = format!("http://{addr}/v1");
+        relay.api_key = "sk-test".into();
+        relay.zstd_request_compression = true;
+
+        let payload = serde_json::json!({ "model": "bad-model", "input": "hi" });
+        let response = send_responses_upstream_request(
+            &relay,
+            &format!("http://{addr}/v1/chat/completions"),
+            &payload,
+            UpstreamWireApi::ChatCompletions,
+            false,
+            None,
+            None,
+            ProxySessionHeaders::default(),
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        let text = response.text().await.unwrap();
+        assert_eq!(text.len(), expected.len());
+        assert_eq!(text, expected);
+        // 只收到一次请求（未回退）。
+        let sent = server.await.unwrap();
+        assert!(zstd::stream::decode_all(std::io::Cursor::new(&sent)).is_ok());
+    }
+
+    #[test]
+    fn upstream_rejects_compressed_body_json_matches_invalid_json_signals() {
+        let hit = |body: &str| upstream_rejects_compressed_body_json(body.as_bytes());
+        assert!(hit(
+            r#"{"error":{"code":"invalid_json","message":"[code=invalid_json] The request body must be valid JSON.","type":"invalid_json"}}"#
+        ));
+        assert!(hit(r#"{"error":{"message":"request body must be valid JSON"}}"#));
+        assert!(hit(r#"{"code":"invalid_json"}"#));
+        assert!(!hit(r#"{"error":{"code":"invalid_model","message":"unknown model"}}"#));
+        assert!(!hit("not json at all"));
+        assert!(!hit(""));
     }
 
     #[test]
@@ -18164,7 +19804,7 @@ mod proxy_auto_retry_tests {
         let state = ProxyAutoRetry::from_settings(&enabled_settings()).expect("打开后生效");
         assert_eq!(state.remaining, Some(5));
         assert_eq!(state.next_delay, Duration::from_secs(2));
-        assert_eq!(PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET, Duration::from_secs(120));
+        assert_eq!(state.total_wait_budget, Duration::from_secs(120));
         assert!(state.gateway_key.is_none());
     }
 
@@ -18193,7 +19833,7 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
-    fn unlimited_retry_count_is_still_backed_off_and_cannot_exceed_fixed_wait_budget() {
+    fn unlimited_retry_count_is_still_backed_off_and_cannot_exceed_configured_wait_budget() {
         let mut settings = enabled_settings();
         settings.protocol_proxy_auto_retry_max_attempts = 0;
         let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
@@ -18202,7 +19842,25 @@ mod proxy_auto_retry_tests {
         }
         assert_eq!(state.remaining, None);
         assert_eq!(state.retry_index, 4);
-        assert_eq!(state.waited, PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET);
+        assert_eq!(state.waited, state.total_wait_budget);
+        assert!(!state.has_budget());
+        assert_eq!(state.schedule(None), None);
+    }
+
+    #[test]
+    fn configured_wait_budget_controls_total_retry_delay() {
+        let mut settings = enabled_settings();
+        settings.protocol_proxy_auto_retry_max_attempts = 0;
+        settings.protocol_proxy_auto_retry_total_wait_seconds = 240;
+        let mut state = ProxyAutoRetry::from_settings(&settings).unwrap();
+
+        for _ in 0..8 {
+            assert_eq!(
+                state.schedule(Some(Duration::from_secs(30))),
+                Some(Duration::from_secs(30))
+            );
+        }
+        assert_eq!(state.waited, Duration::from_secs(240));
         assert!(!state.has_budget());
         assert_eq!(state.schedule(None), None);
     }
@@ -18265,6 +19923,7 @@ mod proxy_auto_retry_tests {
         let key = KeyRef {
             relay_id: "auto-retry-cooling-unit".to_string(),
             key_id: "a".to_string(),
+            purpose: Default::default(),
             fingerprint: 1,
         };
         let mut state = ProxyAutoRetry::from_settings(&enabled_settings()).unwrap();
@@ -18286,7 +19945,7 @@ mod proxy_auto_retry_tests {
             Instant::now(),
         );
         assert_eq!(state.blocked(), Some("cooling"));
-        // 额度耗尽冷却整个 Key：别的模型也不再重试。
+        // 额度耗尽也只拦截对应模型的重试。
         let mut other = ProxyAutoRetry::from_settings(&enabled_settings()).unwrap();
         other.gateway_key = Some((key.clone(), "model-c".to_string()));
         assert_eq!(other.blocked(), None);
@@ -18328,7 +19987,8 @@ mod proxy_auto_retry_tests {
 
         settings.protocol_proxy_auto_retry_max_attempts = 0;
         let mut unlimited = ProxyAutoRetry::from_settings(&settings).unwrap();
-        unlimited.waited = PROXY_AUTO_RETRY_TOTAL_WAIT_BUDGET
+        unlimited.waited = unlimited
+            .total_wait_budget
             .saturating_sub(PROXY_AUTO_RETRY_MIN_DELAY)
             .saturating_add(Duration::from_nanos(1));
         assert!(!unlimited.has_budget(), "剩余预算不足以进行最短退避时应视为耗尽");
@@ -18559,6 +20219,31 @@ mod proxy_auto_retry_tests {
     }
 
     #[test]
+    fn incremental_sse_scan_preserves_unicode_split_boundaries_and_unconsumed_tail() {
+        let prefix = "data: 中文\r\n\r\ndata: 🦀\n\ndata: [DONE]\n\n";
+        let stream = format!("{prefix}data: late\n\n");
+        for width in 1..=stream.len() {
+            let mut buffer = String::new();
+            let mut utf8 = Vec::new();
+            let mut seen = Vec::new();
+            let mut done = false;
+            for part in stream.as_bytes().chunks(width) {
+                let old = buffer.len();
+                append_utf8_safe(&mut buffer, &mut utf8, part);
+                if !done {
+                    consume_sse_blocks(&mut buffer, old, |block| {
+                        seen.push(block.to_owned());
+                        done = block == "data: [DONE]";
+                        !done
+                    });
+                }
+            }
+            assert_eq!(seen, ["data: 中文", "data: 🦀", "data: [DONE]"]);
+            assert_eq!(buffer, "data: late\n\n");
+        }
+    }
+
+    #[test]
     fn sse_boundary_supports_lf_and_crlf() {
         let lf = b"event: x\ndata: {}\n\ndata: tail";
         assert_eq!(next_sse_boundary(lf, 0), Some(19));
@@ -18625,6 +20310,150 @@ mod proxy_auto_retry_tests {
         assert!(stream_failure_is_retryable(Some(STREAM_INCOMPLETE_CODE), None));
     }
 
+    async fn accept_retry_fixture(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let len = String::from_utf8(head).unwrap().to_ascii_lowercase().lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .unwrap().trim().parse::<usize>().unwrap();
+        socket.read_exact(&mut vec![0; len]).await.unwrap();
+        socket
+    }
+
+    #[test]
+    fn request_replay_borrows_plain_bodies_and_preserves_modified_output_and_fallback() {
+        let plain = r#"{"model":"model-a","input":[{"type":"function_call_output","output":"before"}]}"#;
+        let mut request: Value = serde_json::from_str(plain).unwrap();
+        let mut replay = RequestReplay::new(&request, Some(plain)).unwrap();
+        assert!(std::ptr::eq(replay.body.as_ref(), plain));
+        assert_eq!(replay.retry(None).unwrap(), request);
+
+        request["input"][0]["output"] = json!("after");
+        let mut changed = RequestReplay::new(&request, None).unwrap();
+        request["input"][0]["output"] = json!("upstream-only");
+        let first = changed.retry(Some("model-b".into())).unwrap();
+        assert_eq!(first["model"], "model-b");
+        assert_eq!(first["input"][0]["output"], "after");
+        assert_eq!(changed.retry(None).unwrap(), first);
+        assert_eq!(changed.retry(Some("model-c".into())).unwrap()["model"], "model-c");
+        assert_eq!(replay.retry(None).unwrap()["input"][0]["output"], "before");
+    }
+
+    #[test]
+    fn request_policy_never_increases_existing_retry_limits() {
+        for (enabled, configured, limit, expected) in [
+            (false, 0, Some(5), None),
+            (true, 2, Some(20), Some(Some(2))),
+            (true, 0, Some(3), Some(Some(3))),
+            (true, 0, Some(0), None),
+            (true, 0, None, Some(None)),
+        ] {
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry = enabled;
+            settings.protocol_proxy_auto_retry_max_attempts = configured;
+            restrict_auto_retries(&mut settings, limit);
+            assert_eq!(ProxyAutoRetry::from_settings(&settings).map(|state| state.remaining), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn request_policy_limits_real_retries_and_stops_during_retry_after() {
+        use tokio::io::AsyncWriteExt;
+        use crate::extension_gateway::RequestLimits;
+        for (max_retries, timed, expected_hits) in [(0, false, 1), (1, false, 2), (1, true, 1)] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry_max_attempts = 0;
+            settings.protocol_proxy_auto_retry_interval_seconds = 0;
+            settings.protocol_proxy_auto_retry_status_codes = vec![503];
+            let relay = crate::settings::RelayProfile {
+                id: format!("policy-{}", listener.local_addr().unwrap().port()),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                api_key: "fixture".to_string(),
+                ..Default::default()
+            };
+            let open = Box::pin(open_with_request_limits(
+                json!({"model":"gpt-6.1-sol","input":"hi","stream":true}), None,
+                settings, None, "/responses", None, ProxySessionHeaders::default(), None,
+                Some(ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None }),
+                RequestLimits {
+                    max_retries: Some(max_retries),
+                    open_timeout: timed.then_some(Duration::from_secs(1)),
+                    max_concurrent_opens: Some(1),
+                },
+            ));
+            let server = async {
+                for _ in 0..expected_hits {
+                    let mut socket = accept_retry_fixture(&listener).await;
+                    let delay = if timed { 30 } else { 0 };
+                    socket.write_all(format!("HTTP/1.1 503 Busy\r\nRetry-After: {delay}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").as_bytes()).await.unwrap();
+                }
+            };
+            let (response, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(open, server)
+            }).await.expect("不能继续等待或发出额外请求");
+            let response = response.unwrap();
+            if timed {
+                assert_eq!(response.status_code, 400);
+                let body: Value = serde_json::from_slice(&response.buffered_body.unwrap()).unwrap();
+                assert_eq!(body["error"]["code"], "extension_rejected");
+            } else {
+                assert_eq!(response.status_code, 503);
+                assert_eq!(response.request_trace.unwrap().attempts, expected_hits);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_retry_cancellation_interrupts_finite_and_unlimited_backoff() {
+        use tokio::io::AsyncWriteExt;
+        // 两笔取消记录也会落盘，不能写进并行用例临时接管的日志。
+        let _log_guard = crate::request_log::request_log_test_guard();
+        for attempts in [1, 0] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let mut settings = enabled_settings();
+            settings.protocol_proxy_auto_retry_max_attempts = attempts;
+            settings.protocol_proxy_auto_retry_status_codes = vec![503];
+            let log = crate::launcher::ProxyRequestLog::begin("POST", "/responses", None, None);
+            let id = &log.entry.id;
+            let relay = crate::settings::RelayProfile {
+                id: format!("cancel-{id}"),
+                relay_mode: crate::settings::RelayMode::PureApi,
+                protocol: RelayProtocol::Responses,
+                base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                api_key: "fixture".to_string(),
+                ..Default::default()
+            };
+            let request = open_responses_proxy_request_for_relay(
+                r#"{"model":"gpt-6.1-sol","input":"hi","stream":true}"#,
+                settings,
+                ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None },
+                None, "/responses", ProxySessionHeaders::default(), Some(id),
+            );
+            let cancel = async {
+                let mut socket = accept_retry_fixture(&listener).await;
+                socket.write_all(b"HTTP/1.1 503 Busy\r\nRetry-After: 30\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").await.unwrap();
+                while !crate::request_log::running_requests().iter().any(|entry| {
+                    &entry.id == id && entry.phase.as_deref() == Some("retrying")
+                }) {
+                    tokio::task::yield_now().await;
+                }
+                assert!(crate::request_log::cancel_live_request(id));
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(request, cancel)
+            }).await.expect("取消应中断 30 秒的 Retry-After 等待");
+            let error = result.err().expect("取消后不能继续重发");
+            assert!(error.to_string().contains("手动取消"));
+        }
+    }
+
     #[test]
     fn official_server_is_overloaded_error_is_retryable() {
         assert!(stream_failure_is_retryable(
@@ -18655,6 +20484,235 @@ mod proxy_auto_retry_tests {
         assert!(text.contains("cybersecurity risk"), "{text}");
         assert!(!text.contains("event: error"), "{text}");
         assert!(t.finish().is_some(), "策略拒绝是终态失败");
+    }
+
+    #[test]
+    fn stream_incomplete_keeps_its_original_error_instead_of_overload() {
+        let body = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"stream_incomplete\",\"message\":\"early EOF\"}}}\n\n";
+        let mut t = ResponsesSseTransformer::default();
+        assert_eq!(t.push_bytes(body), body.as_slice());
+        assert!(t.has_failed());
+        assert!(t.take_failure_detail().unwrap().contains("stream_incomplete"));
+        assert!(t.finish().is_some());
+    }
+
+    #[test]
+    fn standalone_upstream_errors_are_terminal_for_peek_and_delivery() {
+        for code in ["insufficient_quota", "context_length_exceeded", "invalid_api_key", "rate_limit_exceeded"] {
+            for prefix in ["", "event: message\r\n", "event: error\r\n"] {
+                let body = format!("{prefix}data: {{\"error\":{{\"type\":\"invalid_request_error\",\"code\":\"{code}\",\"message\":\"fixture\"}}}}");
+                assert_eq!(sse_block_type(&body).as_deref(), Some("error"));
+                for suffix in ["", "\r\n\r\n"] {
+                    let mut t = ResponsesSseTransformer::default();
+                    let mut bytes = t.push_bytes(format!("{body}{suffix}").as_bytes());
+                    bytes.extend(t.flush_eof());
+                    assert!(t.has_failed());
+                    let output = sse_block_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+                    assert_eq!(output["type"], "response.failed");
+                    assert_eq!(output["response"]["error"]["code"], code);
+                    assert_eq!(output["response"]["error"]["message"], "fixture");
+                    assert!(t.final_response_usage().is_none());
+                    assert!(!t.finish().unwrap().contains("fixture"));
+                }
+            }
+        }
+        for body in ["data: {\"error\":null}\n\n", "data: {\"item\":{\"error\":{\"code\":\"insufficient_quota\"}}}\n\n", "data: {\"type\":\"response.output_item.done\",\"error\":{\"code\":\"item_error\"}}\n\n"] {
+            let mut t = ResponsesSseTransformer::default();
+            assert_eq!(t.push_bytes(body.as_bytes()), body.as_bytes());
+            assert!(!t.has_failed());
+        }
+    }
+
+    #[test]
+    fn chat_stream_keeps_specific_error_code_alongside_generic_type() {
+        let mut t = ChatSseToResponsesConverter::default();
+        let bytes = t.push_bytes(b"data: {\"error\":{\"type\":\"invalid_request_error\",\"code\":\"context_length_exceeded\",\"message\":\"context full\"}}\n\ndata: [DONE]\n\n");
+        let output = String::from_utf8(bytes).unwrap();
+        let failure = output.split("\n\n").filter_map(sse_block_json).find(|v| v["type"] == "response.failed").unwrap();
+        assert_eq!(failure["response"]["error"]["type"], "invalid_request_error");
+        assert_eq!(failure["response"]["error"]["code"], "context_length_exceeded");
+        assert!(!output.contains("response.completed"));
+        assert!(t.has_failed());
+    }
+
+    #[test]
+    fn inline_summary_has_compaction_budget_without_changing_regular_streams() {
+        let mut body = json!({"input":[{"role":"user","content":COMPACTION_SUMMARY_INSTRUCTION}]});
+        let timeout = |body: &Value, configured| {
+            responses_request_header_timeout(configured, true, false, false, body)
+        };
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(600)));
+        assert_eq!(timeout(&body, Some(240)), Some(Duration::from_secs(600)));
+        assert_eq!(timeout(&body, Some(0)), None);
+        body["input"][0]["content"] = json!("continue");
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(120)));
+        assert_eq!(timeout(&body, Some(240)), Some(Duration::from_secs(240)));
+        body["client_metadata"] = json!({"x-codex-turn-metadata":
+            r#"{"request_kind":"compaction","compaction":{"implementation":"responses"}}"#});
+        assert_eq!(timeout(&body, None), Some(Duration::from_secs(600)));
+    }
+
+    #[test]
+    fn joined_done_preserves_a_real_terminal_across_chunk_and_eof_boundaries() {
+        for sep in ["\n", "\r\n"] {
+            for suffix in ["", "\n\n", "\r\n\r\n"] {
+                let done = format!("{sep}data: [DONE]{suffix}");
+                let body = format!("data: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[]}}}}{done}");
+                for width in [1, 7, body.len()] {
+                    let mut t = ResponsesSseTransformer::default();
+                    let mut bytes = Vec::new();
+                    for part in body.as_bytes().chunks(width) {
+                        bytes.extend(t.push_bytes(part));
+                    }
+                    bytes.extend(t.flush_eof());
+                    assert!(t.has_completed());
+                    assert!(t.finish().is_none());
+                    let output = String::from_utf8(bytes).unwrap().replace("\r\n", "\n");
+                    assert!(output.contains("}}\n\ndata: [DONE]\n\n"), "{output}");
+                }
+
+                let mut chat = ChatSseToResponsesConverter::default();
+                let body = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"你好\"}},\"finish_reason\":\"stop\"}}]}}{done}");
+                let mut bytes = Vec::new();
+                for part in body.as_bytes().chunks(2) {
+                    bytes.extend(chat.push_bytes(part));
+                }
+                bytes.extend(chat.flush_eof());
+                bytes.extend(chat.finish());
+                let output = String::from_utf8(bytes).unwrap();
+                assert!(output.contains("你好"));
+                assert_eq!(output.matches("event: response.completed").count(), 1);
+                assert!(!chat.has_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn joined_done_does_not_upgrade_a_cutoff_or_rejection_to_success() {
+        for body in [
+            "data: {\"type\":\"response.completed\"",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"private\"}",
+            "data: [DONE]",
+        ] {
+            let frame = format!("{body}\ndata: [DONE]\n\n");
+            assert!(split_joined_done(&frame, true).is_none());
+            let mut t = ResponsesSseTransformer::default();
+            t.push_bytes(frame.as_bytes());
+            assert!(!t.has_completed());
+            assert!(!t.finish().unwrap().contains("private"));
+        }
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data: [DONE]\n\n");
+        assert!(t.finish().unwrap().contains("[DONE]"));
+        for code in ["context_length_exceeded", "max_context_length_exceeded", "request_too_large"] {
+            let mut t = ResponsesSseTransformer::default();
+            let frame = format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"code\":\"{code}\",\"message\":\"too long\"}}}}\ndata: [DONE]\n\n");
+            let output = String::from_utf8(t.push_bytes(frame.as_bytes())).unwrap();
+            assert!(t.has_failed());
+            assert!(output.contains("event: response.failed"));
+            assert!(output.contains(code));
+            assert!(!output.contains("[DONE]"));
+        }
+        let mut chat = ChatSseToResponsesConverter::default();
+        chat.push_bytes(b"data: {\"choices\":[{\"finish_reason\":\"insufficient_system_resource\"}]}\ndata: [DONE]\n\n");
+        assert!(chat.has_failed());
+    }
+
+    #[test]
+    fn coalesced_last_json_events_survive_chunk_boundaries_and_clean_eof() {
+        for ending in ["\n", "\r\n"] {
+            for tail in ["", "\n", "\n\n", "\ndata: [DONE]\n\n"] {
+                let body = format!(concat!(
+                    "event: response.output_text.delta\ndata: {{\"type\":\"response.output_text.delta\",\"delta\":\"结尾\"}}\n",
+                    "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"usage\":{{\"input_tokens\":31,\"output_tokens\":2}}}}}}{}"
+                ),tail).replace('\n',ending);
+                let mut t = ResponsesSseTransformer::default();
+                let mut out = Vec::new();
+                for piece in body.as_bytes().chunks(1) { out.extend(t.push_bytes(piece)); }
+                out.extend(t.flush_eof());
+                assert!(t.has_completed(),"{body}");
+                assert_eq!(t.take_usage().unwrap().input_tokens,31);
+                let text = String::from_utf8(out).unwrap().replace("\r\n","\n");
+                assert!(text.contains("结尾\"}\n\nevent: response.completed"),"{text}");
+                assert_eq!(text.matches("\"type\":\"response.completed\"").count(),1);
+                assert!(t.finish().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn coalesced_chat_finish_and_usage_are_preserved_without_replay() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"最后\"}}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":19,\"completion_tokens\":2}}\n",
+            "data: [DONE]\n\n",
+        );
+        let mut chat = ChatSseToResponsesConverter::default();
+        let mut bytes = Vec::new();
+        for chunk in body.as_bytes().chunks(2) { bytes.extend(chat.push_bytes(chunk)); }
+        bytes.extend(chat.finish());
+        let out = String::from_utf8(bytes).unwrap();
+        assert!(out.contains("最后"),"{out}");
+        assert!(out.contains("\"input_tokens\":19"),"{out}");
+        assert_eq!(out.matches("event: response.completed").count(),1);
+    }
+
+    #[test]
+    fn coalesced_repair_preserves_multiline_json_and_rejects_bad_prefixes() {
+        for body in [
+            "data: {\"type\":\"response.output_text.delta\",\ndata: \"delta\":\"结尾\"}\n\n",
+            "data: {\"broken\":\ndata: {\"type\":\"response.completed\"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"foo\"}\ndata: [DONE]\n\n",
+        ] {
+            let mut t = ResponsesSseTransformer::default();
+            assert_eq!(t.push_bytes(body.as_bytes()),body.as_bytes());
+            assert!(!t.has_completed());
+            assert!(t.finish().is_some());
+        }
+        let mut t = ResponsesSseTransformer::default();
+        let out = t.push_bytes(concat!(
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"foo\"}\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"bad_request\"}}}\n",
+            "data: [DONE]\n\n"
+        ).as_bytes());
+        assert!(t.has_failed());
+        assert!(!String::from_utf8(out).unwrap().contains("[DONE]"));
+    }
+
+    #[test]
+    fn missing_json_type_requires_matching_terminal_status_to_repair_an_eof() {
+        let mut t = ResponsesSseTransformer::default();
+        let event = b"event: response.completed\ndata: {\"response\":{\"id\":\"r\",\"status\":\"completed\"}}";
+        assert!(t.push_bytes(event).is_empty());
+        let bytes = t.flush_eof();
+        assert!(t.has_completed());
+        let event = super::sse_block_json(std::str::from_utf8(&bytes).unwrap()).unwrap();
+        assert_eq!(event["type"],"response.completed");
+        assert_eq!(event["response"]["id"],"r");
+    }
+
+    #[test]
+    fn native_eof_requires_explicit_valid_terminal_json() {
+        for tail in [
+            "event: response.completed\ndata: {",
+            "event: response.completed\ndata: {}",
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"failed\"}}",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"response.completed\"}",
+            "data: [DONE]",
+        ] {
+            let mut t = ResponsesSseTransformer::default();
+            assert!(t.push_bytes(tail.as_bytes()).is_empty());
+            assert!(t.flush_eof().is_empty());
+            assert!(t.finish().is_some());
+        }
+        let mut t = ResponsesSseTransformer::default();
+        let failure = b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"quota\"}}}";
+        assert!(t.push_bytes(failure).is_empty());
+        assert_eq!(t.flush_eof(), [failure.as_slice(), b"\n\n"].concat());
+        assert!(t.has_failed());
+        assert!(t.finish().is_some());
     }
 
     /// 非 policy 的裸 `error` 事件保持原样转发，不改变既有行为。
@@ -18689,13 +20747,16 @@ mod compaction_probe_body_limit_tests {
 }
 #[derive(Default)]
 pub(crate) struct ResponsesSseTransformer {
+    inline_reasoning: Option<Box<inline_reasoning::Stream>>,
     buf: Vec<u8>,
+    saw_done_marker: bool,
     event_tail: [u8; 4],
     completed: bool,
     failed: bool,
     failure: Option<String>,
     /// 当前事件已超过缓冲上限，正在原样透传；值为从事件开头识别出的类型。
     passthrough_event: Option<String>,
+    unclassified_large_event: bool,
     /// 请求把 `apply_patch` 声明成了 function 工具：此时 JSON 参数就是正确格式，不能解包。
     apply_patch_declared_as_function: bool,
     /// 从 `response.completed` 里抓到的 usage，供请求日志使用。
@@ -19026,6 +21087,10 @@ fn is_backend_private_event(event_type: &str) -> bool {
 /// 原样透传，不能截断：过去在这里 fail closed 会让客户端收不到终态事件，
 /// Codex 按断流重试，每次重新生图并重复计费。
 const RESPONSES_SSE_MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
+/// Chat SSE 转换器里未结束事件的缓冲上限（#3362），与上面的单事件上限一致。
+const CHAT_SSE_MAX_BUFFER_BYTES: usize = RESPONSES_SSE_MAX_EVENT_BYTES;
+/// 超过上限时 response.failed 里的错误 code。
+const CHAT_SSE_EVENT_TOO_LARGE_CODE: &str = "upstream_sse_event_too_large";
 
 /// 「第三方模型回答完自动折叠过程」（#2659）：每个代理请求开始时按设置更新。
 /// Chat 转换在很深的调用链里，逐层传参改动面太大，所以用进程级开关；
@@ -19080,6 +21145,8 @@ impl ResponsesSseTransformer {
             });
         Self {
             apply_patch_declared_as_function,
+            inline_reasoning: inline_reasoning::is_deepseek(request.and_then(|body| body.get("model")))
+                .then(Box::default),
             ..Self::default()
         }
     }
@@ -19092,11 +21159,16 @@ impl ResponsesSseTransformer {
 
     /// 只给缺 `phase` 的助手消息补阶段标记，不做其它改写、不判定成败：
     /// 接在 exec 兼容等自带完整 SSE 转换的链路后面（#2761），那些链路自己负责终态与失败。
+    #[cfg(test)]
     pub(crate) fn phase_fill_only() -> Self {
+        Self::for_adapted_stream(None, true)
+    }
+
+    pub(crate) fn for_adapted_stream(request: Option<&Value>, fill: bool) -> Self {
         Self {
-            phase_fill: Some(MessagePhaseFill::default()),
+            phase_fill: fill.then(MessagePhaseFill::default),
             phase_only: true,
-            ..Self::default()
+            ..Self::for_request(request)
         }
     }
 
@@ -19110,13 +21182,36 @@ impl ResponsesSseTransformer {
         self
     }
 
+    /// 仅正常 EOF 调用。传输错误仍只释放之前完整的暂存消息。
+    pub(crate) fn flush_eof(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.completed && let Some(separator) = responses_eof_separator(&self.buf) {
+            out = self.push_bytes(separator);
+        }
+        out.extend(self.flush_pending());
+        out
+    }
+
     /// 上游结束时取出仍在暂存的消息事件（原样，不补阶段）。
     /// 正常流会在 `response.completed` 时放行，这里只兜底断流的情况。
+    fn flush_reasoning(&mut self) -> Vec<u8> {
+        let frames = self.inline_reasoning.as_mut().map(|state| state.flush()).unwrap_or_default();
+        self.normalized_frames(frames)
+    }
+
+    fn normalized_frames(&mut self, frames: Vec<String>) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for frame in frames {
+            bytes.extend(self.process_event_inner(frame.as_bytes(), false));
+            if self.failed { break; }
+        }
+        bytes
+    }
+
     pub(crate) fn flush_pending(&mut self) -> Vec<u8> {
-        self.phase_fill
-            .as_mut()
-            .map(|fill| fill.release(None))
-            .unwrap_or_default()
+        let mut out = self.flush_reasoning();
+        if let Some(fill) = self.phase_fill.as_mut() { out.extend(fill.release(None)); }
+        out
     }
 
     /// Push upstream bytes; returns bytes ready to write to the client.
@@ -19138,6 +21233,7 @@ impl ResponsesSseTransformer {
                     self.event_tail = [0; 4];
                     let event_type = self.passthrough_event.take().unwrap_or_default();
                     if !self.phase_only {
+                        self.unclassified_large_event |= event_type.is_empty();
                         self.observe_event_type(&event_type);
                     }
                     if self.failed {
@@ -19158,6 +21254,7 @@ impl ResponsesSseTransformer {
             } else if self.buf.len() >= RESPONSES_SSE_MAX_EVENT_BYTES {
                 // 超大事件：识别类型后把已缓冲部分连同后续字节原样转发到事件边界。
                 let event_type = sse_event_type_from_prefix(&self.buf);
+                out.extend(self.flush_reasoning());
                 // 暂存的消息必须先于超大事件写出，按该事件类型决定阶段。
                 if let Some(fill) = self.phase_fill.as_mut() {
                     out.extend(fill.observe("", &event_type, &Value::Null).0);
@@ -19184,6 +21281,10 @@ impl ResponsesSseTransformer {
             "error" => self.fail("原生 Responses 上游返回 error 事件".to_string()),
             _ => {}
         }
+    }
+
+    pub(crate) fn has_completed(&self) -> bool {
+        self.completed && !self.failed
     }
 
     /// 是否已进入失败终态。转发层应在每个 chunk 后检查，以便在上游保持连接时
@@ -19214,14 +21315,25 @@ impl ResponsesSseTransformer {
 
     /// Flush after stream EOF. Returns failure reason if any.
     pub(crate) fn finish(mut self) -> Option<String> {
-        self.buf.clear();
         if let Some(failure) = self.failure.take() {
             return Some(failure);
         }
         if self.completed {
             None
+        } else if self.unclassified_large_event {
+            Some(UNKNOWN_LARGE_EVENT_STATUS.to_string())
         } else {
-            Some("原生 Responses 上游在完成事件前结束了响应流".to_string())
+            let reason = "原生 Responses 上游在完成事件前结束了响应流";
+            // 只区分简短的终止形态，不记录上游帧原文。
+            Some(if !self.buf.is_empty() {
+                format!("{reason}（末帧未结束，剩余 {} 字节）", self.buf.len())
+            } else if self.saw_done_marker {
+                format!("{reason}（收到 [DONE]，缺少 response.completed）")
+            } else if self.final_response_invalid {
+                format!("{reason}（存在无法解析的事件）")
+            } else {
+                reason.to_string()
+            })
         }
     }
 
@@ -19236,6 +21348,10 @@ impl ResponsesSseTransformer {
     }
 
     fn process_event(&mut self, event_bytes: &[u8]) -> Vec<u8> {
+        self.process_event_inner(event_bytes, true)
+    }
+
+    fn process_event_inner(&mut self, event_bytes: &[u8], normalize: bool) -> Vec<u8> {
         let event_str = match std::str::from_utf8(event_bytes) {
             Ok(s) => s,
             Err(_) => {
@@ -19243,6 +21359,24 @@ impl ResponsesSseTransformer {
                 return event_bytes.to_vec();
             }
         };
+
+        if let Some(frames) = sse_repair::joined(event_str, true) {
+            let mut out = Vec::new();
+            for frame in frames {
+                out.extend(self.process_event_inner(format!("{frame}\n\n").as_bytes(), normalize));
+                if self.failed { break; }
+            }
+            return out;
+        }
+        if let Some((event, marker)) = split_joined_done(event_str, true) {
+            let mut frame = event.as_bytes().to_vec();
+            frame.push(b'\n');
+            let mut output = self.process_event_inner(&frame, normalize);
+            if !self.failed {
+                output.extend_from_slice(marker.as_bytes());
+            }
+            return output;
+        }
 
         // 先提取 SSE event: 字段作为回退类型名（与 NativeResponsesSseObserver 一致）
         let sse_event_name = event_str
@@ -19258,7 +21392,14 @@ impl ResponsesSseTransformer {
         let data_json: Value = match serde_json::from_str(&data_json_str) {
             Ok(v) => v,
             Err(_) => {
-                if data_json_str.trim() != "[DONE]" {
+                if data_json_str.trim() == "[DONE]" {
+                    self.saw_done_marker = true;
+                    if normalize && self.inline_reasoning.is_some() {
+                        let mut out = self.flush_reasoning();
+                        out.extend_from_slice(event_bytes);
+                        return out;
+                    }
+                } else {
                     self.final_response_invalid = true;
                 }
                 return event_bytes.to_vec();
@@ -19266,14 +21407,32 @@ impl ResponsesSseTransformer {
         };
 
         // data JSON 的 type 优先，回退到 SSE event: 字段
+        if let Some(kind) = sse_repair::terminal_name(event_str, &data_json) {
+            let mut typed = data_json;
+            typed["type"] = json!(kind);
+            let patched = replace_sse_data_line(event_str, &typed.to_string());
+            return self.process_event_inner(patched.as_bytes(), normalize);
+        }
         let event_type_owned = data_json
             .get("type")
             .and_then(|v| v.as_str())
             .map(str::to_string)
             .or(sse_event_name);
-        let event_type = event_type_owned.as_deref().unwrap_or("");
+        let event_type = match event_type_owned.as_deref() {
+            None | Some("" | "message") if untyped_stream_error(&data_json) => "error",
+            other => other.unwrap_or_default(),
+        };
         if self.strip_backend_events && is_backend_private_event(event_type) {
             return Vec::new();
+        }
+
+        // 与非流式共用助手前缀规则。原生 Responses 可能只带模型别名；
+        // 已由其它适配器转换的流仅在请求明确为 DeepSeek 时再次检查。
+        if normalize && (!self.phase_only || self.inline_reasoning.is_some())
+            && let Some(frames) = self.inline_reasoning.get_or_insert_with(Box::default)
+                .handle(event_str, event_type, &data_json)
+        {
+            return self.normalized_frames(frames);
         }
 
         // 缺 phase 的助手消息先暂存，到能判断阶段的事件时再补标记写出（issue #2659）。
@@ -19329,16 +21488,28 @@ impl ResponsesSseTransformer {
             if !detail.is_empty() && self.failure_detail.is_none() {
                 self.failure_detail = Some(detail);
             }
-            if stream_failure_is_retryable(code.as_deref(), message.as_deref())
+            if stream_failure_is_overload(code.as_deref(), message.as_deref())
                 && let Some(normalized) = normalized_overload_failure_event(data_json)
             {
                 return normalized.into_bytes();
+            }
+            if event_type == "error" && code.is_some() && untyped_stream_error(data_json) {
+                // CLI 不识别没有 type 的错误；明确交付失败原因，避免当成网络断流而重放。
+                let source = &data_json["error"];
+                let mut error = json!({ "message": message.as_deref().unwrap_or("上游请求失败") });
+                if let Some(code) = code { error["code"] = json!(code); }
+                if let Some(kind) = source["type"].as_str() { error["type"] = json!(kind); }
+                let event = json!({"type": "response.failed", "response": {
+                    "id": data_json.pointer("/response/id").and_then(Value::as_str).unwrap_or_default(),
+                    "status": "failed", "error": error,
+                }});
+                return format!("event: response.failed\ndata: {event}\n\n").into_bytes();
             }
             // 裸 `error` 事件 Codex 不认作终态：会把这一轮当成「stream closed
             // before response.completed」的网络断流自动重试。不可重试的策略拒绝
             // （cyber_policy 等）必须改写成 response.failed 让 Codex 明确终止。
             if event_type == "error"
-                && let Some(normalized) = normalized_policy_failure_event(data_json)
+                && let Some(normalized) = normalized_permanent_failure_event(data_json)
             {
                 return normalized.into_bytes();
             }
@@ -19360,23 +21531,21 @@ impl ResponsesSseTransformer {
         replace_sse_data_line(event_str, &new_data).into_bytes()
     }
 }
-/// 从超大事件的开头识别类型：优先 `event:` 行，否则取 data JSON 里第一个 `"type"`。
-/// OpenAI 的 Responses SSE 两者都放在事件最前面。
+/// 超大事件优先用具体的 event 名。通用 message 信封和只有 data 时，不能把 item、工具结果或
+/// 图片元数据中的嵌套 type 当作流终态，否则可能截断后续事件。
 fn sse_event_type_from_prefix(prefix: &[u8]) -> String {
-    let head = String::from_utf8_lossy(&prefix[..prefix.len().min(4096)]);
+    let limit = prefix.len().min(NATIVE_SSE_DIAGNOSTIC_PREFIX_LIMIT);
+    let head = String::from_utf8_lossy(&prefix[..limit]);
     if let Some(name) = head
         .lines()
         .find_map(|line| strip_sse_field(line, "event"))
         .map(str::trim)
-        .filter(|name| !name.is_empty())
+        .filter(|name| !name.is_empty() && *name != "message")
     {
         return name.to_string();
     }
-    head.split_once("\"type\"")
-        .and_then(|(_, rest)| rest.trim_start().strip_prefix(':'))
-        .and_then(|rest| rest.trim_start().strip_prefix('"'))
-        .and_then(|rest| rest.split_once('"'))
-        .map(|(value, _)| value.to_string())
+    extract_sse_data(&head)
+        .and_then(|data| sse_data_type_from_prefix(&data))
         .unwrap_or_default()
 }
 
@@ -20240,6 +22409,22 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
     }
 
     #[test]
+    fn large_sse_message_envelope_does_not_mask_explicit_terminal_type() {
+        for terminal in ["response.completed", "response.failed"] {
+            let mut event = format!("event: message\r\ndata: {{\"type\":\"{terminal}\",\"image\":\"").into_bytes();
+            event.extend(std::iter::repeat_n(b'A', RESPONSES_SSE_MAX_EVENT_BYTES));
+            event.extend_from_slice(b"\"}\r\n\r\n");
+            let mut t = ResponsesSseTransformer::default();
+            let mut forwarded = Vec::new();
+            for chunk in event.chunks(8191) { forwarded.extend(t.push_bytes(chunk)); }
+            assert_eq!(forwarded.len(), event.len());
+            assert!(forwarded == event);
+            assert_eq!(t.has_failed(), terminal == "response.failed");
+            assert_eq!(t.finish().is_none(), terminal == "response.completed");
+        }
+    }
+
+    #[test]
     fn oversized_failure_event_is_reported_without_leaking_payload() {
         let mut t = ResponsesSseTransformer::default();
         let event = oversized_event("response.failed", "secret-upstream-content");
@@ -20252,10 +22437,40 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
     }
 
     #[test]
+    fn oversized_nested_error_does_not_cut_off_the_following_terminal_event() {
+        let mut stream = b"data: {\"item\":{\"type\":\"error\"},\"type\":\"response.output_item.done\",\"image\":\"".to_vec();
+        stream.extend(std::iter::repeat_n(b'A', RESPONSES_SSE_MAX_EVENT_BYTES));
+        stream.extend_from_slice(b"\"}\r\n\r\ndata: {\"type\":\"response.completed\"}\r\n\r\n");
+        let mut t = ResponsesSseTransformer::default();
+        let mut forwarded = Vec::new();
+        for chunk in stream.chunks(8191) {
+            forwarded.extend(t.push_bytes(chunk));
+        }
+        assert_eq!(forwarded.len(), stream.len());
+        assert_eq!(forwarded, stream);
+        assert!(t.finish().is_none());
+    }
+
+    #[test]
+    fn oversized_event_with_late_type_reports_unknown_instead_of_nested_completion() {
+        let mut t = ResponsesSseTransformer::default();
+        t.push_bytes(b"data: {\"item\":{\"type\":\"response.completed\"},\"image\":\"");
+        t.push_bytes(&vec![b'A'; RESPONSES_SSE_MAX_EVENT_BYTES]);
+        t.push_bytes(b"\",\"type\":\"response.output_item.done\"}\n\n");
+        assert_eq!(t.finish().as_deref(), Some(UNKNOWN_LARGE_EVENT_STATUS));
+    }
+
+    #[test]
     fn event_type_is_read_from_prefix_with_or_without_event_line() {
         assert_eq!(sse_event_type_from_prefix(b"event: response.completed\ndata:{\"type\":\"x\""), "response.completed");
         assert_eq!(sse_event_type_from_prefix(b"data: { \"type\" : \"error\", \"a\": 1"), "error");
         assert_eq!(sse_event_type_from_prefix(b"data:{\"image\":\"AAAA"), "");
+        assert_eq!(
+            sse_event_type_from_prefix(
+                br#"data: {"response":{"output":[{"type":"message"}]},"type":"response.completed","image":"AAAA"#
+            ),
+            "response.completed"
+        );
     }
 
     #[test]
@@ -20298,6 +22513,291 @@ data: {"type":"response.output_item.done","item":{"type":"function_call","name":
             "failure reason must not leak upstream payload: {}",
             reason
         );
+    }
+
+    fn parse_sse_events(raw: &[u8]) -> Vec<(Option<String>, Value)> {
+        let text = String::from_utf8_lossy(raw);
+        let mut events = Vec::new();
+        for block in text.split("\n\n") {
+            let trimmed = block.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let event_name = trimmed
+                .lines()
+                .find_map(|line| line.strip_prefix("event:"))
+                .map(|s| s.trim().to_string());
+            let Some(data) = extract_sse_data(trimmed) else {
+                continue;
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(&data) {
+                events.push((event_name, value));
+            }
+        }
+        events
+    }
+
+    #[test]
+    fn responses_sse_converts_split_think_tag_message_before_tool_call_to_reasoning() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>step 1 \"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"step 2</thi\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"nk>\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>step 1 step 2</think>\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.function_call_arguments.delta\n",
+            "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":1,\"delta\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_1\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>step 1 step 2</think>\",\"annotations\":[]}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            !out_str.contains("<think>") && !out_str.contains("</think>"),
+            "output must not leak <think> tags: {out_str}"
+        );
+        let events = parse_sse_events(&out);
+        let reasoning_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")
+            })
+            .expect("must emit reasoning output_item.done");
+        assert_eq!(reasoning_done.1["output_index"], 0);
+        assert_eq!(
+            reasoning_done.1.pointer("/item/summary/0/text").and_then(Value::as_str),
+            Some("step 1 step 2")
+        );
+        assert!(
+            !events.iter().any(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            }),
+            "pure <think> message must not emit an empty assistant message item"
+        );
+        let fc_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
+            })
+            .expect("must preserve function_call item");
+        assert_eq!(fc_done.1["output_index"], 1);
+        assert_eq!(fc_done.1.pointer("/item/call_id").and_then(Value::as_str), Some("call_1"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 2);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[0].pointer("/summary/0/text").and_then(Value::as_str), Some("step 1 step 2"));
+        assert_eq!(output_items[1]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_handles_multiple_think_blocks_and_visible_text_with_index_shift() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.content_part.added\n",
+            "data: {\"type\":\"response.content_part.added\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"<think>first</think>\\n<th\"}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"delta\":\"ink>second</think>\\nVisible reply\"}\n\n",
+            "event: response.output_text.done\n",
+            "data: {\"type\":\"response.output_text.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\"}\n\n",
+            "event: response.content_part.done\n",
+            "data: {\"type\":\"response.content_part.done\",\"item_id\":\"msg_2\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"in_progress\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"\"}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_2\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>first</think>\\n<think>second</think>\\nVisible reply\",\"annotations\":[]}]},{\"id\":\"fc_2\",\"type\":\"function_call\",\"status\":\"completed\",\"call_id\":\"call_2\",\"name\":\"shell\",\"arguments\":\"{}\"}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 4, "expected 2 reasoning + 1 message + 1 function_call");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("first"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[1].pointer("/item/summary/0/text").and_then(Value::as_str), Some("second"));
+        assert_eq!(done_items[2]["output_index"], 2);
+        assert_eq!(done_items[2].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[2].pointer("/item/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(done_items[2].pointer("/item/phase").and_then(Value::as_str), Some("commentary"));
+        assert_eq!(done_items[3]["output_index"], 3);
+        assert_eq!(done_items[3].pointer("/item/type").and_then(Value::as_str), Some("function_call"));
+
+        let completed = events
+            .iter()
+            .find(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.completed"))
+            .expect("must emit response.completed");
+        let output_items = completed.1.pointer("/response/output").and_then(Value::as_array).unwrap();
+        assert_eq!(output_items.len(), 4);
+        assert_eq!(output_items[0]["type"], "reasoning");
+        assert_eq!(output_items[1]["type"], "reasoning");
+        assert_eq!(output_items[2]["type"], "message");
+        assert_eq!(output_items[2].pointer("/content/0/text").and_then(Value::as_str), Some("Visible reply"));
+        assert_eq!(output_items[3]["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_sse_preserves_literal_think_tags_in_prose_and_code_examples() {
+        let prose = "示例：在 XML 中写 `<think>demo</think>` 不会被误判。\n```xml\n<think>code</think>\n```";
+        let sse = format!(
+            concat!(
+                "event: response.created\n",
+                "data: {{\"type\":\"response.created\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"in_progress\",\"output\":[]}}}}\n\n",
+                "event: response.output_item.added\n",
+                "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}}}\n\n",
+                "event: response.content_part.added\n",
+                "data: {{\"type\":\"response.content_part.added\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"part\":{{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}}}\n\n",
+                "event: response.output_text.delta\n",
+                "data: {{\"type\":\"response.output_text.delta\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"delta\":{delta}}}\n\n",
+                "event: response.output_text.done\n",
+                "data: {{\"type\":\"response.output_text.done\",\"item_id\":\"msg_3\",\"output_index\":0,\"content_index\":0,\"text\":{delta}}}\n\n",
+                "event: response.output_item.done\n",
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}}}\n\n",
+                "event: response.completed\n",
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_ds_3\",\"status\":\"completed\",\"output\":[{{\"id\":\"msg_3\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":{delta},\"annotations\":[]}}]}}]}}}}\n\n"
+            ),
+            delta = serde_json::to_string(prose).unwrap(),
+        );
+        let mut t = ResponsesSseTransformer::default();
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        assert!(
+            !events.iter().any(|(_, v)| v.pointer("/item/type").and_then(Value::as_str) == Some("reasoning")),
+            "prose containing <think> must not be converted to reasoning"
+        );
+        let msg_done = events
+            .iter()
+            .find(|(_, v)| {
+                v.get("type").and_then(Value::as_str) == Some("response.output_item.done")
+                    && v.pointer("/item/type").and_then(Value::as_str) == Some("message")
+            })
+            .expect("must keep assistant message");
+        assert_eq!(msg_done.1.pointer("/item/content/0/text").and_then(Value::as_str), Some(prose));
+    }
+
+    #[test]
+    fn responses_sse_handles_message_done_without_deltas_and_empty_think_blocks() {
+        let sse = concat!(
+            "event: response.created\n",
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+            "event: response.output_item.added\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"in_progress\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ds_4\",\"status\":\"completed\",\"output\":[{\"id\":\"msg_4\",\"type\":\"message\",\"status\":\"completed\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"<think>  </think>\\n<think>real thought</think>\\nAnswer\",\"annotations\":[]}]}]}}\n\n"
+        );
+        let mut t = ResponsesSseTransformer::default().filling_message_phase(true);
+        let mut out = t.push_bytes(sse.as_bytes());
+        out.extend(t.flush_eof());
+        assert!(t.finish().is_none());
+
+        let events = parse_sse_events(&out);
+        let done_items: Vec<&Value> = events
+            .iter()
+            .filter(|(_, v)| v.get("type").and_then(Value::as_str) == Some("response.output_item.done"))
+            .map(|(_, v)| v)
+            .collect();
+        assert_eq!(done_items.len(), 2, "empty <think> must be dropped without empty reasoning item");
+        assert_eq!(done_items[0]["output_index"], 0);
+        assert_eq!(done_items[0].pointer("/item/type").and_then(Value::as_str), Some("reasoning"));
+        assert_eq!(done_items[0].pointer("/item/summary/0/text").and_then(Value::as_str), Some("real thought"));
+        assert_eq!(done_items[1]["output_index"], 1);
+        assert_eq!(done_items[1].pointer("/item/type").and_then(Value::as_str), Some("message"));
+        assert_eq!(done_items[1].pointer("/item/content/0/text").and_then(Value::as_str), Some("Answer"));
+        assert_eq!(done_items[1].pointer("/item/phase").and_then(Value::as_str), Some("final_answer"));
+    }
+
+    #[test]
+    fn responses_json_normalizes_leading_think_blocks_and_preserves_prose() {
+        let raw = serde_json::to_vec(&json!({
+            "id": "resp_json_1",
+            "status": "completed",
+            "output": [
+                {
+                    "id": "msg_think_only",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "<think>draft 1</think>", "annotations": [] }]
+                },
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "call_id": "call_1",
+                    "name": "shell",
+                    "arguments": "{}"
+                },
+                {
+                    "id": "msg_prose",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{ "type": "output_text", "text": "Use `<think>x</think>` in examples.", "annotations": [] }]
+                }
+            ]
+        }))
+        .unwrap();
+        let normalized = inline_reasoning::normalize_bytes(raw);
+        let parsed: Value = serde_json::from_slice(&normalized).unwrap();
+        let output = parsed["output"].as_array().unwrap();
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0]["type"], "reasoning");
+        assert_eq!(output[0]["summary"][0]["text"], "draft 1");
+        assert_eq!(output[1]["type"], "function_call");
+        assert_eq!(output[2]["type"], "message");
+        assert_eq!(output[2]["content"][0]["text"], "Use `<think>x</think>` in examples.");
     }
 }
 
@@ -20555,6 +23055,79 @@ mod parallel_tool_call_pairing_tests {
         assert_eq!(
             body["messages"][0]["content"][1]["image_url"]["detail"],
             "high"
+        );
+    }
+
+    /// #3878：Responses 转 Chat Completions 时，若 `image_url` 对象携带 Chat 协议不认的
+    /// `detail: "original"`，应规范化为 `"high"`，不能原样透传给严格校验的 Chat/SGLang 上游。
+    #[test]
+    fn chat_conversion_normalizes_image_url_object_detail_original() {
+        let part = json!({
+            "type": "image_url",
+            "image_url": {
+                "url": "data:image/png;base64,iVBORw0KGgo=",
+                "detail": "original"
+            }
+        });
+        let converted = image_part_to_chat(&part).expect("应转换为 Chat image_url");
+        assert_eq!(converted["image_url"]["detail"], "high", "{converted}");
+
+        // 合法的 Chat detail 值保持不变。
+        for valid in ["auto", "low", "high"] {
+            let part = json!({
+                "type": "image_url",
+                "image_url": { "url": "data:image/png;base64,AA==", "detail": valid }
+            });
+            let converted = image_part_to_chat(&part).unwrap();
+            assert_eq!(converted["image_url"]["detail"], valid);
+        }
+    }
+
+    /// #3878：按模型覆盖协议为 Responses（供应商默认协议为 ChatCompletions）且开启
+    /// `strip_responses_image_detail` 时，实际走 Responses 的模型同样应剥离 `input_image.detail`。
+    #[tokio::test]
+    async fn responses_strips_per_model_responses_image_detail() {
+        let mut model_protocols = std::collections::BTreeMap::new();
+        model_protocols.insert(
+            "deepseek/deepseek-v4.1-flash-eco".to_string(),
+            RelayProtocol::Responses,
+        );
+        let relay = crate::settings::RelayProfile {
+            protocol: RelayProtocol::ChatCompletions,
+            relay_mode: crate::settings::RelayMode::PureApi,
+            base_url: "https://apis.opengateway.ai/v1".into(),
+            api_key: "sk-test".into(),
+            strip_responses_image_detail: true,
+            model_protocols,
+            ..Default::default()
+        };
+        let body = json!({
+            "model": "deepseek/deepseek-v4.1-flash-eco",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "describe"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AA==", "detail": "original"}
+                ]
+            }]
+        });
+        let (_, out, wire_api, _) = upstream_request_parts(
+            &relay,
+            body,
+            "/v1/responses",
+            None,
+            false,
+            None,
+            ProxySessionHeaders::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(wire_api, UpstreamWireApi::Responses);
+        assert!(
+            out["input"][0]["content"][1].get("detail").is_none(),
+            "按模型覆盖为 Responses 时也应剥离 detail: {out}"
         );
     }
 
@@ -20891,5 +23464,709 @@ mod callless_function_output_tests {
             err.downcast_ref::<UnsupportedEncryptedAgentContent>().is_some(),
             "应返回 UnsupportedEncryptedAgentContent，实际：{err}"
         );
+    }
+}
+
+/// #3879 上游 413 自动缩小重发、413 结构化错误；#3362 可失败序列化、零拷贝读体、Chat SSE 缓冲上限。
+#[cfg(test)]
+mod payload_too_large_tests {
+    use super::*;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const OPENRESTY_413: &str = "<html>\r\n<head><title>413 Request Entity Too Large</title></head>\r\n<body>\r\n<center><h1>413 Request Entity Too Large</h1></center>\r\n<hr><center>openresty</center>\r\n</body>\r\n</html>\r\n";
+
+    type Seen = Arc<std::sync::Mutex<Vec<(bool, Value)>>>;
+
+    fn http_response(status: &str, content_type: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn html_413() -> String {
+        http_response("413 Request Entity Too Large", "text/html", OPENRESTY_413)
+    }
+
+    fn ok_json() -> String {
+        http_response(
+            "200 OK",
+            "application/json",
+            r#"{"id":"resp_413","object":"response","status":"completed","output":[]}"#,
+        )
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+        let len = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map(|value| value.trim().parse::<usize>().unwrap())
+            .unwrap_or(0);
+        let mut body = vec![0; len];
+        socket.read_exact(&mut body).await.unwrap();
+        (head, body)
+    }
+
+    /// 按顺序回放响应（用完后重复最后一个），记下每次收到的（是否 zstd, 解压后的 JSON）。
+    /// 一直接受连接，方便断言「没有多发」。
+    fn serve(listener: tokio::net::TcpListener, responses: Vec<String>) -> (Seen, tokio::task::JoinHandle<()>) {
+        let seen: Seen = Arc::default();
+        let record = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut index = 0;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let (head, body) = read_request(&mut socket).await;
+                let zstd = head.contains("content-encoding: zstd");
+                let raw = if zstd {
+                    zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+                } else {
+                    body
+                };
+                record.lock().unwrap().push((zstd, serde_json::from_slice(&raw).unwrap()));
+                let response = responses.get(index).or(responses.last()).unwrap().clone();
+                index += 1;
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+        (seen, task)
+    }
+
+    fn relay_at(id: &str, addr: std::net::SocketAddr, zstd: bool) -> crate::settings::RelayProfile {
+        crate::settings::RelayProfile {
+            id: id.to_string(),
+            name: id.to_string(),
+            relay_mode: crate::settings::RelayMode::PureApi,
+            protocol: RelayProtocol::Responses,
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-test".to_string(),
+            zstd_request_compression: zstd,
+            ..Default::default()
+        }
+    }
+
+    /// 确定性的噪点 PNG：PNG 压不动噪点，转 JPEG 后明显变小。
+    fn noise_png_data_url(size: u32) -> String {
+        let mut state = 0x2545_F491_u32;
+        let image = image::RgbImage::from_fn(size, size, |_, _| {
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state & 0xff) as u8
+            };
+            image::Rgb([next(), next(), next()])
+        });
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+        )
+    }
+
+    fn image_body(url: &str) -> Value {
+        json!({
+            "model": "gpt-5",
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "看图"},
+                    {"type": "input_image", "image_url": url}
+                ]
+            }]
+        })
+    }
+
+    async fn first_send(relay: &crate::settings::RelayProfile, endpoint: &str, body: &Value) -> reqwest::Response {
+        let response = send_responses_upstream_request(
+            relay, endpoint, body, UpstreamWireApi::Responses, false,
+            None, None, ProxySessionHeaders::default(), None, Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status().as_u16(), 413);
+        response
+    }
+
+    async fn recover(
+        relay: &crate::settings::RelayProfile,
+        endpoint: &str,
+        body: &Value,
+        original: reqwest::Response,
+    ) -> PayloadTooLargeRecovery {
+        recover_payload_too_large(
+            relay, endpoint, body, UpstreamWireApi::Responses, false,
+            None, None, ProxySessionHeaders::default(), Some(Duration::from_secs(5)), original,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn html_413_zstd_probe_succeeds_with_two_requests() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, server) = serve(listener, vec![html_413(), ok_json()]);
+        let relay = relay_at(&format!("p413-zstd-ok-{}", addr.port()), addr, false);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let body = json!({"model": "gpt-5", "input": "x".repeat(4096)});
+
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.response.status().as_u16(), 200);
+        assert_eq!(recovery.action, "zstd_retry");
+        assert_eq!(recovery.extra_sends, 1);
+        assert!(recovery.zstd);
+        assert!(recovery.shrunk_body.is_none());
+        assert_eq!(recovery.raw_bytes, serde_json::to_vec(&body).unwrap().len() as u64);
+        assert!(recovery.sent_bytes.unwrap() < recovery.raw_bytes);
+
+        let seen = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen.len(), 2);
+        assert!(!seen[0].0);
+        assert!(seen[1].0, "第二次必须带 Content-Encoding: zstd");
+        assert_eq!(seen[1].1, body, "解压后与原请求体逐字段一致");
+    }
+
+    #[tokio::test]
+    async fn zstd_415_then_uncompressed_image_shrink_retry() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unsupported = http_response("415 Unsupported Media Type", "text/plain", "unsupported");
+        let (seen, server) = serve(listener, vec![html_413(), unsupported, ok_json()]);
+        let relay = relay_at(&format!("p413-zstd-415-{}", addr.port()), addr, false);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let url = noise_png_data_url(192);
+        let body = image_body(&url);
+
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.response.status().as_u16(), 200);
+        assert_eq!(recovery.action, "image_shrink_retry_after_zstd_rejected");
+        assert_eq!(recovery.extra_sends, 2);
+        assert_eq!(recovery.images.inline_image_count, 1);
+        assert_eq!(recovery.images_shrunk, 1);
+        assert!(!recovery.zstd);
+        assert!(zstd_recently_unsupported(&relay.id), "415 后记住不支持 Zstd");
+        let shrunk = recovery.shrunk_body.expect("调用方要换成压小后的请求体");
+
+        let seen = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen.len(), 3, "最初 413 + Zstd 探测 + 未压缩重发，不能再多");
+        assert!(seen[1].0);
+        assert!(!seen[2].0);
+        assert_eq!(seen[2].1, shrunk);
+        let sent_url = seen[2].1["input"][0]["content"][1]["image_url"].as_str().unwrap();
+        assert!(sent_url.starts_with("data:image/jpeg;base64,"));
+        assert!(sent_url.len() < url.len());
+        // 非图片字段原样不动。
+        assert_eq!(seen[2].1["input"][0]["content"][0], body["input"][0]["content"][0]);
+        assert_eq!(seen[2].1["model"], "gpt-5");
+    }
+
+    #[tokio::test]
+    async fn go_style_400_without_images_returns_original_413() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let go_400 = http_response(
+            "400 Bad Request",
+            "application/json",
+            r#"{"error":{"message":"invalid character '(' looking for beginning of value","type":"invalid_request_error"}}"#,
+        );
+        let (seen, server) = serve(listener, vec![html_413(), go_400, ok_json()]);
+        let relay = relay_at(&format!("p413-go400-{}", addr.port()), addr, false);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let body = json!({"model": "gpt-5", "input": "plain text only"});
+
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.action, "zstd_rejected_original_413");
+        assert_eq!(recovery.extra_sends, 1);
+        assert_eq!(recovery.response.status().as_u16(), 413, "不能把清楚的 413 换成 400");
+        assert_eq!(recovery.response.text().await.unwrap(), OPENRESTY_413);
+        assert!(zstd_recently_unsupported(&relay.id));
+
+        let seen = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn persistent_413_stops_after_three_requests_without_auto_retry_loop() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unsupported = http_response("415 Unsupported Media Type", "text/plain", "unsupported");
+        let (seen, server) = serve(listener, vec![html_413(), unsupported, html_413()]);
+        let relay = relay_at(&format!("p413-exhausted-{}", addr.port()), addr, false);
+        let settings = crate::settings::BackendSettings {
+            protocol_proxy_auto_retry: true,
+            protocol_proxy_auto_retry_max_attempts: 3,
+            protocol_proxy_auto_retry_interval_seconds: 0,
+            protocol_proxy_auto_retry_status_codes: vec![413],
+            ..Default::default()
+        };
+        let body = image_body(&noise_png_data_url(160)).to_string();
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            open_responses_proxy_request_for_relay(
+                &body,
+                settings,
+                ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None },
+                None,
+                "/responses",
+                ProxySessionHeaders::default(),
+                None,
+            ),
+        )
+        .await
+        .expect("413 自救不能打转")
+        .unwrap();
+        assert_eq!(response.status_code, 413);
+        let trace = response.request_trace.clone().unwrap();
+        assert!(trace.retry_reasons.iter().any(|reason| reason == PAYLOAD_TOO_LARGE_SHRINK_REASON));
+        assert!(trace.attempt_details.iter().any(|detail| {
+            detail.code.as_deref() == Some("413")
+                && detail.message.as_deref().is_some_and(|message| message.starts_with(PAYLOAD_TOO_LARGE_SHRINK_REASON))
+        }));
+        assert_eq!(trace.payload_shrunk, Some(true));
+        assert_eq!(trace.inline_image_count, Some(1));
+        assert!(trace.request_body_bytes.is_some_and(|bytes| bytes > 0));
+        // 「请求避震」配了 413 也不再原样重发（payload_shrink_exhausted）。
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(count, 3);
+    }
+
+    #[tokio::test]
+    async fn user_enabled_zstd_only_retries_when_images_shrink() {
+        // 开了 Zstd 且有图：不再探测 Zstd，只用压小的图（照旧带 Zstd）重发一次。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, server) = serve(listener, vec![html_413(), ok_json()]);
+        let relay = relay_at(&format!("p413-user-zstd-{}", addr.port()), addr, true);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let body = image_body(&noise_png_data_url(160));
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.action, "image_shrink_retry");
+        assert_eq!(recovery.extra_sends, 1);
+        assert_eq!(recovery.response.status().as_u16(), 200);
+        assert!(recovery.zstd);
+        let seen_now = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen_now.len(), 2);
+        assert!(seen_now[0].0 && seen_now[1].0);
+
+        // 开了 Zstd 但没有图：没有更小的东西可发，原 413 交回，不多发。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, server) = serve(listener, vec![html_413(), ok_json()]);
+        let relay = relay_at(&format!("p413-user-zstd-plain-{}", addr.port()), addr, true);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let body = json!({"model": "gpt-5", "input": "plain"});
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.action, "no_shrink_possible");
+        assert_eq!(recovery.extra_sends, 0);
+        assert_eq!(recovery.response.status().as_u16(), 413);
+        assert_eq!(recovery.response.text().await.unwrap(), OPENRESTY_413);
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(count, 1);
+    }
+
+    #[tokio::test]
+    async fn user_enabled_zstd_image_shrink_falls_back_uncompressed_and_never_leaks_415_or_400() {
+        // 开了 Zstd + 有图 413 -> 缩图带 Zstd 过网关后被后端回 415 -> 记住不支持 Zstd，未压缩再试一次成功。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let unsupported = http_response("415 Unsupported Media Type", "text/plain", "unsupported");
+        let (seen, server) = serve(listener, vec![html_413(), unsupported, ok_json()]);
+        let relay = relay_at(&format!("p413-user-zstd-415-{}", addr.port()), addr, true);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let body = image_body(&noise_png_data_url(160));
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.response.status().as_u16(), 200);
+        assert_eq!(recovery.action, "image_shrink_retry_after_zstd_rejected");
+        assert_eq!(recovery.extra_sends, 2);
+        assert!(!recovery.zstd);
+        assert!(recovery.shrunk_body.is_some());
+        assert!(zstd_recently_unsupported(&relay.id));
+        let seen_now = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen_now.len(), 3);
+        assert!(seen_now[0].0 && seen_now[1].0 && !seen_now[2].0);
+
+        // 缩图带 Zstd 被后端以 400 拒收，随后未压缩重发也失败（对端断连）：必须交回原 413，绝不泄漏 400。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let py_400 = http_response(
+            "400 Bad Request",
+            "application/json",
+            r#"{"detail":"'utf-8' codec can't decode byte 0xb5 in position 1"}"#,
+        );
+        let (seen, server) = serve(listener, vec![html_413(), py_400, "INVALID_HTTP\r\n\r\n".to_string()]);
+        let relay = relay_at(&format!("p413-user-zstd-400-eof-{}", addr.port()), addr, true);
+        let endpoint = format!("http://{addr}/v1/responses");
+        let original = first_send(&relay, &endpoint, &body).await;
+        let recovery = recover(&relay, &endpoint, &body, original).await;
+        assert_eq!(recovery.action, "image_shrink_send_failed");
+        assert_eq!(recovery.extra_sends, 2);
+        assert!(recovery.shrunk_body.is_none());
+        assert!(zstd_recently_unsupported(&relay.id));
+        assert_eq!(recovery.response.status().as_u16(), 413, "绝不能把 400/415 盖在原 413 上");
+        assert_eq!(recovery.response.text().await.unwrap(), OPENRESTY_413);
+        let seen_now = seen.lock().unwrap().clone();
+        server.abort();
+        assert_eq!(seen_now.len(), 3);
+        assert!(seen_now[0].0 && seen_now[1].0 && !seen_now[2].0);
+    }
+
+    #[tokio::test]
+    async fn no_shrink_possible_leaves_payload_shrunk_none_and_gateway_413_skips_auto_retry() {
+        // 开了 Zstd 但无图可缩（extra_sends == 0）：trace.payload_shrunk 必须保持 None，不能误记 Some(false)。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, server) = serve(listener, vec![html_413()]);
+        let relay = relay_at(&format!("p413-no-shrink-{}", addr.port()), addr, true);
+        let body = json!({"model": "gpt-5", "input": "plain"}).to_string();
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            open_responses_proxy_request_for_relay(
+                &body,
+                crate::settings::BackendSettings::default(),
+                ForcedRelay { relay, upstream_model: None, auto_retry: false, gateway_retry: None },
+                None,
+                "/responses",
+                ProxySessionHeaders::default(),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status_code, 413);
+        let trace = response.request_trace.unwrap();
+        assert_eq!(trace.payload_shrunk, None);
+        assert!(trace.retry_reasons.is_empty());
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(count, 1);
+
+        // 本机网关第一跳收到 413（即便开启了含 413 的请求避震）：不触发通用退避重发。
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (seen, server) = serve(listener, vec![html_413()]);
+        let relay = relay_at(crate::gateway::apply::CODEX_GATEWAY_RELAY_ID, addr, false);
+        let settings = crate::settings::BackendSettings {
+            protocol_proxy_auto_retry: true,
+            protocol_proxy_auto_retry_max_attempts: 3,
+            protocol_proxy_auto_retry_interval_seconds: 0,
+            protocol_proxy_auto_retry_status_codes: vec![413],
+            ..Default::default()
+        };
+        let response = tokio::time::timeout(
+            Duration::from_secs(20),
+            open_responses_proxy_request_for_relay(
+                &body,
+                settings,
+                ForcedRelay { relay, upstream_model: None, auto_retry: true, gateway_retry: None },
+                None,
+                "/responses",
+                ProxySessionHeaders::default(),
+                None,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(response.status_code, 413);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let count = seen.lock().unwrap().len();
+        server.abort();
+        assert_eq!(count, 1, "网关第一跳 413 不能再触发通用自动重试");
+    }
+
+    #[test]
+    fn payload_shrink_only_for_third_party_relays() {
+        let relay = crate::settings::RelayProfile {
+            id: "third-party".to_string(),
+            ..Default::default()
+        };
+        assert!(payload_shrink_eligible(&relay, "https://relay.example/v1/responses", false));
+        // 官方登录成员 / 官方端点不做。
+        assert!(!payload_shrink_eligible(&relay, "https://relay.example/v1/responses", true));
+        let official = responses_url(crate::official_login::OFFICIAL_LOGIN_BASE_URL);
+        assert!(!payload_shrink_eligible(&relay, &official, false));
+        // 本机网关这一跳 / 本机协议代理不做。
+        let gateway = crate::settings::RelayProfile {
+            id: crate::gateway::apply::CODEX_GATEWAY_RELAY_ID.to_string(),
+            ..Default::default()
+        };
+        assert!(!payload_shrink_eligible(&gateway, "http://127.0.0.1:9/v1/responses", false));
+        let local = format!("http://127.0.0.1:{}/v1/responses", protocol_proxy_port());
+        assert!(!payload_shrink_eligible(&relay, &local, false));
+    }
+
+    #[test]
+    fn inline_image_inspection_and_shrink_only_touch_image_strings() {
+        let url = noise_png_data_url(128);
+        let mut body = json!({
+            "model": "gpt-5",
+            "note": "data:image/png;base64 不是整串图片",
+            "input": [{"type": "input_image", "image_url": url}],
+            "tiny": "data:image/png;base64,AAAA"
+        });
+        let stats = inspect_inline_images(&body);
+        assert_eq!(stats.inline_image_count, 2);
+        assert_eq!(stats.inline_image_bytes, (url.len() + "data:image/png;base64,AAAA".len()) as u64);
+        let before = body.clone();
+        let (replaced, saved) = shrink_for_payload_limit(&mut body);
+        assert_eq!(replaced, 1);
+        assert!(saved > 0);
+        assert!(body["input"][0]["image_url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(body["note"], before["note"]);
+        assert_eq!(body["tiny"], before["tiny"]);
+        // 确定性：同一输入两次结果逐字节一致。
+        let mut again = before.clone();
+        shrink_for_payload_limit(&mut again);
+        assert_eq!(again, body);
+    }
+
+    #[test]
+    fn zstd_probe_rejection_matcher_covers_go_style_errors() {
+        assert!(upstream_rejects_zstd_probe(415, b""));
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            br#"{"error":{"message":"invalid character '(' looking for beginning of value"}}"#
+        ));
+        assert!(upstream_rejects_zstd_probe(400, b"invalid character '\\x28' looking for beginning of value"));
+        assert!(upstream_rejects_zstd_probe(400, br#"{"error":{"code":"invalid_json"}}"#));
+        // Python / FastAPI / LiteLLM
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            br#"{"detail":"'utf-8' codec can't decode byte 0xb5 in position 1"}"#
+        ));
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            br#"{"detail":[{"type":"json_invalid","msg":"JSON decode error"}]}"#
+        ));
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            b"Expecting value: line 1 column 1 (char 0)"
+        ));
+        // Rust / serde_json
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            b"Failed to parse the request body as JSON: expected value at line 1 column 1"
+        ));
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            b"invalid utf-8 sequence of 1 bytes from index 0"
+        ));
+        // Node
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            b"SyntaxError: Unexpected token ( in JSON at position 0"
+        ));
+        assert!(upstream_rejects_zstd_probe(
+            400,
+            br#"{"error":{"message":"\"(\x28\" is not valid JSON"}}"#
+        ));
+        assert!(!upstream_rejects_zstd_probe(400, br#"{"error":{"code":"invalid_model","message":"unknown model"}}"#));
+        assert!(!upstream_rejects_zstd_probe(413, b"invalid character"));
+    }
+
+    #[test]
+    fn upstream_error_parts_summarizes_only_413_html() {
+        let (message, error_type, code, _) =
+            upstream_error_parts(413, "text/html", OPENRESTY_413.as_bytes());
+        assert_eq!(message, "413 Request Entity Too Large (openresty)");
+        assert_eq!(error_type, None);
+        assert_eq!(code.as_deref(), Some("413"));
+        // 没有 Content-Type 但正文是 HTML 也认。
+        let doctype = "<!DOCTYPE html><html><head><title>413 Payload Too Large</title></head><body></body></html>";
+        assert_eq!(upstream_error_parts(413, "", doctype.as_bytes()).0, "413 Payload Too Large");
+        // 502 的 HTML 原样保留（tests/all/protocol_proxy.rs 的回归断言）。
+        let (message, _, code, _) = upstream_error_parts(502, "text/html", b"<html>bad gateway</html>");
+        assert_eq!(message, "<html>bad gateway</html>");
+        assert_eq!(code.as_deref(), Some("502"));
+        // 413 的 JSON 错误不受影响。
+        let (message, _, code, _) = upstream_error_parts(
+            413,
+            "application/json",
+            br#"{"error":{"message":"too big","type":"request_too_large"}}"#,
+        );
+        assert_eq!(message, "too big");
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn annotate_payload_too_large_adds_size_and_next_steps_without_touching_code() {
+        let mut error = responses_error_from_upstream(413, "text/html", OPENRESTY_413.as_bytes());
+        let trace = crate::request_log::RequestTrace {
+            request_body_bytes: Some(12 * 1024 * 1024 + 300 * 1024),
+            inline_image_count: Some(3),
+            inline_image_bytes: Some(9 * 1024 * 1024),
+            payload_shrunk: Some(true),
+            ..Default::default()
+        };
+        annotate_payload_too_large(&mut error, &trace);
+        let message = error["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with("413 Request Entity Too Large (openresty)"), "{message}");
+        assert!(message.contains("约 12.3 MiB"), "{message}");
+        assert!(message.contains("内联图片 3 张"), "{message}");
+        assert!(message.contains("约 9.0 MiB"), "{message}");
+        assert!(message.contains("已自动压缩图片"), "{message}");
+        assert!(message.contains("高级兼容选项"), "{message}");
+        assert!(message.contains("/compact"), "{message}");
+        assert!(message.contains("client_max_body_size"), "{message}");
+        assert_eq!(error["error"]["code"], "413");
+        assert_eq!(error["error"]["type"], "upstream_error");
+        assert_ne!(error["error"]["code"], "context_length_exceeded");
+        // 重复调用不叠加。
+        let once = error.clone();
+        annotate_payload_too_large(&mut error, &trace);
+        assert_eq!(error, once);
+        // 常见 JSON 413 没有 code 字段（type 为 invalid_request_error / upstream_error / api_error / 缺失）也要补说明。
+        let no_shrink_trace = crate::request_log::RequestTrace {
+            request_body_bytes: Some(5 * 1024 * 1024),
+            payload_shrunk: None,
+            ..Default::default()
+        };
+        let mut generic = json!({"error":{"message":"Request body too large","type":"invalid_request_error"}});
+        annotate_payload_too_large(&mut generic, &no_shrink_trace);
+        let generic_msg = generic["error"]["message"].as_str().unwrap();
+        assert!(generic_msg.starts_with("Request body too large"), "{generic_msg}");
+        assert!(generic_msg.contains("约 5.0 MiB"), "{generic_msg}");
+        assert!(generic_msg.contains("client_max_body_size"), "{generic_msg}");
+        assert!(!generic_msg.contains("已自动尝试缩小请求体重发"), "payload_shrunk 为 None 时不能误报已重发: {generic_msg}");
+        assert_eq!(generic["error"]["type"], "invalid_request_error");
+        assert!(generic["error"].get("code").is_none());
+        for error_type in [Some("upstream_error"), Some("api_error"), None] {
+            let mut candidate = match error_type {
+                Some(kind) => json!({"error":{"message":"too big","type":kind}}),
+                None => json!({"error":{"message":"too big"}}),
+            };
+            annotate_payload_too_large(&mut candidate, &no_shrink_trace);
+            assert!(candidate["error"]["message"].as_str().unwrap().contains("client_max_body_size"));
+        }
+        // 明确带非 413 code 的错误跳过。
+        for other_body in [
+            json!({"error":{"message":"bad","code":"bad_model","type":"upstream_error"}}),
+            json!({"error":{"message":"boom","code":"500","type":"upstream_error"}}),
+            json!({"error":{"message":"slow down","code":"rate_limit_exceeded","type":"invalid_request_error"}}),
+            json!({"error":{"message":"too long","code":"context_length_exceeded","type":"invalid_request_error"}}),
+        ] {
+            let mut other = other_body.clone();
+            annotate_payload_too_large(&mut other, &trace);
+            assert_eq!(other, other_body);
+        }
+    }
+
+    #[test]
+    fn fallible_json_serialization_reports_memory_pressure_instead_of_aborting() {
+        let value = json!({"model": "gpt-5", "input": "x".repeat(1024)});
+        let bytes = serialize_json_fallible(&value, 0).unwrap();
+        assert_eq!(bytes, serde_json::to_vec(&value).unwrap());
+        assert!(bytes.capacity() <= bytes.len() + 16, "精确预留后不保留翻倍容量");
+        // 注入长度上限模拟申请失败：返回错误而不是 abort。
+        let error = serialize_json_fallible_with_limit(&value, 0, 64).unwrap_err();
+        assert!(error.written_bytes <= 64);
+        // 真实的申请失败：预留 usize::MAX 必然失败（CapacityOverflow），同样只返回错误。
+        assert!(serialize_json_fallible(&value, usize::MAX).is_err());
+        // 映射成 503 local_memory_pressure。
+        let response = local_memory_pressure_response(&error).unwrap();
+        assert_eq!(response.status_code, 503);
+        let body: Value = serde_json::from_slice(response.buffered_body.as_deref().unwrap()).unwrap();
+        assert_eq!(body["error"]["code"], LOCAL_MEMORY_PRESSURE_CODE);
+        // 带 context 包装的 anyhow 错误也认得出来。
+        let wrapped = anyhow::Error::new(error).context("供应商「x」请求上游失败");
+        assert_eq!(local_memory_pressure_of(&wrapped), Some(error));
+    }
+
+    #[tokio::test]
+    async fn read_body_moves_buffered_body_without_cloning() {
+        let body = vec![b'a'; 4096];
+        let pointer = body.as_ptr();
+        let mut response = UpstreamProxyResponse {
+            web_search_context: None,
+            status_code: 200,
+            content_type: "application/json".to_string(),
+            is_stream: false,
+            wire_api: UpstreamWireApi::Responses,
+            upstream_reasoning_included: false,
+            compaction: false,
+            native_compaction_passthrough: false,
+            buffered_body: Some(body),
+            stream_prefix: Vec::new(),
+            request_trace: None,
+            exec_adapted: false,
+            exec_outcome: None,
+            websocket: None,
+            response: None,
+        };
+        let read = response.read_body().await.unwrap();
+        assert_eq!(read.as_ptr(), pointer, "必须移交原缓冲，不能 clone");
+        assert!(response.buffered_body.is_none());
+    }
+
+    #[test]
+    fn chat_sse_converter_caps_unterminated_event_buffer() {
+        let mut converter = ChatSseToResponsesConverter::default();
+        let mut event = b"data: {\"choices\":[{\"delta\":{\"content\":\"".to_vec();
+        event.extend(std::iter::repeat_n(b'A', CHAT_SSE_MAX_BUFFER_BYTES + 16));
+        let output = String::from_utf8(converter.push_bytes(&event)).unwrap();
+        assert!(converter.has_failed());
+        assert!(output.contains("response.failed"), "{output}");
+        assert!(output.contains(CHAT_SSE_EVENT_TOO_LARGE_CODE), "{output}");
+        assert!(converter.buffer.is_empty(), "超限后释放缓冲");
+        assert_eq!(converter.buffer.capacity(), 0);
+        // 失败后不再缓冲新字节。
+        assert!(converter.push_bytes(b"more").is_empty());
+        assert!(converter.buffer.is_empty());
+        assert_eq!(converter.buffer.capacity(), 0);
+    }
+
+    #[test]
+    fn chat_sse_converter_discards_buffer_and_trailing_bytes_after_done() {
+        let done_stream = b"data: {\"id\":\"chatcmpl-1\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\ndata: [DONE]\n\n";
+        let mut clean = ChatSseToResponsesConverter::default();
+        assert!(!clean.push_bytes(done_stream).is_empty());
+        assert!(clean.saw_done());
+        assert!(clean.buffer.is_empty());
+        assert_eq!(clean.buffer.capacity(), 0);
+        assert!(clean.push_bytes(b"  \r\n").is_empty());
+        assert!(clean.final_response_usage().is_some());
+
+        // [DONE] 后出现非空白尾部（无论同块还是后续大块）：立即释放缓冲且拒绝回执。
+        let mut dirty = ChatSseToResponsesConverter::default();
+        dirty.push_bytes(done_stream);
+        let huge_tail = vec![b'Z'; CHAT_SSE_MAX_BUFFER_BYTES + 128];
+        assert!(dirty.push_bytes(&huge_tail).is_empty());
+        assert!(dirty.buffer.is_empty());
+        assert_eq!(dirty.buffer.capacity(), 0);
+        assert!(dirty.final_response_usage().is_none());
+
+        let mut same_chunk_dirty = ChatSseToResponsesConverter::default();
+        let mut combined = done_stream.to_vec();
+        combined.extend_from_slice(b"data: {\"error\":{\"message\":\"late\"}}\n\n");
+        same_chunk_dirty.push_bytes(&combined);
+        assert!(same_chunk_dirty.buffer.is_empty());
+        assert_eq!(same_chunk_dirty.buffer.capacity(), 0);
+        assert!(same_chunk_dirty.final_response_usage().is_none());
     }
 }

@@ -162,7 +162,7 @@ test("配对前切换权限只更新当前行和说明，不重建页面或改�
   }
   const buttons = ["view", "message", "full"].map(role => new RoleButton(role));
   const row = { querySelectorAll: () => buttons, querySelector: () => hint };
-  const { click, state } = new Function("Element", "codexPlusUiIsEnglish",
+  const { click, state } = new Function("Element", "codexPlusUiWantsTranslation",
     `${source}\nreturn { click: codexPlusRemoteHandleClick, state: codexPlusRemotePageState };`)(RoleButton, () => false);
   for (const button of buttons) {
     await click({ target: button });
@@ -319,4 +319,15 @@ test("机器人设置的渲染：没配置时只有「配置机器人」；配�
   assert.match(html, /打开远程控制后开始监听任务通知。/);
   assert.match(html, /role="alert">Codex\+\+ 管理器未运行/);
   assert.match(html, /data-codex-remote-action="robotReload">重试</);
+});
+
+test("OpenTunnel 单独确认、标明公开域名和身份保留，二维码按实际通道显示", async () => {
+  const page = await read("./RemoteControlPage.tsx");
+  assert.match(page, /value: "opentunnel", label: t\("OpenTunnel（实验性）"\)/);
+  assert.match(page, /公开的证书透明度日志.*配对设备.*保留本机身份/);
+  assert.match(page, /changeProvider = \(mode === "opentunnel"\) !== openTunnel/);
+  assert.match(page, /run\("enableTunnel", \{ mode: tunnel\?\.mode/);
+  assert.match(page, /link\.kind === "opentunnel" \? "OpenTunnel"/);
+  const web = await read("../../../crates/codex-plus-core/assets/remote-control/index.html");
+  assert.match(web, /opentunnel: "OpenTunnel".*\[me\.connection\]/);
 });

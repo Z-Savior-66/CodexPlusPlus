@@ -90,11 +90,15 @@ const catalogForbiddenDescriptions = new Set(
 );
 
 const fragmentFiles = (await readdir(fragmentDir, { withFileTypes: true }))
-  .filter((entry) => entry.isFile() && entry.name.endsWith(".js") && entry.name !== "01-i18n-en.generated.js")
+  // 两个生成词典都是纯词条字面量，不参与「分片里实际出现的文案」扫描，否则词典会自我引用导致漂移。
+  .filter((entry) => entry.isFile() && entry.name.endsWith(".js")
+    && entry.name !== "01-i18n-en.generated.js" && entry.name !== "01-i18n-tw.generated.js")
   .map((entry) => entry.name)
   .sort();
 
 const referenced = new Set();
+// 可选皮肤与注入页共用翻译机制。只收集词条，不把运行时代码打进默认分片。
+fragmentFiles.push("../dream-skin-runtime.js");
 for (const fileName of fragmentFiles) {
   const src = await readFile(path.join(fragmentDir, fileName), "utf8");
   collectReferencedZhTexts(src, fileName, referenced);

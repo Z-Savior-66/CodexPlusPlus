@@ -66,8 +66,26 @@ fn deepseek_input() -> ProviderInput {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
+    }
+}
+
+#[test]
+fn local_compaction_provider_option_is_opt_in_and_survives_older_editors() {
+    let fixture = fixture(57428);
+    let store = &fixture.ctx.gateway;
+    let mut input = deepseek_input();
+    input.name = "reuse".into();
+    input.protocol = RelayProtocol::Responses;
+    let (_, id) = create_provider(store, &input, "custom", None).unwrap();
+    let enabled = || store.load().unwrap().provider(&id).unwrap().relay.local_compaction_prompt_at_end;
+    assert!(!enabled());
+    for (value, expected) in [(Some(true), true), (None, true), (Some(false), false)] {
+        input.local_compaction_prompt_at_end = value;
+        update_provider(store, &id, &input).unwrap();
+        assert_eq!(enabled(), expected);
     }
 }
 
@@ -94,6 +112,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -293,6 +312,80 @@ fn claude_without_previous_provider_snapshots_live_config_and_restores_it() {
     let live = read_settings_json(ctx);
     assert_eq!(live["env"]["ANTHROPIC_BASE_URL"], "https://hand.test");
     assert_eq!(live["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-hand");
+}
+
+#[test]
+fn claude_picker_tracks_exposed_models_preserves_roles_and_restores_user_lineup() {
+    let fixture = fixture(57393);
+    let ctx = &fixture.ctx;
+    let original = json!({"replaceBuiltInOptions": true, "options": [{"model":"personal"}]});
+    std::fs::write(
+        ctx.claude.claude_home.join("settings.json"),
+        json!({"modelPicker": original, "env": {"ANTHROPIC_BASE_URL": "https://hand.test"}}).to_string(),
+    ).unwrap();
+    let selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert!(read_settings_json(ctx).get("modelPicker").is_none());
+
+    let (_, group) = save_group(&ctx.gateway, &GroupInput {
+        name: "Daily".into(),
+        members: vec![GroupMember { model: "deepseek-v4-flash".into(), weight: 1 }],
+        ..GroupInput::default()
+    }).unwrap();
+    let mut selected = selected;
+    selected.claude_model_picker = true;
+    let gateway = enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    let live = read_settings_json(ctx);
+    assert_eq!(live["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"], "deepseek-v4-flash");
+    assert_eq!(live["modelPicker"]["replaceBuiltInOptions"], false);
+    let options = live["modelPicker"]["options"].as_array().unwrap();
+    let scoped = gateway.for_agent(&ToolId::Claude);
+    assert_eq!(
+        options.iter().map(|entry| entry["model"].as_str().unwrap()).collect::<Vec<_>>(),
+        codex_plus_core::gateway::route::binding_exposed_models(&scoped, scoped.binding(&ToolId::Claude).unwrap())
+    );
+    assert!(options.contains(&json!({"model": format!("group/{group}"), "label": "Daily"})));
+    assert!(options.iter().any(|entry| entry["model"] == "deepseek-v4-flash"));
+    delete_group(&ctx.gateway, &group).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert!(!read_settings_json(ctx)["modelPicker"].to_string().contains("group/"));
+    selected.claude_model_picker = false;
+    enable_binding(ctx, &ToolId::Claude, selected).unwrap();
+    assert!(read_settings_json(ctx).get("modelPicker").is_none());
+    disable_binding(ctx, &settings(), &ToolId::Claude).unwrap();
+    assert_eq!(read_settings_json(ctx)["modelPicker"], original);
+}
+
+#[test]
+fn claude_auto_mode_classifier_is_pinned_and_fails_closed_when_missing() {
+    use codex_plus_core::gateway::route::resolve_plan;
+    let fixture = fixture(57394);
+    let ctx = &fixture.ctx;
+    let mut judge = deepseek_input();
+    judge.name = "Judge".into();
+    judge.model = "reviewer".into();
+    judge.model_list = "reviewer".into();
+    let (_, id) = create_provider(&ctx.gateway, &judge, "custom", None).unwrap();
+    let mut selected = binding();
+    enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    assert!(read_settings_json(ctx)["env"].get("CLAUDE_CODE_AUTO_MODE_MODEL").is_none());
+    selected.claude_auto_mode_model = format!("{id}/reviewer");
+    let gateway = enable_binding(ctx, &ToolId::Claude, selected.clone()).unwrap();
+    let live = read_settings_json(ctx);
+    let alias = live["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"].as_str().unwrap();
+    assert_eq!(live["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0");
+    assert_eq!(live["env"]["ANTHROPIC_MODEL"], "deepseek-v4-pro");
+    let plan = resolve_plan(&gateway, &ToolId::Claude, alias, None).unwrap();
+    assert_eq!(plan.candidates.len(), 1);
+    assert_eq!(plan.candidates[0].upstream_model, "reviewer");
+    assert_eq!(plan.candidates[0].relay.id, id);
+    assert!(plan.sticky_ttl.is_none());
+    let disabled = set_provider_enabled(&ctx.gateway, &id, false).unwrap();
+    assert!(resolve_plan(&disabled, &ToolId::Claude, alias, None).is_err());
+    selected.claude_auto_mode_model.clear();
+    let cleared = enable_binding(ctx, &ToolId::Claude, selected).unwrap();
+    assert!(read_settings_json(ctx)["env"].get("CLAUDE_CODE_AUTO_MODE_MODEL").is_none());
+    assert!(resolve_plan(&cleared, &ToolId::Claude, alias, None).is_err());
 }
 
 #[test]
@@ -1618,9 +1711,10 @@ fn codex_accepts_writable_pinned_defaults_at_the_byte_boundary() {
         enable_binding(&fixture.ctx, &ToolId::Codex, selected.clone()).unwrap();
         let config = std::fs::read_to_string(fixture.ctx.codex_home.join("config.toml")).unwrap();
         let config: toml::Value = toml::from_str(&config).unwrap();
+        let expected_model = codex_plus_core::gateway::route::codex_transport_model(&selected.model);
         assert_eq!(
             config.get("model").and_then(toml::Value::as_str),
-            Some(selected.model.as_str())
+            Some(expected_model.as_str())
         );
     }
 }
@@ -1679,6 +1773,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },
@@ -1749,7 +1844,9 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_eq!(pinned["codex_plus_group"], "DeepSeek");
     assert_eq!(pinned["display_name"], "DeepSeek-V4-Pro（DeepSeek）");
     let second_id = profile_id_of(ctx, "ChatGPT Pro · 1000000001@example.com");
-    let second = model(&format!("{second_id}/deepseek-v4-pro"));
+    let second_slug =
+        codex_plus_core::gateway::route::codex_transport_model(&format!("{second_id}/deepseek-v4-pro"));
+    let second = model(&second_slug);
     // 打码后的账号名超过注入层认的后缀长度：用「·」前那段（池里没有别家同名开头）；分组名仍是完整账号名。
     assert_eq!(second["display_name"], "DeepSeek-V4-Pro（ChatGPT Pro）");
     assert_eq!(second["codex_plus_group"], "ChatGPT Pro · 10****01@example.com");
@@ -1839,7 +1936,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     let metadata: Value = serde_json::from_str(&profile.model_metadata).unwrap();
     let names: Vec<String> = [
         format!("{deepseek_id}/deepseek-v4-pro"),
-        format!("{second_id}/deepseek-v4-pro"),
+        second_slug,
         "deepseek-v4-pro".to_string(),
     ]
     .iter()
@@ -1856,6 +1953,61 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
     assert_ne!(names[0], names[1]);
     assert_ne!(names[1], names[2]);
     assert_ne!(names[0], names[2]);
+}
+
+#[test]
+fn gateway_preserves_reasoning_summary_when_rebuilding_catalog() {
+    let fixture = fixture(57397);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    for (name, default, support) in [("First", "auto", None), ("Second", "none", Some(false))] {
+        let input = ProviderInput {
+            name: name.into(),
+            base_url: format!("https://{name}.test/v1"),
+            protocol: RelayProtocol::Responses,
+            model: "summary-model".into(),
+            model_list: "summary-model\ngpt-6.3-astra".into(),
+            ..deepseek_input()
+        };
+        create_provider(&ctx.gateway, &input, "", None).unwrap();
+        let mut fields = json!({"supports_reasoning_summaries": true, "default_reasoning_summary": default});
+        if let Some(support) = support {
+            fields["supports_reasoning_summary_parameter"] = json!(support);
+        }
+        let metadata = json!({"summary-model": fields, "gpt-6.3-astra": {
+            "supports_reasoning_summary_parameter": true,
+            "default_reasoning_summary": "detailed"
+        }});
+        set_provider_metadata(&ctx.gateway, &profile_id_of(ctx, name), &metadata.to_string()).unwrap();
+    }
+    let first = profile_id_of(ctx, "First");
+    let second = profile_id_of(ctx, "Second");
+    let pinned = format!("{first}/summary-model");
+    save_group(&ctx.gateway, &GroupInput {
+        name: "Summary".into(),
+        members: vec![GroupMember { model: pinned.clone(), weight: 1 }],
+        ..GroupInput::default()
+    }).unwrap();
+    ctx.settings.save(&BackendSettings { relay_profiles_enabled: true, ..Default::default() }).unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+    for refresh in [false, true] {
+        if refresh { refresh_enabled(ctx).unwrap(); }
+        let catalog = codex_catalog(ctx);
+        let entry = |slug: &str| catalog["models"].as_array().unwrap().iter()
+            .find(|entry| entry["slug"] == slug).unwrap_or_else(|| panic!("missing {slug}"));
+        for slug in [pinned.as_str(), "group/summary", "summary-model"] {
+            let model = entry(slug);
+            assert_eq!(model["default_reasoning_summary"], "auto", "{slug}");
+            assert_eq!(model["supports_reasoning_summary_parameter"], true, "{slug}");
+            assert_eq!(model["supports_reasoning_summaries"], true, "{slug}");
+        }
+        let explicit = entry(&format!("{second}/summary-model"));
+        assert_eq!(explicit["supports_reasoning_summary_parameter"], false);
+        assert_eq!(explicit["default_reasoning_summary"], "none");
+        let prefixed = entry(&format!("{second}/gpt-6.3-astra"));
+        assert_eq!(prefixed["supports_reasoning_summary_parameter"], true);
+        assert_eq!(prefixed["default_reasoning_summary"], "detailed");
+    }
 }
 
 /// 模型组在 Codex 里能不能开 Fast（#2740）：每个成员都支持才开，有一个不支持就不开。
@@ -1885,6 +2037,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 zstd_request_compression: None,
                 compaction_model: None,
                 disable_tool_search: None,
+                local_compaction_prompt_at_end: None,
                 multi_agent: None,
                 custom_headers: None,
             },
@@ -3758,6 +3911,162 @@ fn auto_group_settings_patch_preserves_latest_fields() {
 }
 
 #[test]
+fn auto_group_member_weights_save_route_preserve_and_reset() {
+    use codex_plus_core::gateway::apply::{
+        AutoGroupSettingsInput, save_auto_group_settings, save_auto_group_with_hidden,
+    };
+    use codex_plus_core::gateway::route::{active_auto_group, auto_groups, resolve_plan};
+    use codex_plus_core::gateway::store::AutoGroupSettings;
+    use codex_plus_core::tools::ToolId;
+
+    let fixture = fixture(57397);
+    let store = &fixture.ctx.gateway;
+    let model = "weighted-auto-fixture";
+    let add = |name: &str| {
+        create_provider(
+            store,
+            &ProviderInput {
+                name: name.into(),
+                model: model.into(),
+                model_list: model.into(),
+                ..deepseek_input()
+            },
+            "",
+            None,
+        )
+        .unwrap();
+    };
+    let weights = || {
+        auto_groups(&store.load().unwrap())
+            .into_iter()
+            .find(|group| group.name == model)
+            .unwrap()
+            .members
+            .into_iter()
+            .map(|member| (member.model, member.weight))
+            .collect::<Vec<_>>()
+    };
+    add("a");
+    add("b");
+    store
+        .update(|gateway| {
+            let binding = gateway
+                .bindings
+                .entry(ToolId::Claude.as_str().into())
+                .or_default();
+            binding.enabled = true;
+            binding.model = model.into();
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+
+    // 切换按权重并把 a 设为 3：保存后目录视图、生效自动组和实际路由均按 3:1 生效。
+    let patch: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "mode": "weighted",
+        "sticky": "off",
+        "memberWeights": { "a/weighted-auto-fixture": 3 }
+    }))
+    .unwrap();
+    let gateway = save_auto_group_settings(store, model, &patch).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 3),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+    let active = active_auto_group(&gateway, model).unwrap();
+    assert_eq!(
+        active
+            .members
+            .iter()
+            .map(|member| (member.model.as_str(), member.weight))
+            .collect::<Vec<_>>(),
+        [
+            ("a/weighted-auto-fixture", 3),
+            ("b/weighted-auto-fixture", 1),
+        ]
+    );
+    let a_first = (0..8)
+        .map(|_| {
+            resolve_plan(&gateway, &ToolId::Claude, model, None)
+                .unwrap()
+                .candidates[0]
+                .relay
+                .id
+                .clone()
+        })
+        .filter(|id| id == "a")
+        .count();
+    assert_eq!(a_first, 6, "自动组按权重 3:1，8 次里应有 6 次先试 a");
+
+    // 单独修改 b 的权重时保留 a 的权重；停用再启用 a 同样保留。
+    let patch_b: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "b/weighted-auto-fixture": 2 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &patch_b).unwrap();
+    set_provider_enabled(store, "a", false).unwrap();
+    set_provider_enabled(store, "a", true).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 3),
+            ("b/weighted-auto-fixture".into(), 2),
+        ]
+    );
+
+    // 把 a 改回默认权重 1，仅清除 a 的自定义项并保留 b。
+    let reset_a: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "a/weighted-auto-fixture": 1 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &reset_a).unwrap();
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 2),
+        ]
+    );
+
+    // 删除供应商 b 后清除旧权重，重新添加同名供应商回到默认权重 1。
+    delete_provider(store, "b").unwrap();
+    add("b");
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+
+    // 恢复默认后清空自定义权重并移除默认记录。
+    let patch_a4: AutoGroupSettingsInput = serde_json::from_value(json!({
+        "memberWeights": { "a/weighted-auto-fixture": 4 }
+    }))
+    .unwrap();
+    save_auto_group_settings(store, model, &patch_a4).unwrap();
+    let reset =
+        save_auto_group_with_hidden(store, model, AutoGroupSettings::default(), None).unwrap();
+    assert!(!reset.auto_groups.contains_key(model));
+    assert_eq!(
+        weights(),
+        [
+            ("a/weighted-auto-fixture".into(), 1),
+            ("b/weighted-auto-fixture".into(), 1),
+        ]
+    );
+}
+
+#[test]
 fn auto_group_settings_save_and_reset_to_default() {
     use codex_plus_core::gateway::apply::{save_auto_group, save_auto_group_with_hidden};
     use codex_plus_core::gateway::store::AutoGroupSettings;
@@ -4998,6 +5307,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -5196,6 +5506,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         zstd_request_compression: None,
         compaction_model: None,
         disable_tool_search: None,
+        local_compaction_prompt_at_end: None,
         multi_agent: None,
         custom_headers: None,
     };
@@ -5696,6 +6007,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             zstd_request_compression: None,
             compaction_model: None,
             disable_tool_search: None,
+            local_compaction_prompt_at_end: None,
             multi_agent: None,
             custom_headers: None,
         },
@@ -6652,4 +6964,854 @@ fn codex_gateway_memory_pins_survive_collisions_and_reject_reused_provider_ids()
     assert_eq!(plan.candidates.len(), 1);
     assert!(plan.candidates[0].relay.base_url.contains("replacement.test"));
     assert!(resolve_plan(&gateway, &ToolId::Codex, CONSOLIDATE, None).is_err());
+}
+
+/// #3807：开启虚拟账号（chatgpt_compat_enabled）后，在网关模式新增/删除供应商触发
+/// `refresh_enabled` 不应抹掉 `auth.json` 的本地假登录和 `config.toml` 的
+/// `chatgpt_base_url` / `requires_openai_auth = true`，也不应误推 `connection_generation`。
+#[test]
+fn gateway_provider_add_and_delete_preserves_virtual_login_and_connection_generation() {
+    use codex_plus_core::chatgpt_compat_apply;
+    use codex_plus_core::gateway::connection_generation;
+    use codex_plus_core::settings::{NativeAuthSelection, SettingsStore};
+
+    let _isolated = crate::common::IsolatedTestState::new();
+    let home = codex_plus_core::codex_home::default_codex_home_dir();
+    let _ = chatgpt_compat_apply::release(&home);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = chatgpt_compat_apply::release(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(home.clone());
+
+    let mut fixture = fixture(57411);
+    fixture.ctx.codex_home = home.clone();
+    fixture.ctx.settings = SettingsStore::default();
+    let ctx = &fixture.ctx;
+    seed_direct_with_user_root_settings(ctx);
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+
+    // 模拟在「Codex 登录身份」选择「虚拟账号」后的落盘状态：
+    // settings.chatgpt_compat_enabled = true 且 native_auth_selection = Some(None)。
+    let mut settings = ctx.settings.load().unwrap();
+    settings.chatgpt_compat_enabled = true;
+    settings.native_auth_selection = Some(NativeAuthSelection::None);
+    ctx.settings.save(&settings).unwrap();
+    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+
+    let assert_virtual_login_intact = |stage: &str| {
+        let config_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let config: toml::Value = config_text.parse().unwrap();
+        let chatgpt_base_url = config
+            .get("chatgpt_base_url")
+            .and_then(toml::Value::as_str)
+            .unwrap_or("");
+        assert!(
+            chatgpt_base_url.contains("localhost:") && chatgpt_base_url.ends_with("/backend-api/"),
+            "{stage} 后 config.toml 丢失 chatgpt_base_url：{config_text}"
+        );
+        let provider = config["model_provider"].as_str().unwrap();
+        assert_eq!(
+            config["model_providers"][provider]["requires_openai_auth"].as_bool(),
+            Some(true),
+            "{stage} 后 requires_openai_auth 被改回 false：{config_text}"
+        );
+        let auth: Value =
+            serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            auth["auth_mode"].as_str(),
+            Some("chatgpt"),
+            "{stage} 后 auth.json 丢失虚拟登录 auth_mode：{auth}"
+        );
+        assert_eq!(
+            auth.pointer("/tokens/account_id").and_then(Value::as_str),
+            Some(chatgpt_compat_apply::account_id()),
+            "{stage} 后 auth.json 丢失虚拟登录 tokens：{auth}"
+        );
+    };
+    assert_virtual_login_intact("启用虚拟账号");
+    let generation_before = connection_generation::read(&home).unwrap();
+
+    // 1. 新增供应商并刷新网关配置。
+    let mut second = deepseek_input();
+    second.name = "Second Relay".into();
+    second.base_url = "https://api.second.test/v1".into();
+    second.model = "second-model".into();
+    second.model_list = "second-model".into();
+    let (_, second_id) = create_provider(&ctx.gateway, &second, "manual", None).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("新增供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "新增供应商后不应触发无意义的连接代际变化"
+    );
+
+    // 2. 删除供应商并刷新网关配置。
+    delete_provider(&ctx.gateway, &second_id).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("删除供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "删除供应商后不应触发无意义的连接代际变化"
+    );
+
+    // 3. 即使 native_auth_selection 为 None（旧版设置），新增可借出的官方账号供应商也不应自动借出覆盖虚拟登录。
+    let mut settings_legacy = ctx.settings.load().unwrap();
+    settings_legacy.native_auth_selection = None;
+    ctx.settings.save(&settings_legacy).unwrap();
+    ctx.gateway
+        .update(|gateway| {
+            let mut official = RelayProfile::default();
+            official.id = "chatgpt-pool".into();
+            official.name = "ChatGPT Pool".into();
+            official.relay_mode = RelayMode::Official;
+            official.model = "gpt-5.4".into();
+            official.model_list = "gpt-5.4".into();
+            official.auth_contents = json!({
+                "auth_mode": "chatgpt",
+                "tokens": {
+                    "access_token": "real-pool-token",
+                    "refresh_token": "real-pool-refresh",
+                    "account_id": "acc-pool-real"
+                },
+                "codex_plus_gateway_owned": true
+            })
+            .to_string();
+            gateway
+                .providers
+                .push(codex_plus_core::gateway::store::GatewayProvider::new(
+                    official,
+                    "login:chatgpt",
+                ));
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_virtual_login_intact("新增官方账号供应商");
+    assert_eq!(
+        connection_generation::read(&home).unwrap(),
+        generation_before,
+        "新增官方账号供应商不应抢占虚拟登录并触发重连"
+    );
+
+    // 4. 关闭虚拟账号时仍能干净还原 chatgpt_base_url 与 requires_openai_auth = false。
+    chatgpt_compat_apply::release(&home).unwrap();
+    let restored: toml::Value = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(restored.get("chatgpt_base_url").is_none());
+    assert_eq!(
+        restored["model_providers"]["custom"]["requires_openai_auth"].as_bool(),
+        Some(false)
+    );
+}
+
+/// #3807：直连模式下启用虚拟账号后，在自定义 API Key 供应商之间切换应保留虚拟登录，
+/// 切到内置官方供应商时不把虚拟登录带进去。
+#[test]
+fn direct_custom_provider_switch_preserves_virtual_login_while_official_clears_it() {
+    use codex_plus_core::chatgpt_compat_apply;
+    use codex_plus_core::relay_switch::switch_relay_profile_in_home;
+    use codex_plus_core::settings::{NativeAuthSelection, SettingsStore};
+
+    let _isolated = crate::common::IsolatedTestState::new();
+    let home = codex_plus_core::codex_home::default_codex_home_dir();
+    let _ = chatgpt_compat_apply::release(&home);
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = chatgpt_compat_apply::release(&self.0);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(home.clone());
+
+    let store = SettingsStore::default();
+    let mut relay_a = codex_plus_core::provider_import::pool_relay_profile(
+        "Direct A",
+        "https://api.direct-a.test/v1",
+        "sk-direct-a",
+        RelayProtocol::Responses,
+        "gpt-5.4",
+        "gpt-5.4",
+        &[],
+    )
+    .unwrap();
+    relay_a.id = "direct-a".into();
+    let mut relay_b = codex_plus_core::provider_import::pool_relay_profile(
+        "Direct B",
+        "https://api.direct-b.test/v1",
+        "sk-direct-b",
+        RelayProtocol::Responses,
+        "gpt-5.4",
+        "gpt-5.4",
+        &[],
+    )
+    .unwrap();
+    relay_b.id = "direct-b".into();
+    let mut official = RelayProfile::default();
+    official.id = "official".into();
+    official.name = "Official".into();
+    official.relay_mode = RelayMode::Official;
+    official.config_contents = "model = \"gpt-5.4\"\n".into();
+    official.auth_contents = "{}".into();
+
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles_enabled = true;
+    settings.active_relay_id = "direct-a".into();
+    settings.relay_profiles = vec![relay_a, relay_b, official];
+    switch_relay_profile_in_home(&store, &home, settings, "").unwrap();
+
+    let mut settings = store.load().unwrap();
+    settings.chatgpt_compat_enabled = true;
+    settings.native_auth_selection = Some(NativeAuthSelection::None);
+    store.save(&settings).unwrap();
+    chatgpt_compat_apply::reconcile(&home, true).unwrap();
+
+    // 切到另一家直连 API Key 供应商：保留虚拟登录与 chatgpt_base_url。
+    let mut next = store.load().unwrap();
+    next.active_relay_id = "direct-b".into();
+    switch_relay_profile_in_home(&store, &home, next, "direct-a").unwrap();
+    let config_text = std::fs::read_to_string(home.join("config.toml")).unwrap();
+    let config: toml::Value = config_text.parse().unwrap();
+    assert!(
+        config
+            .get("chatgpt_base_url")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|url| url.contains("localhost:") && url.ends_with("/backend-api/")),
+        "切换直连自定义供应商后丢失 chatgpt_base_url：{config_text}"
+    );
+    let provider = config["model_provider"].as_str().unwrap();
+    assert_eq!(
+        config["model_providers"][provider]["requires_openai_auth"].as_bool(),
+        Some(true),
+        "切换直连自定义供应商后 requires_openai_auth 应保持 true：{config_text}"
+    );
+    let auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(
+        auth.pointer("/tokens/account_id").and_then(Value::as_str),
+        Some(chatgpt_compat_apply::account_id()),
+        "切换直连自定义供应商后丢失虚拟登录：{auth}"
+    );
+
+    // 切到内置官方供应商：不得把 chatgpt_base_url 或假登录带进官方配置。
+    let mut to_official = store.load().unwrap();
+    to_official.active_relay_id = "official".into();
+    switch_relay_profile_in_home(&store, &home, to_official, "direct-b").unwrap();
+    let official_config: toml::Value = std::fs::read_to_string(home.join("config.toml"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(official_config.get("chatgpt_base_url").is_none());
+    let official_auth: Value =
+        serde_json::from_str(&std::fs::read_to_string(home.join("auth.json")).unwrap()).unwrap();
+    assert!(official_auth.pointer("/tokens/account_id").is_none());
+}
+
+/// #3830：非 ASCII 供应商 / 模型组别名写进 Codex 的 config.toml、model_catalog_json 时
+/// 必须输出可安全写入 x-codex-routing-hint 请求头的纯 ASCII 传输标识，同时保留非 ASCII
+/// 展示名、自动压缩阈值与分组归属；改展示名不影响传输标识与上游路由，停用/关闭后仍能精确拦截。
+#[test]
+fn codex_non_ascii_aliases_emit_header_safe_transport_slugs_and_route_back() {
+    use codex_plus_core::gateway::route::resolve_plan;
+    use reqwest::header::HeaderValue;
+
+    let fixture = fixture(29730);
+    let ctx = &fixture.ctx;
+    let mut seeded = BackendSettings::default();
+    seeded.relay_profiles_enabled = true;
+    ctx.settings.save(&seeded).unwrap();
+
+    let local_input = ProviderInput {
+        name: "catalog(本地分组)".into(),
+        base_url: "https://api.local-group.test/v1".into(),
+        protocol: RelayProtocol::Responses,
+        keys: vec!["sk-local".into()],
+        model: "model-name".into(),
+        model_list: "model-name[200k]".into(),
+        ..deepseek_input()
+    };
+    let (_, local_id) = create_provider(&ctx.gateway, &local_input, "custom", None).unwrap();
+    assert_eq!(local_id, "catalog(本地分组)");
+
+    let other_input = ProviderInput {
+        name: "Other ASCII".into(),
+        base_url: "https://api.other-ascii.test/v1".into(),
+        protocol: RelayProtocol::Responses,
+        keys: vec!["sk-other".into()],
+        model: "model-name".into(),
+        model_list: "model-name[200k]".into(),
+        ..deepseek_input()
+    };
+    create_provider(&ctx.gateway, &other_input, "custom", None).unwrap();
+
+    // 给中文供应商下的 model-name 单独设置自动压缩百分比，验证改用传输别名后阈值不丢。
+    ctx.gateway
+        .update(|gateway| {
+            let provider = gateway
+                .providers
+                .iter_mut()
+                .find(|item| item.relay.id == local_id)
+                .unwrap();
+            provider.auto_compact.models.insert("model-name".into(), 80.0);
+            Ok(())
+        })
+        .unwrap();
+
+    let (_, group_id) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "本地分组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(group_id, "本地分组");
+
+    let mut codex_binding = binding();
+    codex_binding.model = format!("{local_id}/model-name");
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+
+    // 1. config.toml 的 model 必须能安全写入 HTTP 请求头（x-codex-routing-hint）。
+    let config_text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+    let config_doc: toml::Value = toml::from_str(&config_text).unwrap();
+    let config_model = config_doc["model"].as_str().unwrap().to_string();
+    let header_value = HeaderValue::from_str(&config_model)
+        .expect("config.toml 的默认模型必须能安全写入 HTTP 请求头");
+    assert_eq!(
+        header_value.to_str().expect("请求头值必须是有效 ASCII"),
+        config_model
+    );
+
+    // 2. model_catalog_json 中所有条目的 slug 都必须请求头安全，同时保留非 ASCII 展示名与元数据。
+    let catalog = codex_catalog(ctx);
+    let models = catalog["models"].as_array().unwrap();
+    assert!(!models.is_empty());
+    for entry in models {
+        let slug = entry["slug"].as_str().unwrap();
+        let hv = HeaderValue::from_str(slug)
+            .unwrap_or_else(|err| panic!("catalog slug 含不安全请求头字符 {slug:?}: {err}"));
+        assert_eq!(
+            hv.to_str().unwrap_or_else(|err| panic!("catalog slug 无法转为请求头 str {slug:?}: {err}")),
+            slug
+        );
+    }
+
+    let provider_entry = models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!(local_id))
+        .expect("应存在非 ASCII 供应商的模型条目");
+    let provider_slug = provider_entry["slug"].as_str().unwrap().to_string();
+    assert_eq!(provider_slug, config_model);
+    assert_eq!(provider_entry["codex_plus_agent_default"], json!(true));
+    assert!(
+        provider_entry["display_name"]
+            .as_str()
+            .unwrap()
+            .contains("本地分组"),
+        "供应商条目的 display_name 应保留非 ASCII 展示名：{}",
+        provider_entry["display_name"]
+    );
+    assert_eq!(provider_entry["auto_compact_token_limit"], json!(160_000));
+
+    let group_entry = models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!("codex-plus-gateway-groups"))
+        .expect("应存在非 ASCII 模型组条目");
+    let group_slug = group_entry["slug"].as_str().unwrap().to_string();
+    assert_eq!(group_entry["display_name"], json!("本地分组"));
+
+    // 3. 用传输别名路由能够准确还原到对应的上游供应商与真实模型。
+    let gateway = ctx.gateway.load().unwrap();
+    let provider_plan = resolve_plan(&gateway, &ToolId::Codex, &provider_slug, None).unwrap();
+    assert_eq!(provider_plan.model, format!("{local_id}/model-name"));
+    assert_eq!(provider_plan.candidates.len(), 1);
+    assert_eq!(provider_plan.candidates[0].relay.id, local_id);
+    assert_eq!(provider_plan.candidates[0].upstream_model, "model-name");
+
+    let group_plan = resolve_plan(&gateway, &ToolId::Codex, &group_slug, None).unwrap();
+    assert_eq!(group_plan.model, format!("group/{group_id}"));
+    assert_eq!(group_plan.group_id.as_deref(), Some(group_id.as_str()));
+    assert_eq!(group_plan.candidates[0].relay.id, local_id);
+    assert_eq!(group_plan.candidates[0].upstream_model, "model-name");
+
+    // 4. 修改供应商名称与模型组名称（展示名变化），传输层 slug 不变、路由不变，仅 display_name 更新。
+    update_provider(
+        &ctx.gateway,
+        &local_id,
+        &ProviderInput {
+            name: "改名后的本地分组".into(),
+            ..local_input
+        },
+    )
+    .unwrap();
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: group_id.clone(),
+            name: "改名后的组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    refresh_enabled(ctx).unwrap();
+
+    let renamed_catalog = codex_catalog(ctx);
+    let renamed_models = renamed_catalog["models"].as_array().unwrap();
+    let renamed_provider = renamed_models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!(local_id))
+        .unwrap();
+    assert_eq!(renamed_provider["slug"], json!(provider_slug));
+    assert!(
+        renamed_provider["display_name"]
+            .as_str()
+            .unwrap()
+            .contains("改名后的本地分组")
+    );
+    let renamed_group = renamed_models
+        .iter()
+        .find(|entry| entry["codex_plus_group_id"] == json!("codex-plus-gateway-groups"))
+        .unwrap();
+    assert_eq!(renamed_group["slug"], json!(group_slug));
+    assert_eq!(renamed_group["display_name"], json!("改名后的组"));
+
+    let renamed_gateway = ctx.gateway.load().unwrap();
+    let renamed_plan = resolve_plan(&renamed_gateway, &ToolId::Codex, &provider_slug, None).unwrap();
+    assert_eq!(renamed_plan.candidates[0].relay.id, local_id);
+    assert_eq!(renamed_plan.candidates[0].upstream_model, "model-name");
+
+    // 5. 停用中文模型组后，旧传输别名应精准识别为停用组并报错，不能静默回退。
+    save_group(
+        &ctx.gateway,
+        &GroupInput {
+            id: group_id.clone(),
+            name: "改名后的组".into(),
+            mode: GroupMode::InOrder,
+            members: vec![GroupMember {
+                model: format!("{local_id}/model-name"),
+                weight: 1,
+            }],
+            disabled: Some(true),
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    let disabled_err = resolve_plan(&ctx.gateway.load().unwrap(), &ToolId::Codex, &group_slug, None)
+        .expect_err("停用的非 ASCII 模型组应按原逻辑拒绝");
+    assert!(disabled_err.to_string().contains("已停用"), "{disabled_err:#}");
+
+    // 6. 关闭中文供应商后，无其它供应商提供该模型时应明确报该供应商已关闭。
+    set_provider_enabled(&ctx.gateway, &local_id, false).unwrap();
+    let closed_gateway = ctx.gateway.load().unwrap();
+    // 排除 other-ascii 确保没有其他池内供应商可回退。
+    let mut isolated = closed_gateway.clone();
+    isolated
+        .bindings
+        .get_mut("codex")
+        .unwrap()
+        .pool_exclude
+        .push("other-ascii".into());
+    let closed_err = resolve_plan(&isolated, &ToolId::Codex, &provider_slug, None)
+        .expect_err("关闭的非 ASCII 供应商应被精确识别并报错");
+    assert!(closed_err.to_string().contains("已关闭"), "{closed_err:#}");
+}
+
+/// #3878：网关目录对未命中内置元数据的第三方模型（如 Opengateway 的
+/// `deepseek/deepseek-v4.1-flash-eco`）不应从通用模板借来 `supports_image_detail_original: true`；
+/// 同时，网关供应商开启「移除 Responses 图片 detail 字段」后，其单供应商条目、共享裸名及模型组
+/// 都应在 `codex-plus-gateway.json` 中关闭 `supports_image_detail_original`。
+#[test]
+fn gateway_catalog_disables_image_detail_original_for_unknown_models_and_strip_toggle() {
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = fixture(57449);
+    let ctx = &fixture.ctx;
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+
+    let (_, og) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "OpenGateway".into(),
+            base_url: "https://apis.opengateway.ai/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "deepseek/deepseek-v4.1-flash-eco".into(),
+            model_list: "deepseek/deepseek-v4.1-flash-eco\nkimi-k2.5".into(),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    let (_, strict) = create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "StrictGateway".into(),
+            base_url: "https://strict.opengateway.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "kimi-k2.5".into(),
+            model_list: "kimi-k2.5".into(),
+            strip_responses_image_detail: Some(true),
+            ..deepseek_input()
+        },
+        "",
+        None,
+    )
+    .unwrap();
+    // 即使已保存的模型元数据显式写了 true，开启 strip_responses_image_detail 后也必须关掉。
+    set_provider_metadata(
+        &ctx.gateway,
+        &strict,
+        &json!({"kimi-k2.5": {"supports_image_detail_original": true}}).to_string(),
+    )
+    .unwrap();
+    let (_, group_id) = save_group(
+        &ctx.gateway,
+        &GroupInput {
+            name: "VisionGroup".into(),
+            members: vec![
+                GroupMember { model: format!("{og}/kimi-k2.5"), weight: 1 },
+                GroupMember { model: format!("{strict}/kimi-k2.5"), weight: 1 },
+            ],
+            ..GroupInput::default()
+        },
+    )
+    .unwrap();
+    enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+
+    let catalog = codex_catalog(ctx);
+    let find = |slug: &str| {
+        catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["slug"] == slug)
+            .unwrap_or_else(|| panic!("codex-plus-gateway.json 缺少 {slug}: {catalog}"))
+            .clone()
+    };
+
+    // 1. 未知第三方模型不得从 GPT 模板借来 supports_image_detail_original = true。
+    let eco = find("deepseek/deepseek-v4.1-flash-eco");
+    assert_eq!(
+        eco["supports_image_detail_original"], false,
+        "未知模型不应宣称支持 detail=original: {eco}"
+    );
+    // 2. 未开 strip 的供应商上，内置声明支持的 kimi-k2.5 仍保持 true。
+    let og_kimi = find(&format!("{og}/kimi-k2.5"));
+    assert_eq!(og_kimi["supports_image_detail_original"], true, "{og_kimi}");
+    // 3. 开启 strip_responses_image_detail 的供应商必须关闭 supports_image_detail_original。
+    let strict_kimi = find(&format!("{strict}/kimi-k2.5"));
+    assert_eq!(
+        strict_kimi["supports_image_detail_original"], false,
+        "开启 strip_responses_image_detail 的网关供应商应关闭 supports_image_detail_original: {strict_kimi}"
+    );
+    // 4. 共享裸名入口与模型组只要包含开启 strip 的成员，就必须收敛为 false。
+    let shared_kimi = find("kimi-k2.5");
+    assert_eq!(
+        shared_kimi["supports_image_detail_original"], false,
+        "共享裸名包含 strip 成员时应收敛为 false: {shared_kimi}"
+    );
+    let group_kimi = find(&format!("group/{group_id}"));
+    assert_eq!(
+        group_kimi["supports_image_detail_original"], false,
+        "模型组包含 strip 成员时应收敛为 false: {group_kimi}"
+    );
+}
+
+fn responses_only_fixture(port: u16) -> Fixture {
+    let temp = tempfile::tempdir().unwrap();
+    let state = temp.path().join("state");
+    let ctx = ApplyContext {
+        gateway: GatewayStore::at(state.join("gateway.json")),
+        claude: ClaudeContext {
+            store_path: state.join("claude-providers.json"),
+            claude_home: temp.path().join("claude"),
+            backup_root: state.join("backups"),
+        },
+        grok_home: temp.path().join("grok"),
+        codex_home: temp.path().join("codex"),
+        settings: codex_plus_core::settings::SettingsStore::new(state.join("settings.json")),
+        backup_root: state.join("backups"),
+        port,
+        agent_env: codex_plus_core::gateway::agents::AgentEnv::at(temp.path().join("home")),
+    };
+    std::fs::create_dir_all(&ctx.claude.claude_home).unwrap();
+    std::fs::create_dir_all(&ctx.grok_home).unwrap();
+    std::fs::create_dir_all(&ctx.codex_home).unwrap();
+    ctx.settings
+        .save(&BackendSettings {
+            relay_profiles_enabled: true,
+            ..BackendSettings::default()
+        })
+        .unwrap();
+    create_provider(
+        &ctx.gateway,
+        &ProviderInput {
+            name: "ResponsesRelay".into(),
+            base_url: "https://responses.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            keys: vec!["sk-resp".into()],
+            model: "gpt-5.4".into(),
+            model_list: "gpt-5.4".into(),
+            ..deepseek_input()
+        },
+        "custom",
+        None,
+    )
+    .unwrap();
+    Fixture { _temp: temp, ctx }
+}
+
+fn read_codex_custom_supports_websockets(codex_home: &std::path::Path) -> Option<bool> {
+    let text = std::fs::read_to_string(codex_home.join("config.toml")).unwrap();
+    let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+    doc.get("model_providers")
+        .and_then(|providers| providers.get("custom"))
+        .and_then(toml_edit::Item::as_table_like)
+        .and_then(|table| table.get("supports_websockets"))
+        .and_then(toml_edit::Item::as_bool)
+}
+
+#[test]
+fn codex_websocket_flag_is_managed_for_signed_out_and_signed_in_and_updates_generation() {
+    use codex_plus_core::gateway::connection_generation;
+
+    let _state = crate::common::IsolatedTestState::new();
+    for signed_in in [false, true] {
+        let fixture = responses_only_fixture(57451);
+        let ctx = &fixture.ctx;
+        if signed_in {
+            std::fs::write(
+                ctx.codex_home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"x","access_token":"at-codex","refresh_token":"rt","account_id":"acc"}}"#,
+            )
+            .unwrap();
+            // 模拟曾存在历史聚合会话留下的 codex_plus_managed 表：开启/关闭 WS 时应同步跟随。
+            std::fs::write(
+                ctx.codex_home.join("config.toml"),
+                "[model_providers.codex_plus_managed]\nname = \"OpenAI\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n",
+            )
+            .unwrap();
+        }
+        let mut codex_binding = binding();
+        codex_binding.model = "gpt-5.4".into();
+        enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+        // 默认开关关闭：不应自动写入 supports_websockets。
+        assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), None);
+        let gen_before = connection_generation::read(&ctx.codex_home).unwrap();
+
+        // 打开开关 + 纯 Responses 池：refresh_enabled 写入 supports_websockets = true 并推进连接代际。
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = true;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(
+            read_codex_custom_supports_websockets(&ctx.codex_home),
+            Some(true),
+            "signed_in={signed_in} 应写入 supports_websockets = true"
+        );
+        let gen_enabled = connection_generation::read(&ctx.codex_home).unwrap();
+        assert_ne!(
+            gen_enabled, gen_before,
+            "supports_websockets 变化应推进 connection_generation"
+        );
+
+        let text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+        let doc = text.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(
+            doc.get("model_provider").and_then(toml_edit::Item::as_str),
+            Some(if signed_in { "openai" } else { "custom" })
+        );
+
+        // signed_in 模式下若存在 codex_plus_managed，sync_managed_session_provider 也应同步 supports_websockets = true。
+        if signed_in {
+            assert_eq!(
+                doc["model_providers"]["codex_plus_managed"]
+                    .get("supports_websockets")
+                    .and_then(toml_edit::Item::as_bool),
+                Some(true),
+                "signed_in 模式下 codex_plus_managed 应继承本地网关 custom 的 supports_websockets = true"
+            );
+        }
+
+        // 关闭开关：移除托管写入的 supports_websockets = true 并再次推进连接代际。
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = false;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(
+            read_codex_custom_supports_websockets(&ctx.codex_home),
+            None,
+            "关闭开关后应移除托管写入的 supports_websockets = true"
+        );
+        if signed_in {
+            let disabled_text = std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap();
+            let disabled_doc = disabled_text.parse::<toml_edit::DocumentMut>().unwrap();
+            assert_eq!(
+                disabled_doc["model_providers"]["codex_plus_managed"]
+                    .get("supports_websockets")
+                    .and_then(toml_edit::Item::as_bool),
+                None,
+                "关闭开关后 codex_plus_managed 也应移除 supports_websockets = true"
+            );
+        }
+        let gen_disabled = connection_generation::read(&ctx.codex_home).unwrap();
+        assert_ne!(gen_disabled, gen_enabled);
+    }
+}
+
+#[test]
+fn codex_websocket_flag_respects_mixed_protocol_pool_explicit_false_and_force_sync() {
+    use codex_plus_core::gateway::apply::force_enable_codex_websocket;
+    use codex_plus_core::gateway::connection_generation;
+
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = responses_only_fixture(57452);
+    let ctx = &fixture.ctx;
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = true;
+            Ok(())
+        })
+        .unwrap();
+    let mut codex_binding = binding();
+    codex_binding.model = "gpt-5.4".into();
+    enable_binding(ctx, &ToolId::Codex, codex_binding).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+
+    // 加入 ChatCompletions 供应商形成混合协议池：refresh_enabled 移除 supports_websockets = true，一键同步也拒绝。
+    let (_, chat_id) = create_provider(&ctx.gateway, &deepseek_input(), "preset:deepseek", None).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        None,
+        "混合协议池下不应保留 supports_websockets = true"
+    );
+    assert!(
+        force_enable_codex_websocket(ctx).is_err(),
+        "混合协议池下一键同步应报错拒绝"
+    );
+
+    // 停用非 Responses 供应商后恢复纯 Responses 池。
+    set_provider_enabled(&ctx.gateway, &chat_id, false).unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+
+    // 用户手动写入 explicit `supports_websockets = false`：常规 refresh_enabled 必须保留 false，
+    // 关闭总开关后也继续保留 false。
+    let config_path = ctx.codex_home.join("config.toml");
+    let mut doc = std::fs::read_to_string(&config_path)
+        .unwrap()
+        .parse::<toml_edit::DocumentMut>()
+        .unwrap();
+    doc["model_providers"]["custom"]["supports_websockets"] = toml_edit::value(false);
+    std::fs::write(&config_path, doc.to_string()).unwrap();
+
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        Some(false),
+        "常规刷新必须保留用户显式写入的 supports_websockets = false"
+    );
+
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = false;
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(
+        read_codex_custom_supports_websockets(&ctx.codex_home),
+        Some(false),
+        "关闭开关也必须保留用户显式写入的 supports_websockets = false"
+    );
+    assert!(
+        force_enable_codex_websocket(ctx).is_err(),
+        "开关关闭时一键同步应拒绝"
+    );
+
+    // 重新打开开关：常规刷新仍保留 explicit false，只有点击一键同步（force_enable_codex_websocket）才覆盖为 true。
+    ctx.gateway
+        .update(|gw| {
+            gw.responses_websocket = true;
+            Ok(())
+        })
+        .unwrap();
+    refresh_enabled(ctx).unwrap();
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(false));
+
+    let gen_before_force = connection_generation::read(&ctx.codex_home).unwrap();
+    let changed = force_enable_codex_websocket(ctx).unwrap();
+    assert!(changed);
+    assert_eq!(read_codex_custom_supports_websockets(&ctx.codex_home), Some(true));
+    assert_ne!(
+        connection_generation::read(&ctx.codex_home).unwrap(),
+        gen_before_force,
+        "一键同步应推进 connection_generation"
+    );
+}
+
+#[test]
+fn turning_responses_websocket_off_never_touches_unconnected_non_gateway_provider() {
+    let _state = crate::common::IsolatedTestState::new();
+    let fixture = responses_only_fixture(57453);
+    let ctx = &fixture.ctx;
+    let original = r#"model_provider = "third_party"
+
+[model_providers.third_party]
+name = "Third Party"
+base_url = "https://relay.example.com/v1"
+wire_api = "responses"
+supports_websockets = true
+"#;
+    let config_path = ctx.codex_home.join("config.toml");
+    std::fs::write(&config_path, original).unwrap();
+
+    // Codex 未接入网关时切换 responses_websocket 开关并刷新：绝不修改非网关用户配置。
+    for enabled in [true, false] {
+        ctx.gateway
+            .update(|gw| {
+                gw.responses_websocket = enabled;
+                Ok(())
+            })
+            .unwrap();
+        refresh_enabled(ctx).unwrap();
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+    }
 }

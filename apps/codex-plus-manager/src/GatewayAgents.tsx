@@ -11,8 +11,10 @@ import { AgentConfigButton, OpenAgentConfig } from "./AgentConfigEditor";
 import { agentDiagnosticPresentation, canReconnectAgent, diagnosticErrorLabel, diagnosticEvidenceLabel } from "./gateway-agent-safety";
 import {
   agentModels,
+  matchesGatewayAgent,
   agentPoolProviders,
   GROUP_MODEL_PREFIX,
+  groupDisplayName,
   bindingFromDraft,
   disabledGroup,
   strictTargetAvailable,
@@ -20,6 +22,7 @@ import {
   type MemoryTarget,
   draftFromBinding,
   modelDisplay,
+  orderGatewayAgents,
   ownPickerSection,
   parseContextWindow,
   visibleOwnModels,
@@ -37,20 +40,20 @@ import {
   type PickerSection,
   maskAccountName,
   relativeTime,
-  type ImageOption,
-  imageModelLabel,
   isFavoriteModel,
   toggleFavoriteModel,
   type GatewayResult,
   type OwnModels,
   shortProviderName,
+  isVsCodeChat,
   payloadForAgent,
 } from "./gateway-model";
 import { AppSelect } from "./AppSelect";
-import { GatewayNavContext, publishGatewayPayload, takeGatewayJump, useGatewayViewState } from "./gateway-store";
+import { GatewayNavContext, publishGatewayPayload, saveGatewayAgentOrder, takeGatewayJump, useGatewayViewState } from "./gateway-store";
+import { SortableRows, type SortableRowProps } from "./SortableRows";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
-import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxLoading, CxSection, CxStatusIcon, CxToolbar } from "./cx-layout";
 import { AutoTag, Avatar, ModelViewGlyph, Switch, avatarOf, loadFavorites, moveOptionFocus, saveFavorites, type Notify, type Run, AgentIcon } from "./gateway-ui";
 import { ProviderRowReadings, providerRowSubtitle } from "./ProviderRowReadings";
 import { enabledProvidersFirst, keepListOrder, poolProviderOn } from "./codex-unified-providers";
@@ -103,12 +106,13 @@ export function AgentsView({
   /** 嵌在别的页面的弹窗里：展开状态不和「Agent 接入」页共用。 */
   embedded?: boolean;
 }) {
+  const [search, setSearch] = useState("");
   const agents = payload?.agents ?? [];
   // 展开的那一行、「未接入」折叠状态在切换页签后保留；嵌在弹窗里时不和页面共用。
   // 从总览点某个 Agent 跳过来：展开那一行并滚到它（没接入的先展开「未接入」）。
   const [jumped] = useState(() => (embedded ? null : takeGatewayJump("agent")));
   const [expanded, setExpanded] = useGatewayViewState<string | null>(embedded ? null : "agents.expanded", null, jumped ?? undefined);
-  const connected = agents.filter((agent) => agent.enabled);
+  const connected = orderGatewayAgents(agents.filter((agent) => agent.enabled));
   // 没接入的通用 Agent（Codex / Claude / Grok 之外）收进「更多 Agent（实验）」：不再新增，已接入的照常在「已接入」里。
   const others = agents.filter((agent) => !agent.enabled && CORE_AGENTS.has(agent.agent));
   const experimental = agents.filter((agent) => !agent.enabled && !CORE_AGENTS.has(agent.agent));
@@ -126,7 +130,7 @@ export function AgentsView({
     if (jumped) document.querySelector(`[data-agent-row="${CSS.escape(jumped)}"]`)?.scrollIntoView({ block: "center" });
   }, [jumped]);
   const othersShown = othersOpen ?? connected.length === 0;
-  const row = (agent: GatewayAgentView) => (
+  const row = (agent: GatewayAgentView, sortable?: SortableRowProps) => (
     <AgentRow
       agent={agent}
       busy={busy}
@@ -139,12 +143,45 @@ export function AgentsView({
       onToggleExpand={() => setExpanded(expanded === agent.agent ? null : agent.agent)}
       payload={payload}
       run={run}
+      sortable={sortable}
     />
   );
+  const reorder = (ids: string[]) => {
+    try {
+      saveGatewayAgentOrder(ids);
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+      void notify(t("保存失败"), String(error), "failed");
+    }
+  };
   // 参照 Cursor 的 Customize：「已接入」「未接入」两节，每个 Agent 一行；选模型 + 打开开关就算接入，详情在行下展开。
-  const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map(row)}</CxCard>;
+  const list = (items: GatewayAgentView[]) => <CxCard className="gw-agent-card">{items.map((agent) => row(agent))}</CxCard>;
+  const toolbar = payload && !embedded ? (
+    <CxToolbar query={search} onQuery={setSearch} placeholder={t("搜索 Agent，如 DeepSeek Harness 或 dsh")} />
+  ) : null;
+  if (toolbar && search.trim()) {
+    // 单独渲染搜索结果，清空查询后恢复折叠与排序，避免在子集上重排隐藏的 Agent。
+    const matches = agents.filter((agent) => matchesGatewayAgent(agent, search));
+    const harness = matchesGatewayAgent({ agent: "dsh", name: "DeepSeek Harness" }, search);
+    return (
+      <div className="gw-agents cx-page">
+        {toolbar}
+        {matches.length ? list(matches) : (
+          <CxCard>
+            <CxEmpty
+              title={t("未找到匹配的 Agent")}
+              detail={harness
+                ? t("请先运行一次 dsh，确认配置在 ~/.dsh 或 DSH_HOME 指向的目录，或将 dsh 加入 PATH，再点击右上角刷新。")
+                : t("检查 Agent 是否已安装，再点击右上角刷新。")}
+            />
+          </CxCard>
+        )}
+      </div>
+    );
+  }
   return (
     <div className="gw-agents cx-page">
+      {toolbar}
       {!payload ? <CxCard><CxLoading rows={4} /></CxCard> : null}
       {payload && agents.length === 0 ? (
         <CxCard>
@@ -154,7 +191,15 @@ export function AgentsView({
           />
         </CxCard>
       ) : null}
-      {connected.length ? <CxSection count={connected.length} title={t("已接入")}>{list(connected)}</CxSection> : null}
+      {connected.length ? (
+        <CxSection count={connected.length} title={t("已接入")}>
+          {connected.length > 1 ? (
+            <CxCard className="gw-agent-card">
+              <SortableRows getId={(agent) => agent.agent} items={connected} onReorder={reorder} renderRow={row} />
+            </CxCard>
+          ) : list(connected)}
+        </CxSection>
+      ) : null}
       {/* 未接入的默认折叠，点标题展开；一个都没接入时直接展开，新用户不用再点一下。 */}
       {others.length ? (
         <CxSection
@@ -242,11 +287,13 @@ function AgentRow({
   run,
   notify,
   codexRun,
+  sortable,
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
   busy: string | null;
   codexRun?: CodexRunControls;
+  sortable?: SortableRowProps;
   expanded: boolean;
   onToggleExpand: () => void;
   onManage: (agent?: string) => void;
@@ -255,6 +302,7 @@ function AgentRow({
   notify: Notify;
 }) {
   // 路由组按 Agent 各自一份（#2972）：这一行的模型列表、默认模型只看这个 Agent 的路由组。
+  const allAgents = payload;
   payload = payloadForAgent(payload, agent.agent);
   const binding = payload?.gateway.bindings[agent.agent as GatewayAgentId];
   const [draft, setDraft] = useState<BindingDraft>(() => draftFromBinding(binding));
@@ -372,16 +420,18 @@ function AgentRow({
     : "";
 
   return (
-    <div className="gw-agent" data-agent-row={agent.agent} data-expanded={expanded}>
+    <div className="gw-agent" data-agent-row={agent.agent} data-expanded={expanded} ref={sortable?.rowRef} style={sortable?.style}>
       {/* 已接入时整行点击展开详情，模型下拉和开关各管各的。 */}
       <div
         className="gw-agent-row cx-row"
         data-clickable={connected}
+        data-dragging={sortable?.dragging || undefined}
         onClick={(event) => {
-          if (!connected || !event.currentTarget.contains(event.target as HTMLElement) || (event.target as HTMLElement).closest("button, a, input")) return;
+          if (!connected || !event.currentTarget.contains(event.target as HTMLElement) || (event.target as HTMLElement).closest("button, a, input, .cx-row-grip")) return;
           onToggleExpand();
         }}
       >
+        {sortable?.handle}
         <div className="cx-row-main">
           <span className="cx-row-icon gw-agent-icon-box">
             <CxStatusIcon tone={!connected ? undefined : diagnostic.tone === "error" ? "danger" : "ok"}>
@@ -494,7 +544,7 @@ function AgentRow({
         </div>
       </div>
       {expanded && connected ? (
-        <AgentDetail agent={agent} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
+        <AgentDetail agent={agent} allAgents={allAgents} notify={notify} busy={busy} draft={draft} onDisconnect={() => void disconnect()} onManage={onManage} onSave={(next) => void save(next)} payload={payload} run={run} />
       ) : null}
       {disconnectTarget ? (
         <AgentDisconnectDialog
@@ -529,12 +579,70 @@ function ResetModelSelections({ agent, busy, run }: { agent: GatewayAgentView; b
   );
 }
 
+/** 内置 Claude 只用当前 VS Code 绑定。本次选择只传给新窗口，不能写回独立客户端。 */
+function VsCodeClaudeLauncher({ agent, payload, busy, notify }: {
+  agent: GatewayAgentView;
+  payload: GatewayPayload | null;
+  busy: boolean;
+  notify: Notify;
+}) {
+  const [choice, setChoice] = useState("");
+  const [pending, setPending] = useState(false);
+  const models = agent.models ?? [];
+  const model = models.includes(choice) ? choice : models.includes(agent.defaultModel) ? agent.defaultModel : models[0];
+  // 仅替换组的展示名，点号、日期及供应商限定的模型 ID 与发现列表一致。
+  const label = (value: string) => groupDisplayName(payload, value) ?? value;
+  const title = t("内置 Claude 框架");
+  const open = async () => {
+    if (!model || busy || pending || !agent.enabled || !isVsCodeChat(agent.agent)) return;
+    setPending(true);
+    try {
+      if (!await appConfirm(
+        tf("用 {0} 打开独立的 VS Code 窗口。该窗口及其终端和扩展可使用本机网关令牌，请只打开受信任的项目。更换模型或令牌前请先完全退出此前的专用窗口。", [label(model)]),
+        { title, confirmText: t("打开独立窗口") },
+      )) return;
+      const result = await invoke<string>("launch_vscode_claude", { agent: agent.agent, model });
+      if (result === "requested") {
+        await notify(title, t("已请求打开独立窗口。请在本机 Agents 窗口选择 Claude 的 Anthropic 模型。首次使用可能需要按提示下载 SDK。"), "info");
+        return;
+      }
+      const message = result === "missingEditor" ? t("在标准安装位置找不到对应版本的 VS Code。")
+        : result === "notConnected" ? t("请先接入此版本的 VS Code 并启动本地网关。")
+        : result === "staleModel" ? t("模型列表已变化，请刷新后重新选择。")
+        : t("无法打开 VS Code 独立窗口。请检查安装位置和目录权限。");
+      await notify(title, message, "warning");
+    } catch {
+      await notify(title, t("无法打开 VS Code 独立窗口。请检查安装位置和目录权限。"), "failed");
+    } finally {
+      setPending(false);
+    }
+  };
+  if (!agent.enabled || !isVsCodeChat(agent.agent)) return null;
+  return (
+    <SetLine title={title} hint={t("需要支持原生 Claude SDK 的本机 VS Code。使用当前网关，独立保存窗口、扩展和 Claude 配置。")}>
+      {model ? <AppSelect
+        disabled={busy || pending}
+        label={title}
+        menuWidth={280}
+        onChange={setChoice}
+        options={models.map((value) => ({ value, label: label(value) }))}
+        value={model}
+      /> : null}
+      <button className="gw-secondary-button gw-set-line-button" disabled={!model || busy || pending} onClick={() => void open()} type="button">
+        {t("打开独立窗口")}
+      </button>
+    </SetLine>
+  );
+}
+
 /**
  * 展开的详情（行下展开，不跳页）：接入状态、用哪些供应商、Claude 档位，常用的就这几行；
  * 起名 / 审批 / 生图模型、未知模型名、默认窗口这些默认值大多数人不用改，收进「高级」。底部是改动的文件、查看差异、断开并还原。
  */
 function AgentDetail({
   agent,
+  allAgents,
+  notify,
   payload,
   draft,
   busy,
@@ -545,6 +653,8 @@ function AgentDetail({
 }: {
   agent: GatewayAgentView;
   payload: GatewayPayload | null;
+  allAgents: GatewayPayload | null;
+  notify: Notify;
   draft: BindingDraft;
   busy: string | null;
   run: Run;
@@ -622,6 +732,16 @@ function AgentDetail({
           ) : null}
         </SetLine>
       ) : null}
+      {isVsCodeChat(agent.agent) ? <>
+        <VsCodeClaudeLauncher key={agent.agent} agent={agent} payload={payload} busy={busy !== null} notify={notify} />
+        {/* 各自以完整数据筛选路由组。VS Code 的模型、令牌和绑定都不能套给其他 Agent。 */}
+        <SetLine title={t("Claude Code 扩展")} hint={t("内置 Claude 框架不读取此分组。请打开独立扩展面板，选模型会同时修改本机 Claude Code 配置。")}>
+          <AgentModelPicker agentId="claude" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+        <SetLine title={t("Codex 扩展")} hint={t("选模型会同时修改本机 Codex 配置。要在 Chat 使用扩展，请先打开上方的框架设置。")}>
+          <AgentModelPicker agentId="codex" payload={allAgents} busy={busy} run={run} notify={notify} />
+        </SetLine>
+      </> : null}
       {/* 供应商不再一家一个长标签铺三行：一排头像 + 「几家 · 几个模型」，名字在悬停提示里，点「挑选」改。 */}
       <SetLine hint={providerHint} title={t("用哪些供应商")} tooltip={usedNames.join("、")}>
         {used.length ? (
@@ -694,8 +814,11 @@ function AgentDetail({
           {t("高级")}
         </summary>
         {agent.ownModels ? <OwnModelsRow agent={agent} busy={busy} payload={payload} run={run} /> : null}
-        {/* 目前只有 Codex 自己会发生图请求；别的 Agent 有了生图工具再显示。 */}
-        {agent.agent === "codex" ? <ImageModelRow agent={agent.agent} busy={busy} payload={payload} run={run} /> : null}
+        {agent.agent === "codex" && openImageSettings ? (
+          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
+            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
+          </SetLine>
+        ) : null}
         {/* Codex 给会话起名时另开临时线程（首次用内置轻量模型，重新起名用会话当前模型），默认照原模型路由，可单独指定。 */}
         {agent.agent === "codex" ? (
           <SetLine hint={t("给会话起名用；不指定时跟 Codex 自己选的一样")} title={t("起名模型")} tooltip={t("Codex 给会话起名、重新起名的请求发给这个模型；不指定时照 Codex 自己选的模型路由")}>
@@ -758,7 +881,7 @@ function AgentDetail({
         {/* Codex 记忆提取与整合（#3718）：分别托管 config.toml 的 [memories].extract_model / consolidation_model 并严格路由，不静默回退。 */}
         {agent.agent === "codex" ? (
           <SetLine
-            hint={t("记忆提取用；不指定时保持 Codex 默认")}
+            hint={draft.memoryExtractModel?.trim() ? t("使用指定的供应商与模型，不自动换到其他供应商") : t("使用 Codex 原生设置或默认模型，不一定跟随主对话供应商")}
             title={t("记忆提取模型")}
             tooltip={t("指定后自动管理 config.toml 中 [memories] 的 extract_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
           >
@@ -777,7 +900,7 @@ function AgentDetail({
         ) : null}
         {agent.agent === "codex" ? (
           <SetLine
-            hint={t("记忆整合用；不指定时保持 Codex 默认")}
+            hint={draft.memoryConsolidationModel?.trim() ? t("使用指定的供应商与模型，不自动换到其他供应商") : t("使用 Codex 原生设置或默认模型，不一定跟随主对话供应商")}
             title={t("记忆整合模型")}
             tooltip={t("指定后自动管理 config.toml 中 [memories] 的 consolidation_model，并严格路由到所选供应商与模型；不可用时直接报错，不静默回退到其他供应商")}
           >
@@ -792,11 +915,6 @@ function AgentDetail({
               pinProvider
               value={draft.memoryConsolidationModel}
             />
-          </SetLine>
-        ) : null}
-        {agent.agent === "codex" && openImageSettings ? (
-          <SetLine title={t("生图模型")} hint={t("在工具与提示词中统一设置原生生图和 MCP 生图。")}>
-            <button className="cx-secondary" disabled={busy !== null} onClick={openImageSettings} type="button">{t("打开生图设置")}</button>
           </SetLine>
         ) : null}
         <SetLine hint={t("池里没有的模型名怎么处理")} title={t("未知模型名")}>
@@ -843,6 +961,30 @@ function AgentDetail({
             value={windowText}
           />
         </SetLine>
+        {agent.agent === "claude" ? (
+          <SetLine
+            title={t("自动模式判定模型")}
+            hint={t("仅在 Claude Code 发起本机判定时生效。所选模型会收到待审操作和上下文，可能额外计费。")}
+            tooltip={t("需要 Claude Code 2.1.302 或更新版本。配置后请新开会话。若客户端要求服务端判定，仍需人工确认或拒绝。")}
+          >
+            <TierPicker
+              emptyLabel={t("不单独指定")}
+              exclude={draft.poolExclude}
+              inactiveBlocksRequest
+              label=""
+              memoryTarget={draft.claudeAutoModeTarget}
+              onPick={(model, target) => onSave({ ...draft, claudeAutoModeModel: model, claudeAutoModeTarget: target })}
+              payload={payload}
+              pinProvider
+              value={draft.claudeAutoModeModel}
+            />
+          </SetLine>
+        ) : null}
+        {agent.agent === "claude" ? (
+          <SetLine title={t("在 /model 中显示聚合模型")} hint={t("保留内置档位，追加此 Agent 可用的模型和模型组。需要 Claude Code 2.1.242 或更新版本。")}>
+            <Switch pending={busy !== null} label={t("在 /model 中显示聚合模型")} on={draft.claudeModelPicker} onToggle={() => onSave({ ...draft, claudeModelPicker: !draft.claudeModelPicker })} />
+          </SetLine>
+        ) : null}
         {isClaude ? (
           <SetLine hint={t("非 claude-* 模型名时也照常发送 effort")} title={t("强制启用推理强度")} tooltip={t("非 claude-* 模型名时 Claude Code 默认不发 effort，打开后照常发送。")}>
             <Switch pending={busy !== null} label={t("强制启用推理强度")} on={draft.claudeEnableEffort} onToggle={() => onSave({ ...draft, claudeEnableEffort: !draft.claudeEnableEffort })} />
@@ -1328,62 +1470,6 @@ function withOwnSection(sections: PickerSection[], own: PickerSection | null): P
   if (!own) return sections;
   const custom = sections.findIndex((section) => section.key === "custom");
   return custom < 0 ? [...sections, own] : [...sections.slice(0, custom), own, ...sections.slice(custom)];
-}
-
-/** 一项生图选项的显示名：「ChatGPT Pro · GPT Image」。 */
-function imageOptionLabel(option: ImageOption): string {
-  return `${maskAccountName(shortProviderName(option.providerName))} · ${imageModelLabel(option.model, option.vendorPicks)}`;
-}
-
-/** Agent 详情里的「生图模型」：这个 Agent 的生图请求经网关发给谁。 */
-function ImageModelRow({ agent, payload, busy, run }: { agent: string; payload: GatewayPayload | null; busy: string | null; run: Run }) {
-  const value = payload?.gateway.imageModels?.[agent] ?? "";
-  const inlineUrls = !(payload?.gateway.imageKeepUrls ?? []).includes(agent);
-  const options = payload?.imageOptions ?? [];
-  const auto = payload?.imageAuto ?? null;
-  const known = value === "" || value === "off" || options.some((option) => option.id === value);
-  const items = [
-    { value: "", label: auto ? tf("自动 · {0}", [imageOptionLabel(auto)]) : t("自动"), hint: t("ChatGPT 账号优先，其次按池里的顺序每家试一次，优先用请求里写的模型") },
-    ...options.map((option) => ({
-      value: option.id,
-      label: imageOptionLabel(option),
-      hint: option.vendorPicks ? t("ChatGPT 后端自己选生图模型") : t("只发给这一家，失败不换"),
-    })),
-    ...(known ? [] : [{ value, label: tf("{0}（已不可用）", [value]), hint: t("所在的供应商已删除或关闭") }]),
-    { value: "off", label: t("关闭"), hint: t("生图请求直接报错") },
-  ];
-  return (
-    <>
-      <SetLine
-        hint={value === "" && !auto ? t("池里还没有能生图的模型：登录 ChatGPT 账号，或给供应商加上生图模型") : t("Codex 的生图请求发给谁")}
-        title={t("生图模型")}
-      >
-        <AppSelect
-          className="gw-image-select"
-          disabled={busy !== null}
-          label={t("生图模型")}
-          menuWidth={320}
-          onChange={(next) => void run(`image:${agent}`, "save_gateway_image_model", { agent, model: next }, t("保存生图模型"), true)}
-          options={items}
-          value={value}
-        />
-      </SetLine>
-      {value !== "off" ? (
-        <SetLine
-          hint={t("上游只给图片链接时，下载下来再交给 Codex")}
-          title={t("图片链接转成图片数据")}
-          tooltip={t("上游只返回图片链接时，本地服务把图下载下来转成图片数据再交给 Agent（Codex 只认图片数据）。关掉后原样转发链接。")}
-        >
-          <Switch
-            pending={busy !== null}
-            label={t("图片链接转成图片数据")}
-            on={inlineUrls}
-            onToggle={() => void run(`image-inline:${agent}`, "save_gateway_image_inline", { agent, enabled: !inlineUrls }, t("保存生图选项"), true)}
-          />
-        </SetLine>
-      ) : null}
-    </>
-  );
 }
 
 /** Agent 详情里的「自带模型」：模型下拉里列不列 Agent 自己的模型（直连，不经 Codex++）。 */

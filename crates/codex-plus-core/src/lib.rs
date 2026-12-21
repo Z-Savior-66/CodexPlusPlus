@@ -5,6 +5,7 @@ pub mod ads;
 pub mod aggregate_catalog;
 pub mod agent_cache;
 pub mod agent_mcp;
+pub mod management_agents;
 pub mod agent_collaboration;
 pub mod agent_pet;
 pub mod anthropic_bridge;
@@ -67,6 +68,7 @@ pub mod gateway;
 pub mod gemini_bridge;
 pub mod chatgpt_compat;
 pub mod chatgpt_compat_apply;
+pub mod chatgpt_history;
 pub mod grok_config;
 pub mod global_dictation;
 pub mod history_turn_recovery;
@@ -119,6 +121,7 @@ pub(crate) mod responses_exec;
 pub(crate) mod responses_exec_sse;
 pub(crate) mod responses_exec_transport;
 pub(crate) mod rollout_file;
+pub mod rollout_read_cache;
 pub mod routes;
 pub mod script_market;
 pub mod session_names;
@@ -132,6 +135,7 @@ pub mod settings;
 pub mod settings_catalog;
 pub mod skills;
 pub mod ssh_remote_loopback;
+pub mod ssh_provider;
 pub mod status;
 pub mod stepwise;
 pub mod newapi;
@@ -178,6 +182,11 @@ mod windows_taskbar;
 #[cfg(windows)]
 pub fn windows_create_no_window() -> u32 {
     windows_integration::CREATE_NO_WINDOW
+}
+
+/// 当前进程是否以 Windows 管理员（提权）身份运行；非 Windows 平台恒返回 `false`。
+pub fn windows_current_process_is_elevated() -> bool {
+    windows_integration::current_process_is_elevated()
 }
 
 #[cfg(windows)]

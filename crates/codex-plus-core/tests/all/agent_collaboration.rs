@@ -69,6 +69,8 @@ fn legacy_configuration_gets_a_default_without_enabling_workers_or_changing_mode
     ]}))
     .unwrap();
     assert_eq!(config.default_agent_id, "deepseek");
+    assert!(config.role_agents.is_empty());
+    assert!(serde_json::to_value(&config).unwrap().get("roleAgents").is_none());
     assert!(
         config
             .agents
@@ -134,12 +136,46 @@ fn task_roles_follow_work_type_and_can_be_selected_explicitly() {
 }
 
 #[test]
-fn old_database_exposes_antigravity_disabled_without_losing_existing_settings() {
+fn role_preview_requires_an_enabled_matching_target_and_approval() {
+    use codex_plus_core::gateway::store::AgentRole;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = store(&temp);
+    enable(&store, &["claude", "deepseek"]);
+    let mut config = store.config().unwrap();
+    for (role, id) in [("worker", "codex"), ("worker", "unknown"), ("other", "claude")] {
+        let mut invalid = config.clone();
+        invalid.role_agents.insert(role.into(), id.into());
+        assert!(store.save_config(invalid).is_err());
+    }
+    config.role_agents.insert("worker".into(), "claude".into());
+    store.save_config(config.clone()).unwrap();
+    let mut preview = request(&temp, "claude");
+    assert!(store.submit_by_role(preview.clone()).is_err());
+    preview.role = Some(AgentRole::Worker);
+    let task = store.submit_by_role(preview.clone()).unwrap();
+    assert!(task.requires_approval && task.role_mapped);
+    assert_eq!(task.status, "awaiting_approval");
+    assert!(!store.claim(&task.id).unwrap());
+
+    config.role_agents.insert("worker".into(), "deepseek".into());
+    store.save_config(config).unwrap();
+    assert!(store.submit_by_role(preview.clone()).is_err());
+    assert_eq!(store.task(&task.id).unwrap(), task);
+    let manual = store.submit(preview).unwrap();
+    assert_eq!(manual.agent_id, "claude");
+    assert!(!manual.role_mapped);
+}
+
+#[test]
+fn old_database_adds_disabled_cli_agents_without_losing_existing_settings() {
     let temp = tempfile::tempdir().unwrap();
     let store = store(&temp);
     let mut config = CollaborationConfig::default();
     config.enabled = true;
-    config.agents.retain(|agent| agent.id != "antigravity");
+    config.agents.retain(|agent| {
+        !matches!(agent.id.as_str(), "antigravity" | "workbuddy" | "trae")
+    });
     config.agents[1].model = "deepseek-account/custom-model".to_owned();
     config.agents[1].reuse_saved_auth = true;
     let payload = json!({"config": config, "tasks": []});
@@ -157,11 +193,16 @@ fn old_database_exposes_antigravity_disabled_without_losing_existing_settings() 
         .unwrap();
     drop(connection);
     let migrated = store.config().unwrap();
-    assert_eq!(migrated.agents.len(), 4);
+    assert_eq!(migrated.agents.len(), 6);
     assert_eq!(&migrated.agents[..3], &config.agents);
     assert!(migrated.enabled);
-    assert!(!migrated.agents[3].enabled);
-    assert_eq!(migrated.agents[3].id, "antigravity");
+    for (agent, id) in migrated.agents[3..].iter().zip(["antigravity", "workbuddy", "trae"]) {
+        assert_eq!(agent.id, id);
+        assert!(!agent.enabled);
+        assert!(!agent.reuse_saved_auth);
+        assert!(agent.model.is_empty());
+        assert!(agent.executable.is_empty());
+    }
     assert!(
         store.snapshot().unwrap()["tasks"]
             .as_array()
@@ -511,6 +552,7 @@ fn mcp_protocol_keeps_errors_per_request_and_never_exposes_configuration_mutatio
             "delegate_to_claude_code",
             "delegate_to_codex",
             "delegate_to_antigravity",
+            "ask_model",
             "delegate_task",
             "send_task",
             "wait_task",

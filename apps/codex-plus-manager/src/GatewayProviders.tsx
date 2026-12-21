@@ -23,7 +23,7 @@ import {
   usableResetCardCount,
 } from "./reset-card-operation";
 import { Check, ChevronRight, Copy, GripVertical, Pencil, Plus, RefreshCw, Search, X, Zap } from "lucide-react";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layout";
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
@@ -74,6 +74,7 @@ import {
 } from "./gateway-model";
 import { AgentIcon, Avatar, KeyCount, MemberStatusLabel, QuotaWindows, Switch, type Notify, type Run } from "./gateway-ui";
 import { AccountQuotaDetails } from "./ProviderQuotaPanel";
+import { modelClientSearch } from "./provider-form-model";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
 import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
@@ -122,6 +123,7 @@ export function poolProviderDeleteImpact(payload: GatewayPayload | null | undefi
       || refsModel(binding.claudeRoles?.sonnet, exclude)
       || refsModel(binding.claudeRoles?.haiku, exclude)
       || refsModel(binding.claudeRoles?.subagent, exclude)
+      || refsModel(binding.claudeAutoModeModel, exclude)
     ));
     const imageHit = imageModel.trim().toLowerCase().startsWith(prefix);
     if (directHit || bindingHit || imageHit) affectedAgents.push(agent.name);
@@ -197,7 +199,7 @@ const MODEL_CHIP_COLLAPSE = 8;
 /** 重置卡的时间只到分钟；缺失时间由调用方分别标注。 */
 function creditTime(value: number | null | undefined, missing: string): string {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return missing;
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 /**
@@ -803,7 +805,7 @@ export function ProviderAdder({
           directOnly={directOnly}
           notify={notify}
           onClose={onClose}
-          onCustom={() => { setCatalogOpen(false); setForm({ mode: "custom" }); }}
+          onCustom={(client) => { setCatalogOpen(false); setForm({ mode: "custom", client }); }}
           onLogin={(kind) => {
             setCatalogOpen(false);
             setLoggingIn(true);
@@ -1461,7 +1463,7 @@ function ProviderCatalog({
   notify: Notify;
   onClose: () => void;
   onPreset: (preset: GatewayPreset) => void;
-  onCustom: () => void;
+  onCustom: (client?: ReturnType<typeof modelClientSearch>) => void;
   onLogin: (kind: AccountKind) => void;
   onPasteAuthJson?: () => void;
   agentPicks: ReactNode;
@@ -1538,6 +1540,7 @@ function ProviderCatalog({
 
   // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
   const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
+  const client = modelClientSearch(needle);
   const visibleSections = activeCategory === "all" ? allSections : allSections.filter((section) => section.key === activeCategory);
   const scopeLabel = scope === "codex" ? "Codex" : scope === "claude" ? "Claude Code" : scope === "claude-desktop" ? "Claude Desktop" : null;
 
@@ -1563,7 +1566,7 @@ function ProviderCatalog({
             <Search className="h-4 w-4" />
             <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
           </label>
-          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+          <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
             <Plus className="h-3.5 w-3.5" />
             <span>{t("自定义配置")}</span>
           </button>
@@ -1617,10 +1620,13 @@ function ProviderCatalog({
           ))}
           {visibleSections.length === 0 ? (
             <div className="gw-empty">
-              <p>{t("没有匹配的供应商")}</p>
-              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={onCustom} type="button">
+              {client ? <>
+                <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
+                <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
+              </> : <p>{t("没有匹配的供应商")}</p>}
+              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
                 <Plus className="h-3.5 w-3.5" />
-                <span>{t("自定义配置")}</span>
+                <span>{client ? t("接入独立 API") : t("自定义配置")}</span>
               </button>
             </div>
           ) : null}

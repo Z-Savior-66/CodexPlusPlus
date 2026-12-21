@@ -97,9 +97,11 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
   `group/<组 id>` 按组展开；多家都有的裸模型名按它的自动组展开。
 - **Claude Code 用任意协议的上游**：Anthropic Messages 请求在网关里转成 Responses，
   再复用现有代理链路发往 Chat / Responses / Anthropic 上游；上游本身是 Anthropic 协议时原样转发。
-- **多 Key 轮换**：供应商填多个 Key（每行一个）时逐个展开成候选。429 冷却该 Key（按 Retry-After），
-  额度耗尽冷却更久，401 停用到 Key 被改掉，连续 5xx 熔断供应商 60 秒；400/413/422 不切换。
+- **多 Key 轮换**：供应商填多个 Key（每行一个）时逐个展开成候选。429、额度耗尽和连续 5xx 只影响本次请求使用的供应商、凭据、上游模型和用途。
+  自动审批（`codex-auto-review`）即使改发到与普通对话相同的模型，也有独立的冷却和熔断记录。普通订阅额度耗尽不会阻断审批。显式设置的额度限制、凭据停用、认证失败和并发限制仍然生效。
+  连续 5xx 熔断对应通道 60 秒，400/413/422 不切换。
   默认「会话粘性」，同一会话固定一个 Key，保护上游 prompt cache。
+  在共享供应商「测试」中选定模型和凭据。上游测试成功但仍有本地限流时，可点「复测并恢复此模型」。再次测试可能计费，只有收到完整的文字回复才会解除本次模型及凭据之前的本地 429。不会清除新发生的限流、余额或订阅额度限制、鉴权错误、其它模型及审批通道的冷却。
 - **组**：网关自己的组，在「路由」页新建（Agent 里以 `group/<id>` 选）。成员是池里的模型（`<供应商 id>/<模型>` 或裸模型名）、别的组（可嵌套，
   出现环会跳过），或带 `*` 的通配符（按 `<供应商 id>/<模型>` 或模型名匹配池里现有的模型，上游新增的自动算进来）。
   Agent 把组当一个模型来选。
@@ -121,6 +123,59 @@ Codex++ 专注做 Codex 与 Claude 的增强，网关在后台做多 Key、故�
   官方登录账号不能复制，列表里直接「去登录」。命令 `import_gateway_providers`，聚合转换见 `apply::import_codex_aggregate`。
 - **订阅额度**：ChatGPT 订阅账号读每次响应的 `x-codex-*` 头，并每 10 分钟查 `wham/usage`；Copilot 查
   `copilot_internal/user` 的本月高级请求。只在内存（`gateway::quota`），供应商池的账号行显示剩余比例和各窗口重置时间。
+
+## VS Code Chat 和客户端内置额度
+
+**在 VS Code 切换框架后找不到模型。** 「VS Code Chat」写入本机的 `chatLanguageModels.json` 与 `chat.defaultModel`。在本地 Copilot 框架下选 `codexplus` 分组，必要时执行 `Developer: Reload Window`。新版使用 `customendpoint` 与 `chat-completions`，旧版 Copilot Chat 可能使用 `customoai`。更改协议字段不会替 Claude 或 Codex 框架完成认证。使用这两个框架时，请按各自的要求登录或配置模型。要接入独立的 Claude Code 或 Codex 客户端，在「Agent 接入」里分别选择对应的 Agent。
+
+**在 VS Code 内置 Claude 中使用网关模型（#3839）。** 在「Agent 接入」启用 VS Code Chat 或 Insiders，保存供应商和模型。展开同一行，在「内置 Claude 框架」选择模型，确认「打开独立窗口」。在新窗口的本机 Agents 会话选择 Claude，并在 Anthropic 组选择该模型。首次使用时按 VS Code 提示安装官方 SDK。到网关查看该 VS Code 绑定的请求可以确认走向。需要版本支持[内置 Claude 的原生模型](https://github.com/microsoft/vscode-docs/blob/main/docs/agents/run/agent-harnesses.md)，且组织允许使用该框架与自带模型。找不到 Claude 时检查 `chat.agentHost.claudeAgent.enabled`。旧版本、仅允许 Copilot 的工作区及远程宿主不适用。
+
+- [专用用户目录](https://code.visualstudio.com/docs/configure/command-line#_isolating-vs-code-instances)按版本复用，扩展目录和 Claude 配置目录也独立。切换模型或轮换令牌后先退出此前的专用窗口，再从这里启动。普通窗口、独立 Claude Code 配置和网关默认模型保持原样。支持标准安装路径。
+- 启动环境传给[原生 SDK](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeSdkOptions.ts)的是对应 VS Code 的回环地址、本机绑定令牌和[所选模型](https://code.claude.com/docs/en/model-config)，并开启[网关模型发现](https://code.claude.com/docs/en/llm-gateway)。网关处理 Messages 和 Chat Completions 的转换。选择支持工具调用的模型。窗口、扩展和集成终端可能继承令牌，请只打开受信任的项目。断开接入会停用该绑定。
+
+- 独立窗口通过 `ANTHROPIC_CUSTOM_HEADERS` 标识[网关模型发现](https://code.claude.com/docs/en/llm-gateway-protocol#model-discovery)请求，通过 `ANTHROPIC_AUTH_TOKEN` 传递[本机绑定令牌](https://code.claude.com/docs/en/authentication)。VS Code 的原生 SDK 会关闭非必要流量，完整的网关发现需要其内置的 Claude Code 至少为 2.1.257。列表受组织策略和 SDK 本地缓存影响，请在 Anthropic 分组核对实际选择。网关将模型名映射为稳定的 Claude 传输名，避免 [VS Code 规范化点号、日期后缀](https://github.com/microsoft/vscode/blob/main/src/vs/platform/agentHost/node/claude/claudeModelId.ts)后指向其他模型。模型组显示当前 Agent 的组名，普通 Copilot 仍用原名。消息和 Token 计数都按调用方绑定选择上游，并在向外发送时遵守已启用的脱敏规则。已从该绑定移除的传输名会被拒绝，请刷新模型列表后重选。
+
+按 [VS Code 的模型提供方说明](https://code.visualstudio.com/docs/agent-customization/model-providers)，Copilot Agent Host 支持自带模型的实验开关 `chat.agentHost.byokModels.enabled`。即使另行启用远程直连端点，远程宿主也只会收到它能访问的公网 HTTPS 地址。本机的回环端点仅适用于本地会话。Codex++ 不会自动开启这些选项或把本地服务暴露到公网。
+
+**让其他 Agent 按次指定模型。** 从已接入协作 MCP 的 Codex 或 Claude Code 调用 [`ask_model`](agent-collaboration.md#从另一个-agent-指定模型提问3779)，传入目标 CLI、模型 ID 和文字。每次在管理器核对问题、目标及计费后批准。此操作不会更改默认模型，也不会把当前项目作为工作目录。
+
+**在其他 Agent 中委派给 WorkBuddy 或 TRAE。** 在「Agent 协作 → 子 Agent」中按需启用 WorkBuddy Code 或 TRAE CLI。先在本机安装并登录对应的官方 CLI，路径留空时查找 `codebuddy` 或 `traecli`，也可以指定可信的可执行文件绝对路径。模型留空使用该 CLI 的默认值。两项默认关闭，升级不会更改已选的默认子 Agent。
+
+- 在已接入协作 MCP 的 Codex、Claude Code 等客户端使用 `delegate_task`，传入 `agentId` 为 `workbuddy` 或 `trae`、完整的 `prompt` 和受信任的绝对目录 `cwd`。先在管理器确认任务，再用 `get_task` 或 `wait_task` 获取结果。续聊使用原任务的 `continueTaskId`，执行器和目录要相同。
+- [WorkBuddy Code](https://www.workbuddy.ai/docs/zh/cli/headless) 使用非交互问答，禁用内置工具并限制 MCP 加载。[TRAE CLI](https://docs.trae.cn/cli_non-interactive-execution?lang=zh) 使用只读沙箱分析，可以读取工作区。提示词由标准输入交给目标 CLI，可能随工作区上下文发往它配置的服务。请先确认目录、内容和所用账号。费用与积分由该 CLI 的登录、模型和服务规则决定。
+- 网关不提取桌面登录凭据，不把内置积分转成通用 API。要用同一个模型接入多个客户端，需另行取得服务商允许外部使用的 API 地址和 Key，在「供应商」中添加，再为各 Agent 选择该供应商或模型组。
+
+## 获取模型时返回 403 或余额不足
+
+在「共享供应商 → 模型」选择「获取模型使用的 Key」，再点「从上游同步」。添加供应商时也可以从多行 Key 中指定本次查询使用的那一行。仅发给当前供应商，选择本身不发送请求，不改动默认 Key 或轮换顺序。多 Key 可见的模型可能不同，移除现有模型需要单独勾选。仅有一把 Key 的供应商沿用原来的同步规则。
+
+在纯 API 直连编辑器的「模型」页，配置了多把 Key 时，同样可以按序号选择这次拉取目录的 Key，再点「从上游获取」。不切换对话使用的活动 Key，也不会自动尝试其他 Key。
+
+上游明确返回余额不足时，需要检查该 Key 所属账户的余额或令牌额度。若只有模型列表接口受限、已知该 Key 能调用对话接口，可手动输入准确的模型标识并回车，再到「测试」核对。手动添加不能解除账户限制。
+
+## 恢复直连或自行管理 Codex
+
+「连接与供应商」里的「直连」先显示可选项。点某家「使用」才切到这家。要回到接入之前的配置，点「预览断开并还原」，逐项检查差异后再确认。只有仍需协议转换、模型路由、独立代理或请求改写等功能的直连供应商才需要本地转发。可在「需 Codex++」上查看原因。切换或还原后，已运行的 Codex 可能需要重启才能读到新设置。
+
+如果只希望使用增强功能，先确认当前已经直连，再在「更多供应商操作」选择「自行管理 Codex 配置」。这会关闭供应商配置切换，保留现有文件。关闭不会自动还原旧地址，也不会让依赖本地转发的供应商变成原生直连。
+
+若重启后仍缺少原生模型，点页顶的「检查模型目录」。它只尝试识别当前供应商在当前 Codex 主目录下的受管文件。确认后只在根级 `model_catalog_json` 原行开头加 `# `，文件、当前 `model`、登录信息和其他设置都保留。重启 Codex 再查看模型列表。取消该行注释即可恢复。外部目录、软链接、其他供应商的目录和预览后变更的文件不会被改写。实际可用的模型仍取决于账号权限和上游。
+
+## SSH 远端临时跟随本机供应商（实验）
+
+在「Codex → 连接与供应商 → SSH 远端跟随供应商」选择已登记的服务器。列表只取自 Codex 的 SSH 连接记录。启动前会显示目标和授权范围，平时读取状态不连服务器。首次启用或还原后，已在运行的远端 Codex 可能需要断开再连接才能重读配置。
+
+- 需要本机系统 OpenSSH，已在本机验证并保存的远端主机指纹，非交互式登录和允许反向转发的可信 Linux 服务器。远端需有 Python 3.11+、私有且可写的 `$HOME/.codex` 目录及可读的 `/proc/net/tcp`。程序不安装软件、不接受未知主机指纹，不转发 SSH Agent。详见 [OpenSSH 反向转发](https://man.openbsd.org/ssh.1#R) 和 [OpenSSH 客户端选项](https://man.openbsd.org/ssh_config.5)。
+- 确认后通过 SSH 建立单独的回环转发。远端会检查实际监听地址，只在远端备份 `config.toml` 并临时选择 `codex_plus_ssh`。远端配置内容不传回本机，不读写远端 `auth.json`，不复制本机的 API Key 和登录令牌。为避免歧义，使用顶层 `profile`、目录或配置文件是软链接、配置异常和同名供应商冲突时会拒绝接入。
+- 只有带本次连接临时令牌的 HTTP POST `/v1/responses` 与 `/v1/responses/compact` 可用。临时令牌在远端配置文件内，能读取该文件的人在连接期间可以使用本机额度。只在可信独享服务器启用。请保持管理器运行，单次只支持一个远端。
+- 新请求使用本机当前直连供应商的默认模型或网关绑定的默认模型。直连未设默认模型时优先取模型列表首项，没有列表时沿用远端请求名。本机切换后下一次请求就会重新选择，不需要重新写入远端。远端模型选择器、历史会话数据库和原有模型目录不改动。无法保证客户端能跨不同供应商恢复所有历史会话或复用加密推理状态。
+- 点「断开并还原」或关闭管理器会结束授权。远端脚本在输入流关闭或 45 秒没有心跳时尝试还原；下次连接也会检查未完成的还原。未改动时按原始字节恢复，原先没有配置文件时还原为空文件。其他项目设置变化时仅移除本次受管段。如果连受管段也被改动，程序会保留文件并报冲突，请在远端对照 `config.toml.codex-plus-ssh.bak` 恢复；最后一份备份留在远端，权限为 0600。
+
+## 在 Linux 上查找 DeepSeek Harness
+
+在「本地服务 → Agent 接入」搜索 `dsh`，结果包含折叠的实验 Agent。刚安装时点右上角刷新，立即重新探测。检测不会执行命令，也不会为了显示入口创建配置。
+
+桌面启动器可能没有加载终端的 PATH。除了 PATH 和 `~/.local/bin` 等常用路径，Linux 还会检查 `~/bin`、pnpm 的目录（含 `PNPM_HOME`）、npm 自定义前缀的 `bin`、mise 和 asdf 的 shims。自定义位置可先运行一次 dsh，让它生成 `~/.dsh`，或给启动管理器的进程设置正确的 `DSH_HOME` 后重新打开。
 
 ## 通用 Agent
 
@@ -207,6 +262,8 @@ Agent 打开「接入」后，池里所有打开的供应商的模型和所有�
 关掉开关时托盘恢复原来的点击行为。
 
 ## 代理设置（新旧两套）
+
+Windows 上，供应商显式指定的代理或直连优先。未指定时按上游实际地址求系统代理。回环请求保留在本机，系统返回一组代理时按目标协议取首个适用的地址。PAC 明确要求直连时，不会再被外层代理环境变量覆盖。转发路径只处理明确配置的 PAC，不主动探测 WPAD。PAC 结果按上游源缓存至多 30 秒。参见 [WinHTTP 的代理结果格式](https://learn.microsoft.com/en-us/windows/win32/api/winhttp/ns-winhttp-winhttp_proxy_info)。
 
 - **新旧共用**（「本地服务 → 服务与接入」的「本地服务选项」和下面的「请求避震」）：本地服务状态、请求体上限、请求避震。网关与旧版
   本地协议代理跑在同一个本地服务里，这些设置对两套同时生效；Claude Code 经网关的请求也走请求避震。
@@ -295,3 +352,28 @@ Agent 打开「接入」后，池里所有打开的供应商的模型和所有�
 
 测试：`tests/gateway_e2e.rs`（真实 helper + 模拟上游）、`tests/gateway_apply.rs`、
 `tests/gateway_forced_relay.rs`，以及各模块内单元测试。
+
+### 在管理器里打开 Skydive（#3869）
+
+在 macOS 或 Windows 的管理器中进入「供应商」，找到 Skydive。点「检查安装」只检查系统和本机安装位置，不启动桌面端，也不判断账号资格。找不到桌面端、安装缺少组件和目录读取受限会分别提示。旧版 Codex 与新版 ChatGPT 同时安装时，若原路径缺少 Skydive，可另点「打开另一版本」临时使用含组件的安装，原启动路径保留。
+
+点「打开 Skydive」后由 ChatGPT 处理请求。初次使用请在官方窗口完成设置。管理器不会申请屏幕、麦克风或辅助功能权限。macOS 用户也可从下方的「设置 Computer Use」进入独立的工具接入页，让支持工具调用的第三方模型通过客户端使用电脑操作。进入设置不会自动授权或开启控制。
+Skydive 属于 ChatGPT 桌面功能，不能通过模型同步或中转 Key 开通。Mac 需要 macOS 26 或更高版本。
+如果没有窗口，请确认安装的是新版 ChatGPT，检查应用路径、登录身份和工作区权限。
+支持范围见 [OpenAI 使用说明](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)。
+
+### DeepSeek 回复里的思考标签（#3870）
+
+原生 Responses（含 WebSocket）即使使用模型别名，也会识别助手消息开头连续成对的
+`<think>…</think>`，Chat Completions 兼容转换也支持多段与工具边界。
+思考进入独立 reasoning 项，普通正文仍可边生成边显示。正文中的同名标签、缩进或围栏代码、工具参数保持原样。
+为避免大段未闭合文本占满内存，探测限制在前缀 4 MiB、256 段之内。
+仅收到推理、断流、单独的 `[DONE]` 都不能代替原生 Responses 的完整成功事件。
+
+### 自定义直连供应商保留桌面登录（#3716、#3852）
+
+如果已经在桌面端登录 ChatGPT，管理器的「供应商 → Codex 登录身份」会列出已保存账号。
+未收录的真实账号可选择「保存并使用当前 ChatGPT 登录」，点击「应用」才保存到本机，并保留现有中转 Key。
+若桌面登录在确认期间变化，请刷新后重新选择。仅有 API Key、虚拟账号或无法识别的登录不提供此选项。
+直连供应商须自带请求凭据。聚合模式下旧版写入的真实账号元数据缺失时，可选择「修复登录标记」。
+应用后退出所有 Codex 实例并重新启动。Dot 等云端能力仍受官方账号、工作区权限和云会话设置限制。

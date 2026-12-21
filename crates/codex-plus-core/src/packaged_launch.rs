@@ -680,34 +680,130 @@ pub fn classify_existing_codex_process(
     }
 }
 
+/// 虚拟账号（ChatGPT 兼容服务）证书公钥白名单启动参数前缀（与 `launcher.rs` 共用）。
+pub const CHATGPT_COMPAT_SPKI_ARG_PREFIX: &str = "--ignore-certificate-errors-spki-list=";
+
+/// 已有同包主进程挡住本次启动的原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockingMainInstanceReason {
+    /// 没带本次调试端口（或带了别的端口）。
+    MissingDebugPort,
+    /// 虽带本次调试端口，但虚拟账号证书/启动环境参数与本次预期不一致（例如刚开启/关闭
+    /// 虚拟账号或证书已更新）；直接复用旧进程无法注入新的 `CODEX_CA_CERTIFICATE` /
+    /// `CODEX_API_BASE_URL` 与 SPKI 白名单（issue #3840）。
+    CompatArgsMismatch,
+}
+
+/// 已识别出的挡路主进程集合及其阻挡原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockingMainInstances {
+    pub process_ids: Vec<u32>,
+    pub reason: BlockingMainInstanceReason,
+}
+
+/// 从本次启动附加参数中提取预期的虚拟账号 SPKI 参数（若未启用虚拟账号则为 `None`）。
+pub fn expected_compat_spki_arg(launch_args: &[String]) -> Option<&str> {
+    launch_args
+        .iter()
+        .map(|arg| arg.trim_matches('"'))
+        .find(|arg| arg.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX))
+}
+
+/// 判断已有主进程的命令行是否与本次虚拟账号 SPKI 参数一致。
+pub fn command_line_matches_compat_spki(
+    command_line: &str,
+    expected_spki_arg: Option<&str>,
+) -> bool {
+    let actual = command_line
+        .split_whitespace()
+        .map(|token| token.trim_matches('"'))
+        .find(|token| token.starts_with(CHATGPT_COMPAT_SPKI_ARG_PREFIX));
+    actual == expected_spki_arg
+}
+
 /// 会挡住本次带调试端口启动的主实例进程 PID（纯逻辑，读命令行通过参数注入）。
 ///
-/// 只认「确定是没带本次端口的主进程」：命令行读不到、子进程、多开实例都不算，宁漏不误——
-/// 误判的代价是用户明明能启动却被拦下。本次启动自带 `--user-data-dir`（用户在附加参数里
-/// 指定了数据目录）时，与默认目录的主实例不共用单实例锁，直接返回空。
+/// 识别两类挡路主进程：
+/// 1. 确定没带本次调试端口的主进程（issue #2764）；
+/// 2. 虽带本次调试端口，但虚拟账号 SPKI 参数与本次启动不一致的主进程（issue #3840）：
+///    Electron 单实例锁会把新启动交给旧进程后立即退出，旧进程既不会获得新的
+///    `CODEX_CA_CERTIFICATE` / `CODEX_API_BASE_URL`，也不会更新 SPKI 白名单。
+///
+/// 命令行读不到、子进程、多开实例都不算，宁漏不误——误判的代价是用户明明能启动却被拦下。
+/// 本次启动自带 `--user-data-dir`（用户在附加参数里指定了数据目录）时，与默认目录的主实例
+/// 不共用单实例锁，直接返回空。
 #[cfg(any(windows, test))]
 pub fn main_instances_blocking_debug_launch(
     candidates: impl IntoIterator<Item = u32>,
     debug_port: u16,
     launch_args: &[String],
-    mut command_line: impl FnMut(u32) -> Option<String>,
+    command_line: impl FnMut(u32) -> Option<String>,
 ) -> Vec<u32> {
+    blocking_main_instances_for_debug_launch(candidates, debug_port, launch_args, false, command_line)
+        .map(|blocking| blocking.process_ids)
+        .unwrap_or_default()
+}
+
+/// 同 [`main_instances_blocking_debug_launch`]，并结合 CDP 端口探测区分阻挡原因（纯逻辑）。
+///
+/// - 当已有主进程虽监听了本次调试端口、但虚拟账号 SPKI 参数与预期不一致时，**即使
+///   `cdp_endpoint_available` 为 true 也必须拦截**：正是旧进程在占着该调试端口，复用它
+///   会导致 `codex app-server` 缺少 `CODEX_CA_CERTIFICATE` 连不上 `localhost:8000`
+///   （触发 432 `Workspace routing is unavailable` / 无法加载工作空间设置，issue #3840）；
+/// - 仅缺少调试端口时沿用原有行为：`cdp_endpoint_available` 为 true 时交回复用，不误拦。
+#[cfg(any(windows, test))]
+pub fn blocking_main_instances_for_debug_launch(
+    candidates: impl IntoIterator<Item = u32>,
+    debug_port: u16,
+    launch_args: &[String],
+    cdp_endpoint_available: bool,
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Option<BlockingMainInstances> {
     if launch_args
         .iter()
         .any(|arg| arg.trim_start_matches('"').starts_with("--user-data-dir"))
     {
-        return Vec::new();
+        return None;
     }
-    let mut ids = candidates
-        .into_iter()
-        .filter(|process_id| {
-            classify_existing_codex_process(command_line(*process_id).as_deref(), debug_port)
-                == ExistingCodexProcess::MainWithoutDebugPort
-        })
-        .collect::<Vec<_>>();
-    ids.sort_unstable();
-    ids.dedup();
-    ids
+    let expected_spki = expected_compat_spki_arg(launch_args);
+    let mut missing_port_ids = Vec::new();
+    let mut compat_mismatch_ids = Vec::new();
+    for process_id in candidates {
+        let Some(cmd) = command_line(process_id) else {
+            continue;
+        };
+        match classify_existing_codex_process(Some(cmd.as_str()), debug_port) {
+            ExistingCodexProcess::MainWithoutDebugPort => missing_port_ids.push(process_id),
+            ExistingCodexProcess::MainWithDebugPort => {
+                if !command_line_matches_compat_spki(&cmd, expected_spki) {
+                    compat_mismatch_ids.push(process_id);
+                }
+            }
+            ExistingCodexProcess::Child
+            | ExistingCodexProcess::IsolatedInstance
+            | ExistingCodexProcess::Unknown => {}
+        }
+    }
+    if !compat_mismatch_ids.is_empty() {
+        if !cdp_endpoint_available {
+            compat_mismatch_ids.extend(missing_port_ids);
+        }
+        compat_mismatch_ids.sort_unstable();
+        compat_mismatch_ids.dedup();
+        return Some(BlockingMainInstances {
+            process_ids: compat_mismatch_ids,
+            reason: BlockingMainInstanceReason::CompatArgsMismatch,
+        });
+    }
+    if !missing_port_ids.is_empty() && !cdp_endpoint_available {
+        missing_port_ids.sort_unstable();
+        missing_port_ids.dedup();
+        return Some(BlockingMainInstances {
+            process_ids: missing_port_ids,
+            reason: BlockingMainInstanceReason::MissingDebugPort,
+        });
+    }
+    None
 }
 
 /// 两个 exe 路径是否属于同一个 MSIX 包族（同名 + 同发布者，版本 / 架构可以不同）。
@@ -740,6 +836,59 @@ fn windows_apps_package_family(path: &str) -> Option<(String, String)> {
     (!name.is_empty() && !publisher_id.is_empty()).then_some((name, publisher_id))
 }
 
+/// 从 `…\WindowsApps\<Name>_<Version>_<Arch>_<ResourceId>_<PublisherId>\…` 取出 `<Version>`（小写）。
+#[cfg(any(windows, test))]
+pub fn windows_apps_package_version(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    let (_, after) = normalized.split_once("\\windowsapps\\")?;
+    let package_full_name = after.split('\\').next()?;
+    let segments = package_full_name.split('_').collect::<Vec<_>>();
+    if segments.len() < 5 {
+        return None;
+    }
+    let version = segments.get(1)?.trim();
+    (!version.is_empty()).then(|| version.to_string())
+}
+
+/// 找出受管打包版 Codex 退出后仍在运行的同包族替代主进程 PID（issue #3823）。
+///
+/// 用于区分「Codex 自动更新后由新版本进程正常接管」与「真正崩溃退出」：
+/// - 排除刚刚退出的旧 PID；
+/// - 排除 Electron 子进程（`--type=`）与带 `--user-data-dir` 的隔离多开实例；
+/// - 读到命令行时，只要是同包族的主进程即视为接替（不只依赖 `--codex-update-attempt`）；
+/// - 即使权限受限读不到新进程命令行，只要路径属于同包族且 MSIX 版本号已变化，也识别为更新接替。
+#[cfg(any(windows, test))]
+pub fn replacement_packaged_codex_main_pids(
+    candidates: impl IntoIterator<Item = (u32, String)>,
+    old_executable: &str,
+    exited_pid: Option<u32>,
+    debug_port: u16,
+    mut command_line: impl FnMut(u32) -> Option<String>,
+) -> Vec<u32> {
+    let old_version = windows_apps_package_version(old_executable);
+    let mut ids = candidates
+        .into_iter()
+        .filter(|(pid, _)| Some(*pid) != exited_pid)
+        .filter(|(pid, path)| {
+            match classify_existing_codex_process(command_line(*pid).as_deref(), debug_port) {
+                ExistingCodexProcess::MainWithoutDebugPort
+                | ExistingCodexProcess::MainWithDebugPort => true,
+                ExistingCodexProcess::Child | ExistingCodexProcess::IsolatedInstance => false,
+                ExistingCodexProcess::Unknown => {
+                    let candidate_version = windows_apps_package_version(path);
+                    old_version.is_some()
+                        && candidate_version.is_some()
+                        && candidate_version != old_version
+                }
+            }
+        })
+        .map(|(pid, _)| pid)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 /// 已有主实例挡住启动时给用户看的提示。
 pub fn existing_main_instance_blocks_launch_message(
     debug_port: u16,
@@ -757,6 +906,30 @@ pub fn existing_main_instance_blocks_launch_message(
          如果它与本次启动共用用户数据目录，新进程可能将请求交给已有实例后退出，\
          导致本次端口无法注入。关闭窗口或托盘图标消失并不代表主进程已退出。\
          可以在 Codex++ 中点击「重启 Codex」尝试恢复；无法确认目标身份时会保留进程并提示原因。"
+    )
+}
+
+/// 已有主实例虽带调试端口、但虚拟账号（本地账号）证书/启动环境不一致时给用户看的提示（issue #3840）。
+pub fn existing_main_instance_compat_mismatch_message(
+    executable_name: &str,
+    process_ids: &[u32],
+    compat_enabled: bool,
+) -> String {
+    let ids = process_ids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let state_hint = if compat_enabled {
+        "未携带当前虚拟账号（本地账号）所需的本地证书与后端环境变量"
+    } else {
+        "仍携带旧的虚拟账号（本地账号）证书参数，而当前设置已关闭虚拟账号"
+    };
+    format!(
+        "检测到正在运行的同包 Codex 主进程（{executable_name}，PID {ids}）{state_hint}。\
+         直接复用已有窗口无法更新运行中进程的证书信任与环境变量，继续使用可能出现\
+         「无法加载工作空间设置 / 432 Workspace routing is unavailable」。\
+         请在 Codex++ 中点击「重启 Codex」以重新启动并应用新的登录身份配置。"
     )
 }
 
@@ -2583,6 +2756,123 @@ mod tests {
     }
 
     #[test]
+    fn main_instances_blocking_debug_launch_detects_compat_spki_mismatch_on_same_debug_port() {
+        let spki = "--ignore-certificate-errors-spki-list=abc123==".to_string();
+        let old_spki = "--ignore-certificate-errors-spki-list=old999==";
+        // 已有主进程开了本次调试端口，但未带虚拟账号 SPKI 参数（切换虚拟账号前已启动）→ 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [101],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            vec![101]
+        );
+        // 证书指纹变化导致 SPKI 不一致 → 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [102],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {old_spki}")),
+            ),
+            vec![102]
+        );
+        // 虚拟账号已关闭，但旧主进程仍带着旧 SPKI 参数 → 必须拦截。
+        assert_eq!(
+            main_instances_blocking_debug_launch(
+                [103],
+                9229,
+                &[],
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {spki}")),
+            ),
+            vec![103]
+        );
+        // 端口与 SPKI 完全一致 → 允许复用。
+        assert!(
+            main_instances_blocking_debug_launch(
+                [104],
+                9229,
+                std::slice::from_ref(&spki),
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229 {spki}")),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn blocking_main_instances_still_flags_compat_mismatch_when_cdp_endpoint_is_available() {
+        let spki = "--ignore-certificate-errors-spki-list=abc123==".to_string();
+        // 旧进程就在监听 9229（cdp_endpoint_available = true），但缺虚拟账号 SPKI：
+        // 必须仍返回 CompatArgsMismatch，不能因端口可连而静默复用旧进程（issue #3840）。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [201],
+                9229,
+                std::slice::from_ref(&spki),
+                true,
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            Some(BlockingMainInstances {
+                process_ids: vec![201],
+                reason: BlockingMainInstanceReason::CompatArgsMismatch,
+            })
+        );
+        // 缺少调试端口时保持既有语义：cdp_endpoint_available = true 时不拦，false 时拦。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [202],
+                9229,
+                &[],
+                true,
+                |_| Some(STORE_EXE.to_string()),
+            ),
+            None
+        );
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [202],
+                9229,
+                &[],
+                false,
+                |_| Some(STORE_EXE.to_string()),
+            ),
+            Some(BlockingMainInstances {
+                process_ids: vec![202],
+                reason: BlockingMainInstanceReason::MissingDebugPort,
+            })
+        );
+        // 带 --user-data-dir 的隔离启动不受主进程 SPKI 状态影响。
+        assert_eq!(
+            blocking_main_instances_for_debug_launch(
+                [201],
+                9229,
+                &[spki, "--user-data-dir=C:\\custom".to_string()],
+                true,
+                |_| Some(format!("{STORE_EXE} --remote-debugging-port=9229")),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn compat_mismatch_message_guides_user_to_restart_codex() {
+        let enabled_msg =
+            existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], true);
+        assert!(enabled_msg.contains("ChatGPT.exe"));
+        assert!(enabled_msg.contains("28480"));
+        assert!(enabled_msg.contains("虚拟账号"));
+        assert!(enabled_msg.contains("重启 Codex"));
+        assert!(enabled_msg.contains("432"));
+
+        let disabled_msg =
+            existing_main_instance_compat_mismatch_message("ChatGPT.exe", &[28480], false);
+        assert!(disabled_msg.contains("已关闭虚拟账号"));
+        assert!(disabled_msg.contains("重启 Codex"));
+    }
+
+    #[test]
     fn package_family_match_ignores_version_but_not_other_packages() {
         let ours = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1023.6621.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
         // 更新后旧版本目录里还在跑的 Codex：同一包族。
@@ -3047,5 +3337,53 @@ mod tests {
                 format!("--user-data-dir={}", user_data_dir.display()),
             ]
         }));
+    }
+
+    #[test]
+    fn replacement_packaged_codex_detects_updated_main_process_and_filters_children_and_isolated() {
+        let old_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1212.5555.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        let new_exe = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1215.2850.0_x64__2p2nqsd0c76g0\app\ChatGPT.exe";
+        assert_eq!(
+            windows_apps_package_version(old_exe).as_deref(),
+            Some("26.1212.5555.0")
+        );
+        assert_eq!(
+            windows_apps_package_version(new_exe).as_deref(),
+            Some("26.1215.2850.0")
+        );
+        assert!(same_windows_apps_package_family(old_exe, new_exe));
+
+        let candidates = vec![
+            (41692, old_exe.to_string()),
+            (9236, new_exe.to_string()),
+            (9237, new_exe.to_string()),
+            (9238, new_exe.to_string()),
+            (9239, new_exe.to_string()),
+            (9240, old_exe.to_string()),
+        ];
+        let pids = replacement_packaged_codex_main_pids(
+            candidates,
+            old_exe,
+            Some(41692),
+            9229,
+            |pid| match pid {
+                // 新版本带 --codex-update-attempt 启动的主进程（#3823 真实命令行）
+                9236 => Some(format!(
+                    r#""{new_exe}" --codex-update-attempt=b9a731a3-c0db-40e9-9d40-a9af24dbbfb5"#
+                )),
+                // Electron renderer 子进程，必须排除
+                9237 => Some(format!(r#""{new_exe}" --type=renderer"#)),
+                // 多开隔离实例，必须排除
+                9238 => Some(format!(
+                    r#""{new_exe}" --user-data-dir=C:\Users\demo\alt --remote-debugging-port=9330"#
+                )),
+                // 权限受限读不到命令行，但路径版本已切换为新版本，应识别
+                9239 => None,
+                // 读不到命令行且仍是旧版本路径，宁漏不误，不视为更新接替
+                9240 => None,
+                _ => None,
+            },
+        );
+        assert_eq!(pids, vec![9236, 9239]);
     }
 }

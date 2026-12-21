@@ -54,96 +54,97 @@ pub fn endpoint_available_with_timeout(debug_port: u16, timeout: Duration) -> bo
     let Some(deadline) = Instant::now().checked_add(timeout) else {
         return false;
     };
-    [
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), debug_port),
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), debug_port),
-    ]
-    .into_iter()
-    .any(|address| probe_endpoint(address, debug_port, deadline))
+    probe_loopback(debug_port, deadline) == Some(true)
 }
 
-fn probe_endpoint(address: SocketAddr, debug_port: u16, deadline: Instant) -> bool {
-    let remaining = || deadline.saturating_duration_since(Instant::now());
-    let Ok(mut stream) = TcpStream::connect_timeout(&address, remaining()) else {
+/// 恢复后台服务时，已有 CDP 可能暂时只列出 worker。只在收到目标列表后重试，
+/// 未监听的端口仍然立即返回。两种地址、重试及分段读取共用原有的等待预算。
+pub fn wait_for_existing_app_target(debug_port: u16, timeout: Duration) -> bool {
+    let Some(deadline) = Instant::now().checked_add(timeout) else {
         return false;
     };
-    if stream.set_write_timeout(Some(remaining())).is_err() {
-        return false;
+    while Instant::now() < deadline {
+        match probe_loopback(debug_port, deadline) {
+            Some(true) => return true,
+            None => return false,
+            Some(false) => std::thread::sleep(
+                Duration::from_millis(250).min(deadline.saturating_duration_since(Instant::now())),
+            ),
+        }
     }
+    false
+}
+
+fn probe_loopback(debug_port: u16, deadline: Instant) -> Option<bool> {
+    let mut result = None;
+    for ip in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
+        if let Some(ready) = probe_endpoint(SocketAddr::new(ip, debug_port), debug_port, deadline) {
+            if ready {
+                return Some(true);
+            }
+            result = Some(false);
+        }
+    }
+    result
+}
+
+fn probe_endpoint(address: SocketAddr, debug_port: u16, deadline: Instant) -> Option<bool> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let mut stream = TcpStream::connect_timeout(&address, remaining()).ok()?;
+    stream.set_write_timeout(Some(remaining())).ok()?;
     let request =
         format!("GET /json HTTP/1.1\r\nHost: 127.0.0.1:{debug_port}\r\nConnection: close\r\n\r\n");
-    if stream.write_all(request.as_bytes()).is_err() {
-        return false;
-    }
+    stream.write_all(request.as_bytes()).ok()?;
 
     let mut response = Vec::new();
     let mut chunk = [0_u8; 8192];
     while response.len() < CDP_PROBE_MAX_BYTES {
-        let budget = remaining();
-        if budget.is_zero() || stream.set_read_timeout(Some(budget)).is_err() {
-            return false;
+        stream.set_read_timeout(Some(remaining())).ok()?;
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 || remaining().is_zero() {
+            break;
         }
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(read) => {
-                if remaining().is_zero() {
-                    return false;
-                }
-                response.extend_from_slice(&chunk[..read]);
-                if response_contains_codex_target(&response, debug_port) {
-                    return true;
-                }
-            }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                break;
-            }
-            Err(_) => return false,
+        response.extend_from_slice(&chunk[..read]);
+        // 完整的空列表也结束本轮，不等待 keep-alive 连接关闭。
+        if let Some(ready) = probe_response(&response, debug_port) {
+            return Some(ready);
         }
     }
-
-    response_contains_codex_target(&response, debug_port)
+    None
 }
 
+#[cfg(test)]
 fn response_contains_codex_target(response: &[u8], debug_port: u16) -> bool {
+    probe_response(response, debug_port) == Some(true)
+}
+
+fn probe_response(response: &[u8], debug_port: u16) -> Option<bool> {
     if response.len() > CDP_PROBE_MAX_BYTES {
-        return false;
+        return None;
     }
-    let Some(header_end) = response.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return false;
-    };
+    let header_end = response.windows(4).position(|window| window == b"\r\n\r\n")?;
     let headers = String::from_utf8_lossy(&response[..header_end]);
     let status_ok = headers
         .lines()
         .next()
         .is_some_and(|line| line.starts_with("HTTP/") && line.contains(" 200 "));
     if !status_ok {
-        return false;
+        return None;
     }
-    let Some(body) = decode_probe_response_body(&headers, &response[header_end + 4..]) else {
-        return false;
-    };
-    let Ok(targets) = serde_json::from_slice::<Vec<CdpTarget>>(&body) else {
-        return false;
-    };
-    targets.iter().any(|target| {
-        is_injectable_page_target(target)
-            // 只认能注入的桌面主页面，其他 app 页面即使标题含 Codex 也不能提前结束等待（#3559）。
-            && is_primary_codex_app_main_target(target)
-            && target
-                .url
-                .trim()
-                .to_ascii_lowercase()
-                .starts_with("app://-/")
-            && target
-                .web_socket_debugger_url
-                .as_deref()
-                .is_some_and(|url| validate_cdp_websocket_url(url, debug_port).is_ok())
-    })
+    let body = decode_probe_response_body(&headers, &response[header_end + 4..])?;
+    let targets = serde_json::from_slice::<Vec<CdpTarget>>(&body).ok()?;
+    Some(targets.iter().any(|target| is_ready_codex_app_target(target, debug_port)))
+}
+
+// 正常探测和包上下文超时后的最后一次探测共用判据。旧版 ChatGPT 网页兜底不能证明本机桌面实例已启动。
+pub(crate) fn is_ready_codex_app_target(target: &CdpTarget, debug_port: u16) -> bool {
+    is_injectable_page_target(target)
+        && is_primary_codex_app_main_target(target)
+        && target.url.trim().to_ascii_lowercase().starts_with("app://-/")
+        && target
+            .web_socket_debugger_url
+            .as_deref()
+            .is_some_and(|url| validate_cdp_websocket_url(url, debug_port).is_ok())
 }
 
 // CDP 的 HTTP/1.1 响应可能使用 chunked，不能把分块长度直接交给 JSON 解析器。
@@ -213,12 +214,26 @@ fn decode_probe_chunked_body(body: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+// 看门狗、远控和拓展都频繁探测 CDP。只复用 HTTP 客户端，不缓存目标、浏览器身份或连接。
+// 两个调用点都使用本机明文 HTTP，禁用重定向，避免探测时反复读取系统证书或访问其他主机。
+async fn loopback_http_client() -> anyhow::Result<&'static reqwest::Client> {
+    static CLIENT: tokio::sync::OnceCell<reqwest::Client> = tokio::sync::OnceCell::const_new();
+    CLIENT
+        .get_or_try_init(|| async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .tls_built_in_native_certs(false)
+                .pool_max_idle_per_host(0)
+                .timeout(CDP_HTTP_TIMEOUT)
+                .build()
+                .context("failed to build CDP HTTP client")
+        })
+        .await
+}
+
 pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(CDP_HTTP_TIMEOUT)
-        .build()
-        .context("failed to build CDP HTTP client")?;
+    let client = loopback_http_client().await?;
 
     let urls = [
         format!("http://127.0.0.1:{debug_port}/json"),
@@ -226,7 +241,7 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
     ];
     let mut errors = Vec::new();
     for url in urls {
-        match query_targets_url(&client, &url, debug_port).await {
+        match query_targets_url(client, &url, debug_port).await {
             Ok(targets) => return Ok(targets),
             Err(error) => errors.push(format!("{url}: {error:#}")),
         }
@@ -239,11 +254,7 @@ pub async fn list_targets(debug_port: u16) -> anyhow::Result<Vec<CdpTarget>> {
 }
 
 pub async fn browser_identity(debug_port: u16) -> anyhow::Result<CdpBrowserIdentity> {
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .timeout(CDP_HTTP_TIMEOUT)
-        .build()
-        .context("failed to build CDP HTTP client")?;
+    let client = loopback_http_client().await?;
     let urls = [
         format!("http://127.0.0.1:{debug_port}/json/version"),
         format!("http://[::1]:{debug_port}/json/version"),
@@ -330,10 +341,14 @@ pub fn validate_cdp_websocket_url(url: &str, expected_port: u16) -> anyhow::Resu
 }
 
 pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
+    // 开发者工具和本地存储操作也要优先跟随注入选中的主窗，不能被同名网页抢走。
+    if let Ok(target) = pick_injectable_codex_page_target(targets) {
+        return Ok(target);
+    }
     let mut first_page = None;
     for target in targets
         .iter()
-        .filter(|target| is_injectable_page_target(target))
+        .filter(|target| is_injectable_page_target(target) && auxiliary_page(target).is_none())
     {
         first_page.get_or_insert(target);
         if is_primary_codex_page_target(target) {
@@ -349,9 +364,8 @@ pub fn pick_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
 }
 
 pub fn pick_injectable_codex_page_target(targets: &[CdpTarget]) -> anyhow::Result<CdpTarget> {
-    let priorities: [fn(&CdpTarget) -> bool; 5] = [
+    let priorities: [fn(&CdpTarget) -> bool; 4] = [
         is_exact_codex_app_main_target,
-        is_primary_codex_app_target,
         is_primary_codex_app_main_target,
         is_chatgpt_desktop_page_target,
         is_supported_codex_page_target,
@@ -393,9 +407,8 @@ pub fn is_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_primary_codex_page_target(target: &CdpTarget) -> bool {
-    is_codex_page_target(target)
-        && !is_avatar_overlay_page_target(target)
-        && !is_quick_chat_page_target(target)
+    (is_codex_page_target(target) || (is_injectable_page_target(target) && is_codex_app_page_target(target)))
+        && auxiliary_page(target).is_none()
 }
 
 fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
@@ -403,15 +416,9 @@ fn is_exact_codex_app_main_target(target: &CdpTarget) -> bool {
 }
 
 /// 属于 Codex / ChatGPT 桌面端主页面（`app://-/index.html`，允许带 query/hash），
-/// 且不是悬浮头像或快聊预热副窗；不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
-fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
-    is_codex_app_page_target(target)
-        && !is_avatar_overlay_page_target(target)
-        && !is_quick_chat_page_target(target)
-}
-
-fn is_primary_codex_app_target(target: &CdpTarget) -> bool {
-    is_codex_app_page_target(target) && is_primary_codex_page_target(target)
+/// 排除副窗，不依赖窗口标题包含 "Codex"（26.1201+ 标题为 "ChatGPT"，#3559）。
+pub(crate) fn is_primary_codex_app_main_target(target: &CdpTarget) -> bool {
+    is_codex_app_page_target(target) && auxiliary_page(target).is_none()
 }
 
 fn is_chatgpt_desktop_page_target(target: &CdpTarget) -> bool {
@@ -424,29 +431,40 @@ fn is_supported_codex_page_target(target: &CdpTarget) -> bool {
 }
 
 pub fn is_avatar_overlay_page_target(target: &CdpTarget) -> bool {
-    initial_route(target).is_some_and(|route| route.eq_ignore_ascii_case("/avatar-overlay"))
+    matches!(auxiliary_page(target), Some(AuxiliaryPage::AvatarOverlay))
 }
 
 pub fn is_quick_chat_page_target(target: &CdpTarget) -> bool {
-    initial_route(target).is_some_and(|route| {
-        let route = route.to_ascii_lowercase();
-        route == "/chatgpt/quick-chat"
-            || route == "/chatgpt/quick-chat-prewarm"
-            || route.starts_with("/chatgpt/quick-chat/")
-    })
+    matches!(auxiliary_page(target), Some(AuxiliaryPage::QuickChat))
 }
 
-fn initial_route(target: &CdpTarget) -> Option<String> {
-    if !is_injectable_page_target(target) {
+enum AuxiliaryPage {
+    AvatarOverlay,
+    QuickChat,
+    Spotlight,
+}
+
+fn auxiliary_page(target: &CdpTarget) -> Option<AuxiliaryPage> {
+    if !is_injectable_page_target(target) || !is_codex_app_page_target(target) {
         return None;
     }
     let url = reqwest::Url::parse(target.url.trim()).ok()?;
-    if !is_codex_app_page_target(target) {
-        return None;
+    let (_, route) = url
+        .query_pairs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("initialRoute"))?;
+    // initialRoute 自身也可能携带经过编码的查询串或片段，只比较解码后的路径。
+    let path = route
+        .split(['?', '#'])
+        .next()?
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    match path.as_str() {
+        "/avatar-overlay" => Some(AuxiliaryPage::AvatarOverlay),
+        "/chatgpt/quick-chat" | "/chatgpt/quick-chat-prewarm" => Some(AuxiliaryPage::QuickChat),
+        _ if path.starts_with("/chatgpt/quick-chat/") => Some(AuxiliaryPage::QuickChat),
+        "/spotlight" => Some(AuxiliaryPage::Spotlight),
+        _ => None,
     }
-    url.query_pairs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("initialRoute"))
-        .map(|(_, value)| value.into_owned())
 }
 
 fn is_chatgpt_desktop_page(title: &str, url: &str) -> bool {
@@ -467,12 +485,11 @@ pub fn extension_cdp_kind(target: &CdpTarget) -> Option<&'static str> {
     if !is_injectable_page_target(target) || !is_codex_app_page_target(target) {
         return None;
     }
-    if is_avatar_overlay_page_target(target) {
-        Some("avatar-overlay")
-    } else if is_quick_chat_page_target(target) {
-        Some("quick-chat")
-    } else {
-        Some("main")
+    match auxiliary_page(target) {
+        Some(AuxiliaryPage::AvatarOverlay) => Some("avatar-overlay"),
+        Some(AuxiliaryPage::QuickChat) => Some("quick-chat"),
+        Some(AuxiliaryPage::Spotlight) => None,
+        None => Some("main"),
     }
 }
 
@@ -530,6 +547,71 @@ mod endpoint_tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    #[tokio::test]
+    async fn cdp_reuses_the_client_but_rechecks_targets_and_browser_identity() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let port = server.address().port();
+        let targets = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/json"))
+            .respond_with(move |_: &Request| {
+                let id = targets.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_json(json!([{
+                    "id": format!("page-{id}"), "type": "page", "url": "app://-/index.html",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/{id}"),
+                }]))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+        let browsers = AtomicUsize::new(0);
+        Mock::given(method("GET"))
+            .and(path("/json/version"))
+            .respond_with(move |_: &Request| {
+                let id = browsers.fetch_add(1, Ordering::Relaxed);
+                ResponseTemplate::new(200).set_body_json(json!({
+                    "Browser": "Codex",
+                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/{id}"),
+                }))
+            })
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = loopback_http_client().await.unwrap();
+        for n in 0..2 {
+            let (pages, identity) = tokio::join!(list_targets(port), browser_identity(port));
+            assert_eq!(pages.unwrap()[0].id, format!("page-{n}"));
+            assert_eq!(identity.unwrap().browser_id().unwrap(), n.to_string());
+            assert!(std::ptr::eq(client, loopback_http_client().await.unwrap()));
+        }
+    }
+
+    #[tokio::test]
+    async fn cdp_probes_do_not_follow_redirects_away_from_the_listener() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let source = MockServer::start().await;
+        let other = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(302).insert_header("Location", other.uri()))
+            .expect(2)
+            .mount(&source)
+            .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+            .expect(0)
+            .mount(&other)
+            .await;
+        assert!(list_targets(source.address().port()).await.is_err());
+        assert!(browser_identity(source.address().port()).await.is_err());
+    }
 
     fn target_body(title: &str, url: &str) -> String {
         serde_json::json!([{
@@ -606,6 +688,41 @@ mod endpoint_tests {
         }));
         assert!(ready(&targets));
         assert_eq!(pick(&targets).as_deref(), Some("main"));
+        let pages: Vec<CdpTarget> = serde_json::from_value(targets).unwrap();
+        let main = pick_injectable_codex_page_target(&pages).unwrap();
+        assert!(is_primary_codex_page_target(&main));
+        assert!(is_ready_codex_app_target(&main, 9229));
+    }
+
+    #[test]
+    fn auxiliary_windows_neither_signal_readiness_nor_displace_the_conversation() {
+        for (route, kind) in [
+            ("%2Fspotlight", None),
+            ("/spotlight", None),
+            ("%2Favatar-overlay%3Fx%3D1", Some("avatar-overlay")),
+            ("%2Fchatgpt%2Fquick-chat-prewarm%23x", Some("quick-chat")),
+        ] {
+            let url = format!("app://-/index.html?hostId=local&initialRoute={route}");
+            let body = target_body("Codex", &url);
+            let response = format!("HTTP/1.1 200 OK\r\n\r\n{body}");
+            assert!(!response_contains_codex_target(response.as_bytes(), 9229));
+            let mut targets: Vec<CdpTarget> = serde_json::from_str(&body).unwrap();
+            assert_eq!(extension_cdp_kind(&targets[0]), kind);
+            assert!(pick_injectable_codex_page_target(&targets).is_err());
+            assert!(pick_page_target(&targets).is_err());
+
+            let mut main = targets[0].clone();
+            main.id = "main".into();
+            main.title = "当前会话".into();
+            main.url = "app://-/index.html?hostId=local".into();
+            main.web_socket_debugger_url = Some("ws://127.0.0.1:9229/devtools/page/main".into());
+            targets.push(main);
+            assert_eq!(pick_injectable_codex_page_target(&targets).unwrap().id, "main");
+            assert_eq!(pick_page_target(&targets).unwrap().id, "main");
+            let pages = select_extension_cdp_targets(&targets, None, Some("main")).unwrap();
+            assert_eq!(pages.len(), 1);
+            assert_eq!(pages[0].id, "main");
+        }
     }
 
     #[test]
@@ -715,7 +832,28 @@ mod endpoint_tests {
         });
         let ready = probe_endpoint(address, port, Instant::now() + Duration::from_millis(100));
         server.join().unwrap();
-        assert!(!ready);
+        assert_eq!(ready, None);
+    }
+
+    #[test]
+    fn resume_retries_worker_only_list_without_waiting_for_keep_alive_close() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut first, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            first.read(&mut request).unwrap();
+            let worker = r#"[{"type":"worker","id":"w","url":""}]"#;
+            write!(first, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{worker}", worker.len()).unwrap();
+            // 故意保留第一条连接，只有客户端主动结束这一轮才能收到第二份列表。
+            let (mut second, _) = listener.accept().unwrap();
+            second.read(&mut request).unwrap();
+            let body = target_body("当前会话", "app://-/index.html?hostId=local")
+                .replace(":9229/", &format!(":{port}/"));
+            write!(second, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert!(wait_for_existing_app_target(port, Duration::from_secs(3)));
+        server.join().unwrap();
     }
 
     #[test]

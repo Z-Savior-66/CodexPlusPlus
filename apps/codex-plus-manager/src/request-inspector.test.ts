@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { action, find, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
+import { action, entry, find, gatewayData, gatewayUI, nodes, text } from "./gateway-ui.test-helper.ts";
 import { maskRequestText, requestPathLabel } from "./request-log-privacy.ts";
 
 const settle = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -74,6 +74,25 @@ async function inspector(patch: Record<string, unknown> = {}) {
   const finish = () => resolveResult({ result: { statusCode: 200, durationMs: 20, responseBody: '{"token":"fixture-private"}', targetLabel: "ok", replayedPath: capture.path } });
   return { ui, calls, props, render, click, finish, unmount: () => cleanup?.() };
 }
+
+test("折叠正文时分别核实入站与出站终端工具，不泄露自定义名称或从对话内容猜测", async () => {
+  const { render, click } = await inspector({
+    inboundRequest: body(JSON.stringify({ input: "write_stdin", tools: [
+      { type: "function", name: "exec_command" }, { type: "namespace", name: "private-name" },
+    ] })),
+    outboundRequest: body(JSON.stringify({ messages: [], tools: [
+      { type: "function", function: { name: "shell_command", description: "private-definition" } },
+    ] })),
+  });
+  assert.match(text(render()), /工具声明 2 项 · 终端工具：exec_command/);
+  assert.doesNotMatch(text(render()), /write_stdin|private-name|shell_command/);
+  click("出站请求");
+  assert.match(text(render()), /工具声明 1 项 · 终端工具：shell_command/);
+  assert.doesNotMatch(text(render()), /private-definition|exec_command/);
+  const incomplete = await inspector({ inboundRequest: { ...body('{"tools":[]}'), truncated: true } });
+  assert.match(text(incomplete.render()), /无法确认工具列表/);
+  assert.doesNotMatch(text(incomplete.render()), /未识别到/);
+});
 
 test("网关确认区分原上游与当前路由，修改正文后重新确认，双击只发一次模拟命令", async () => {
   const { ui, calls, render, click, finish } = await inspector();
@@ -207,4 +226,84 @@ test("昨天按本地日历标注全天，窄屏筛选可换行，单栏对比�
   const css = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
   assert.match(css("cx-pages-gateway.css"), /\.request-log-page [^{]*\.cx-filters[^{}]*\{[^}]*flex-wrap: wrap/);
   assert.match(css("RequestBodyInspector.css"), /@container[\s\S]*\.rbi-diff-row\s*\{\s*grid-template-columns: minmax\(0, 1fr\);[\s\S]*content: attr\(data-stage\)/);
+});
+
+test("供应商改名后，请求日志来源列、筛选标签、详情与搜索均解析当前名称并兼容旧名称与已删除供应商", async () => {
+  const renamedEntry = {
+    ...capture,
+    id: "renamed-1",
+    relayId: "old-provider",
+    relayName: "旧供应商名",
+    statusCode: 200,
+    success: true,
+    attempts: 1,
+    durationMs: 120,
+    autoRetries: 0,
+  };
+  const deletedEntry = {
+    ...capture,
+    id: "deleted-2",
+    relayId: "gone-provider",
+    relayName: "已删旧站",
+    statusCode: 200,
+    success: true,
+    attempts: 1,
+    durationMs: 90,
+    autoRetries: 0,
+  };
+  const legacyEntry = {
+    ...capture,
+    id: "legacy-3",
+    relayId: "legacy-id",
+    relayName: "",
+    statusCode: 200,
+    success: true,
+    attempts: 1,
+    durationMs: 80,
+    autoRetries: 0,
+  };
+  const ui = gatewayUI(async command => {
+    if (command === "load_request_logs") {
+      return { status: "ok", entries: [renamedEntry, deletedEntry, legacyEntry] };
+    }
+    return { status: "ok" };
+  });
+  ui.publishGatewayPayload(gatewayData(entry("old-provider", { name: "新供应商名" })));
+  const render = ui.mount(ui.RequestLogScreen, {
+    initialFocus: { relayId: "old-provider", relayLabel: "旧供应商名" },
+  });
+  find(render(), p => p.label === "自动刷新").props.onToggle();
+  action(render(), "刷新").onClick();
+  await settle();
+
+  // 供应商筛选标签应解析当前名称，而不是停留于旧快照
+  const chip = find(render(), p => p.className === "request-log-chip");
+  assert.match(text(chip), /供应商：新供应商名/);
+
+  // 来源列与展开详情：存在供应商显示新名称，已删除供应商回退快照，无快照回退 ID
+  const renamedRow = find(render(), p => p.entry?.id === "renamed-1");
+  const renamedRendered = ui.mount((renamedRow.type as any).type, { ...renamedRow.props, expanded: true })();
+  assert.match(text(renamedRendered), /新供应商名/);
+  assert.doesNotMatch(text(renamedRendered), /旧供应商名/);
+
+  const deletedRow = find(render(), p => p.entry?.id === "deleted-2");
+  const deletedRendered = ui.mount((deletedRow.type as any).type, { ...deletedRow.props, expanded: false })();
+  assert.match(text(deletedRendered), /已删旧站/);
+
+  const legacyRow = find(render(), p => p.entry?.id === "legacy-3");
+  const legacyRendered = ui.mount((legacyRow.type as any).type, { ...legacyRow.props, expanded: false })();
+  assert.match(text(legacyRendered), /legacy-id/);
+
+  // 搜索框输入当前名称与旧名称都能命中历史请求
+  const toolbar = find(render(), p => typeof p.onQuery === "function");
+  toolbar.props.onQuery("新供应商名");
+  assert.equal(nodes(render()).filter(node => node.props.entry?.id === "renamed-1").length, 1);
+  assert.equal(nodes(render()).filter(node => node.props.entry?.id === "deleted-2").length, 0);
+
+  toolbar.props.onQuery("旧供应商名");
+  assert.equal(nodes(render()).filter(node => node.props.entry?.id === "renamed-1").length, 1);
+
+  ui.publishGatewayPayload(gatewayData(entry("old-provider", { name: "新登录账号", source: "login:chatgpt", account: "chatgpt" })));
+  const historical = find(render(), p => p.entry?.id === "renamed-1");
+  assert.equal(historical.props.provider, "旧供应商名");
 });

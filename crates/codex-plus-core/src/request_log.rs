@@ -44,7 +44,11 @@ impl CapturePositions {
         for id in state.committed.keys().copied().collect::<Vec<_>>() {
             let lease = open_log_lock(path, &format!("capture-{id}"))?;
             match fs2::FileExt::try_lock_exclusive(&lease) {
-                Ok(()) => { state.committed.remove(&id); }
+                Ok(()) => {
+                    // 探测取得的旧槽位可能马上在 new 中重用，不让派生进程的副本延长探测锁。
+                    fs2::FileExt::unlock(&lease)?;
+                    state.committed.remove(&id);
+                }
                 Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
                 Err(error) => return Err(error),
             }
@@ -99,6 +103,14 @@ pub struct RequestLogCapture {
     _lease: std::fs::File,
 }
 
+#[cfg(unix)]
+impl Drop for RequestLogCapture {
+    fn drop(&mut self) {
+        // 清晰结束采集器的租期。仅关闭本句柄会让 fork 时继承的副本继续持有 flock。
+        let _ = fs2::FileExt::unlock(&self._lease);
+    }
+}
+
 impl RequestLogCapture {
     pub fn new(path: PathBuf) -> std::io::Result<Self> {
         let _guard = lock_request_log()?;
@@ -107,9 +119,10 @@ impl RequestLogCapture {
         let id = (0..).find(|id| !positions.committed.contains_key(id)).unwrap();
         let lease = open_log_lock(&path, &format!("capture-{id}"))?;
         fs2::FileExt::try_lock_exclusive(&lease)?;
+        let capture = Self { path, id, _lease: lease };
         positions.committed.insert(id, 0);
-        positions.save(&path)?;
-        Ok(Self { path, id, _lease: lease })
+        positions.save(&capture.path)?;
+        Ok(capture)
     }
 
     /// SQLite 提交后才更新可回收位置，按所有采集器已保存的前缀裁剪。
@@ -238,6 +251,18 @@ pub struct RequestTrace {
     /// 每次自动重试前的失败尝试摘要。
     #[serde(default)]
     pub attempt_details: Vec<RequestAttemptDetail>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数（没有图片时为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过；没有做过 413 自救时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
 }
 
 /// 仅保留固定用途，不把原始任务元数据或历史消息写入日志。
@@ -328,6 +353,9 @@ pub struct RequestLogEntry {
     pub usage: Option<RequestUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub purpose: Option<RequestPurpose>,
+    /// 只记录明确的本地拒绝，不根据错误文本、模型名或 HTTP 状态码猜测。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locally_rejected: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_summary: Option<RequestContextSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +374,18 @@ pub struct RequestLogEntry {
     /// 网关模式下发起请求的 Agent（claude / grok）；Codex 直连代理的旧记录为空。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// 发往上游的 JSON 请求体字节数（未压缩，#3879）。只记数字，不记内容。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_body_bytes: Option<u64>,
+    /// 请求体里内联 base64 图片的张数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_count: Option<u32>,
+    /// 内联图片 data URL 的总字节数。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inline_image_bytes: Option<u64>,
+    /// 上游回 413 后是否用压小的请求体重发过。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload_shrunk: Option<bool>,
 }
 
 impl RequestTrace {
@@ -356,6 +396,23 @@ impl RequestTrace {
 }
 
 impl RequestLogEntry {
+    /// 把请求轨迹里的请求体大小 / 内联图片 / 413 缩小重发标记拷到日志条目上（#3879）。
+    /// 轨迹里没有的字段不清掉已有值。
+    pub(crate) fn apply_payload_stats(&mut self, trace: &RequestTrace) {
+        self.request_body_bytes = trace.request_body_bytes.or(self.request_body_bytes);
+        self.inline_image_count = trace.inline_image_count.or(self.inline_image_count);
+        self.inline_image_bytes = trace.inline_image_bytes.or(self.inline_image_bytes);
+        self.payload_shrunk = trace.payload_shrunk.or(self.payload_shrunk);
+    }
+
+    /// 从另一条快照补上这里还没有的请求体统计。
+    fn merge_payload_stats_from(&mut self, other: &RequestLogEntry) {
+        self.request_body_bytes = self.request_body_bytes.or(other.request_body_bytes);
+        self.inline_image_count = self.inline_image_count.or(other.inline_image_count);
+        self.inline_image_bytes = self.inline_image_bytes.or(other.inline_image_bytes);
+        self.payload_shrunk = self.payload_shrunk.or(other.payload_shrunk);
+    }
+
     pub fn new_id(started_at_ms: u64) -> String {
         let sequence = ENTRY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         format!("{started_at_ms}-{sequence}")
@@ -376,6 +433,27 @@ impl RequestLogEntry {
             self.model.trim()
         } else {
             self.upstream_model.trim()
+        }
+    }
+
+    /// 状态条等展示层用的模型名：模型 slug 前缀是创建供应商时固定的稳定路由 ID
+    /// （issue #3800），供应商改名后继续展示会把旧内部 ID 当成当前供应商名。
+    /// 模型 slug 前缀与 `relay_id` 一致且供应商仍在时，用请求发生时的
+    /// `relay_name`（当时的显示名）替换前缀；其余情况（无供应商、名称为空、
+    /// 模型不带该前缀）原样返回，绝不改写非本供应商的模型名。
+    pub fn display_model(&self) -> String {
+        let model = self.model.trim();
+        let relay_id = self.relay_id.trim();
+        let relay_name = self.relay_name.trim();
+        if relay_id.is_empty() || relay_name.is_empty() {
+            return model.to_string();
+        }
+        match model
+            .strip_prefix(relay_id)
+            .filter(|rest| rest.starts_with('/') && rest.len() > 1)
+        {
+            Some(rest) => format!("{relay_name}{rest}"),
+            None => model.to_string(),
         }
     }
 
@@ -480,6 +558,14 @@ pub fn start_request(entry: &RequestLogEntry) {
         .or_insert_with(|| tokio::sync::watch::channel(false).0);
 }
 
+pub(crate) fn mark_local_rejection(id: &str) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.locally_rejected = true;
+    }
+}
+
 pub(crate) fn record_running_route(id: &str, route: crate::gateway::activity::RouteRecord) {
     if let Ok(mut live) = live_requests().lock()
         && let Some(entry) = live.get_mut(id)
@@ -511,8 +597,12 @@ pub fn finish_request(entry: &RequestLogEntry) {
     }
     let logged = recorded.map(|recorded| {
         let mut logged = entry.clone();
+        // 请求体统计由协议代理直接写进进行中条目（#3879），调用方快照里没有时从这里补。
+        // 要在下面按字段移走 recorded 之前做。
+        logged.merge_payload_stats_from(&recorded);
         logged.context_summary = logged.context_summary.or(recorded.context_summary);
         logged.route = logged.route.or(recorded.route);
+        logged.locally_rejected |= recorded.locally_rejected;
         logged.first_token_ms = logged.first_token_ms.or(recorded.first_token_ms);
         if logged.relay_id.is_empty() {
             logged.relay_id = recorded.relay_id;
@@ -555,8 +645,20 @@ pub fn update_running(entry: &RequestLogEntry) {
             updated.phase = current.phase.clone();
         }
         updated.route = current.route.take().or(updated.route);
+        updated.locally_rejected |= current.locally_rejected;
         updated.context_summary = current.context_summary.take().or(updated.context_summary);
+        updated.merge_payload_stats_from(current);
         *current = updated;
+    }
+}
+
+/// 协议代理算出请求体大小 / 内联图片 / 413 缩小重发后写进进行中条目（#3879）。
+/// 只有数字；结束时 [`finish_request`] 会把它们带进落盘的日志。
+pub(crate) fn update_running_payload_stats(id: &str, trace: &RequestTrace) {
+    if let Ok(mut live) = live_requests().lock()
+        && let Some(entry) = live.get_mut(id)
+    {
+        entry.apply_payload_stats(trace);
     }
 }
 
@@ -766,6 +868,36 @@ impl RequestLogSnapshot {
     }
 }
 
+/// 生成 `/proxy-status` 只读快照（进行中的代理请求按开始时间倒序），
+/// 供本地 helper HTTP 路由与同进程桥接直读共用。
+pub(crate) fn proxy_status_snapshot() -> Value {
+    let mut active = running_requests();
+    active.sort_by_key(|entry| std::cmp::Reverse(entry.started_at_ms));
+    let requests = active
+        .into_iter()
+        .map(|entry| {
+            serde_json::json!({
+                "id": entry.id,
+                "model": entry.display_model(),
+                "threadId": entry.thread_id,
+                "relayName": entry.relay_name,
+                "startedAtMs": entry.started_at_ms,
+                "attempts": entry.attempts,
+                "autoRetries": entry.auto_retries,
+                "retryReasons": entry.retry_reasons,
+                "phase": entry.phase,
+                "firstTokenMs": entry.first_token_ms,
+                "estimatedOutputTokens": entry.estimated_output_tokens,
+                "attemptDetails": entry.attempt_details,
+            })
+        })
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "status": "ok",
+        "requests": requests
+    })
+}
+
 fn trim_request_log(
     path: &Path,
     mut file: std::fs::File,
@@ -794,6 +926,7 @@ fn trim_request_log(
         true,
     )
     .map_err(std::io::Error::other)?;
+    invalidate_recent_tail_cache(path);
     Ok(removed)
 }
 
@@ -1019,6 +1152,103 @@ pub fn read_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<Re
 
 /// 实时请求流只读日志末尾这么多字节，够放几百条记录。
 const RECENT_TAIL_BYTES: u64 = 256 * 1024;
+/// 增量 tail 缓存最多保留的最近条目数（覆盖 `/request-log/recent` 最大 limit=100）。
+const RECENT_TAIL_CACHE_LIMIT: usize = 128;
+const RECENT_TAIL_CACHE_PATHS: usize = 16;
+const RECENT_TAIL_ANCHOR_BYTES: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static TEST_RECENT_TAIL_FULL_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+struct RecentTailCacheEntry {
+    identity: (u64, u64),
+    parsed_offset: u64,
+    file_len: u64,
+    modified: Option<std::time::SystemTime>,
+    head_anchor: Vec<u8>,
+    anchor: Vec<u8>,
+    end_anchor: Vec<u8>,
+    entries: VecDeque<RequestLogEntry>,
+    /// 缓存中的不带换行的末尾完整 JSON 条目（下次增量读取时仍从 `parsed_offset` 重读，避免截断半行）。
+    trailing_entry: Option<RequestLogEntry>,
+    exhausted: bool,
+}
+
+static RECENT_TAIL_CACHE: std::sync::LazyLock<
+    std::sync::Mutex<(std::collections::HashMap<PathBuf, RecentTailCacheEntry>, VecDeque<PathBuf>)>,
+> = std::sync::LazyLock::new(Default::default);
+
+fn invalidate_recent_tail_cache(path: &Path) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if cache.0.remove(path).is_some() {
+        cache.1.retain(|existing| existing != path);
+    }
+}
+
+fn store_recent_tail_cache(path: &Path, entry: RecentTailCacheEntry) {
+    let mut cache = RECENT_TAIL_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (map, order) = &mut *cache;
+    let key = path.to_path_buf();
+    if map.insert(key.clone(), entry).is_none() {
+        order.push_back(key);
+    }
+    while order.len() > RECENT_TAIL_CACHE_PATHS {
+        if let Some(oldest) = order.pop_front() {
+            map.remove(&oldest);
+        }
+    }
+}
+
+fn read_anchor_at(file: &mut std::fs::File, end_pos: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let start = end_pos.saturating_sub(RECENT_TAIL_ANCHOR_BYTES as u64);
+    let len = (end_pos - start) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(start))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn read_head_anchor(file: &mut std::fs::File, file_len: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let len = (file_len.min(RECENT_TAIL_ANCHOR_BYTES as u64)) as usize;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    file.seek(SeekFrom::Start(0))?;
+    let mut buf = vec![0u8; len];
+    file.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn collect_recent_entries(
+    entries: &VecDeque<RequestLogEntry>,
+    trailing: Option<&RequestLogEntry>,
+    limit: usize,
+) -> Vec<RequestLogEntry> {
+    let mut out = Vec::with_capacity(limit.min(entries.len() + usize::from(trailing.is_some())));
+    if let Some(last) = trailing
+        && out.len() < limit
+    {
+        out.push(last.clone());
+    }
+    for item in entries.iter().rev() {
+        if out.len() >= limit {
+            break;
+        }
+        out.push(item.clone());
+    }
+    out
+}
 
 /// 读取最近 `limit` 条请求日志（含正在进行的请求），按开始时间倒序返回。
 /// 给托盘、总览这种每秒轮询的实时请求流用：只读文件末尾，不每次解析整个日志。
@@ -1030,39 +1260,234 @@ pub fn read_recent_request_logs(limit: usize) -> std::io::Result<Vec<RequestLogE
     Ok(entries)
 }
 
-/// 只读日志文件末尾一段；末尾凑不够 `limit` 条时退回整文件读取。
+/// 增量 tail 读取最近 `limit` 条请求日志：文件未变化直接复用缓存，纯追加时仅解析新增字节，
+/// 截断、轮转、原地覆写或末尾窗口不足时自动回退重读。
 pub fn read_recent_request_logs_at(path: &Path, limit: usize) -> std::io::Result<Vec<RequestLogEntry>> {
     use std::io::{Read, Seek, SeekFrom};
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let guard = lock_request_log()?;
     let mut file = match std::fs::File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            invalidate_recent_tail_cache(path);
+            return Ok(Vec::new());
+        }
         Err(error) => return Err(error),
     };
-    let start = file.metadata()?.len().saturating_sub(RECENT_TAIL_BYTES);
+    let meta = file.metadata()?;
+    let file_len = meta.len();
+    let modified = meta.modified().ok();
+    let identity = crate::codex_sqlite::opened_file_identity(&file)?;
+
+    // limit 在缓存容量内时优先尝试命中缓存或增量读取。
+    if limit <= RECENT_TAIL_CACHE_LIMIT {
+        let cached = {
+            let mut cache = RECENT_TAIL_CACHE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // 取出与写回必须同时维护淘汰顺序，避免重复路径淘汰刚写回的缓存。
+            cache.1.retain(|existing| existing != path);
+            cache.0.remove(path)
+        };
+        if let Some(mut cached) = cached {
+            let enough_history = cached.entries.len() + usize::from(cached.trailing_entry.is_some()) >= limit
+                || cached.exhausted;
+            if cached.identity == identity && enough_history {
+                // 分支 1：长度与修改时间均未变，核对首尾各 64 字节锚点防同毫秒原地覆写。
+                if cached.file_len == file_len && cached.modified == modified {
+                    let current_head_anchor = read_head_anchor(&mut file, file_len)?;
+                    let current_end_anchor = read_anchor_at(&mut file, file_len)?;
+                    if current_head_anchor == cached.head_anchor
+                        && current_end_anchor == cached.end_anchor
+                    {
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
+                // 分支 2：文件确实变长且已解析偏移处锚点一致，只读新增字节。
+                if file_len > cached.file_len && file_len >= cached.parsed_offset {
+                    let current_anchor = read_anchor_at(&mut file, cached.parsed_offset)?;
+                    if current_anchor == cached.anchor {
+                        file.seek(SeekFrom::Start(cached.parsed_offset))?;
+                        let mut delta = Vec::new();
+                        file.read_to_end(&mut delta)?;
+                        let end_anchor = read_anchor_at(&mut file, file_len)?;
+                        drop(file);
+                        drop(guard);
+
+                        let mut new_parsed_offset = cached.parsed_offset;
+                        let mut trailing_entry = None;
+                        for chunk in delta.split_inclusive(|byte| *byte == b'\n') {
+                            if chunk.ends_with(b"\n") {
+                                new_parsed_offset += chunk.len() as u64;
+                                if let Ok(entry) =
+                                    serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                                {
+                                    cached.entries.push_back(entry);
+                                    if cached.entries.len() > RECENT_TAIL_CACHE_LIMIT {
+                                        cached.entries.pop_front();
+                                        cached.exhausted = false;
+                                    }
+                                }
+                            } else if let Ok(entry) =
+                                serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii())
+                            {
+                                trailing_entry = Some(entry);
+                            }
+                        }
+
+                        if new_parsed_offset > cached.parsed_offset {
+                            let consumed = (new_parsed_offset - cached.parsed_offset) as usize;
+                            let new_anchor = if consumed >= RECENT_TAIL_ANCHOR_BYTES {
+                                delta[consumed - RECENT_TAIL_ANCHOR_BYTES..consumed].to_vec()
+                            } else {
+                                let keep = RECENT_TAIL_ANCHOR_BYTES - consumed;
+                                let old_tail_start = cached.anchor.len().saturating_sub(keep);
+                                let mut combined =
+                                    Vec::with_capacity((cached.anchor.len() - old_tail_start) + consumed);
+                                combined.extend_from_slice(&cached.anchor[old_tail_start..]);
+                                combined.extend_from_slice(&delta[..consumed]);
+                                combined
+                            };
+                            cached.anchor = new_anchor;
+                            cached.parsed_offset = new_parsed_offset;
+                        }
+                        cached.file_len = file_len;
+                        cached.modified = modified;
+                        cached.end_anchor = end_anchor;
+                        cached.trailing_entry = trailing_entry;
+
+                        let result = collect_recent_entries(
+                            &cached.entries,
+                            cached.trailing_entry.as_ref(),
+                            limit,
+                        );
+                        store_recent_tail_cache(path, cached);
+                        return Ok(result);
+                    }
+                }
+            }
+        }
+    }
+
+    // 分支 3：冷启动、截断/轮转、锚点失配或超出缓存条数时按尾部窗口（必要时整文件）重读。
+    #[cfg(test)]
+    TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(count.get() + 1));
+    let cap = limit.max(RECENT_TAIL_CACHE_LIMIT);
+    let head_anchor = read_head_anchor(&mut file, file_len)?;
+    let start = file_len.saturating_sub(RECENT_TAIL_BYTES);
     file.seek(SeekFrom::Start(start))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     drop(file);
     drop(guard);
-    let mut lines = bytes.split(|byte| *byte == b'\n');
-    // 从文件中间开始读时，第一行多半被截断，丢掉。
-    if start > 0 {
-        lines.next();
-    }
-    let mut entries = VecDeque::with_capacity(limit.min(1024));
-    for line in lines {
-        if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(line.trim_ascii()) {
-            entries.push_back(entry);
-            if entries.len() > limit {
-                entries.pop_front();
+
+    let parse_slice = |buf: &[u8], base_offset: u64, skip_first_partial: bool, keep_cap: usize| {
+        let mut chunks = buf.split_inclusive(|byte| *byte == b'\n');
+        let mut parsed_offset = base_offset;
+        if skip_first_partial
+            && let Some(first) = chunks.next()
+        {
+            if first.ends_with(b"\n") {
+                parsed_offset += first.len() as u64;
+            } else {
+                return (VecDeque::new(), None, parsed_offset, false);
             }
         }
+        let mut entries = VecDeque::with_capacity(keep_cap.min(1024));
+        let mut trailing_entry = None;
+        let mut dropped = false;
+        for chunk in chunks {
+            if chunk.ends_with(b"\n") {
+                parsed_offset += chunk.len() as u64;
+                if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                    entries.push_back(entry);
+                    if entries.len() > keep_cap {
+                        entries.pop_front();
+                        dropped = true;
+                    }
+                }
+            } else if let Ok(entry) = serde_json::from_slice::<RequestLogEntry>(chunk.trim_ascii()) {
+                trailing_entry = Some(entry);
+            }
+        }
+        (entries, trailing_entry, parsed_offset, dropped)
+    };
+
+    let (mut entries, mut trailing_entry, mut parsed_offset, mut dropped) =
+        parse_slice(&bytes, start, start > 0, cap);
+    let mut used_full_file = start == 0;
+    let mut anchor_source = &bytes[..];
+    let mut anchor_base = start;
+    let mut full_bytes = Vec::new();
+
+    if start > 0 && entries.len() + usize::from(trailing_entry.is_some()) < limit {
+        let guard = lock_request_log()?;
+        full_bytes = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_recent_tail_cache(path);
+                return Ok(Vec::new());
+            }
+            Err(error) => return Err(error),
+        };
+        drop(guard);
+        let parsed = parse_slice(&full_bytes, 0, false, cap);
+        entries = parsed.0;
+        trailing_entry = parsed.1;
+        parsed_offset = parsed.2;
+        dropped = parsed.3;
+        used_full_file = true;
+        anchor_source = &full_bytes[..];
+        anchor_base = 0;
     }
-    if start > 0 && entries.len() < limit {
-        return read_request_logs_at(path, limit);
+
+    let result = collect_recent_entries(&entries, trailing_entry.as_ref(), limit);
+
+    let full_fallback_matches_meta = start == 0 || !used_full_file || full_bytes.len() as u64 == file_len;
+    if limit <= RECENT_TAIL_CACHE_LIMIT && full_fallback_matches_meta {
+        let parsed_rel = (parsed_offset.saturating_sub(anchor_base)) as usize;
+        let anchor_start = parsed_rel.saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let anchor = anchor_source
+            .get(anchor_start..parsed_rel)
+            .unwrap_or_default()
+            .to_vec();
+        let end_start = anchor_source.len().saturating_sub(RECENT_TAIL_ANCHOR_BYTES);
+        let end_anchor = anchor_source[end_start..].to_vec();
+        let mut cached_entries = entries;
+        while cached_entries.len() > RECENT_TAIL_CACHE_LIMIT {
+            cached_entries.pop_front();
+            dropped = true;
+        }
+        store_recent_tail_cache(
+            path,
+            RecentTailCacheEntry {
+                identity,
+                parsed_offset,
+                file_len: anchor_base + anchor_source.len() as u64,
+                modified,
+                head_anchor: if anchor_base == 0 {
+                    let len = anchor_source.len().min(RECENT_TAIL_ANCHOR_BYTES);
+                    anchor_source[..len].to_vec()
+                } else {
+                    head_anchor
+                },
+                anchor,
+                end_anchor,
+                entries: cached_entries,
+                trailing_entry,
+                exhausted: used_full_file && !dropped,
+            },
+        );
     }
-    Ok(entries.into_iter().rev().collect())
+    Ok(result)
 }
 
 pub fn clear_request_logs() -> std::io::Result<()> {
@@ -1081,6 +1506,7 @@ pub fn clear_request_logs_at(path: &Path) -> std::io::Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
+    invalidate_recent_tail_cache(path);
     Ok(())
 }
 
@@ -1250,6 +1676,32 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn display_model_maps_stale_provider_prefix_to_current_name() {
+        let mut row = entry("display-model");
+        row.model = "old-provider/kimi-k2".to_string();
+        row.relay_id = "old-provider".to_string();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "新供应商/kimi-k2");
+
+        // 名称没变：展示名保持原样，不重复拼接。
+        row.relay_name = "old-provider".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 无供应商 / 无名称 / 前缀对不上：原样返回，绝不误改。
+        row.relay_name = String::new();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = String::new();
+        row.relay_name = "新供应商".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+        row.relay_id = "relay-a".to_string();
+        assert_eq!(row.display_model(), "old-provider/kimi-k2");
+
+        // 非供应商前缀的内部模型名不受影响。
+        row.model = "cpx-memory/extract".to_string();
+        assert_eq!(row.display_model(), "cpx-memory/extract");
+    }
+
+    #[test]
     fn request_purpose_requires_explicit_unambiguous_evidence() {
         use super::{request_purpose, RequestPurpose::*};
         for (body, expected) in [
@@ -1266,9 +1718,31 @@ mod tests {
         let mut row = entry("purpose");
         let legacy = serde_json::to_value(&row).unwrap();
         assert!(legacy.get("purpose").is_none());
-        assert!(serde_json::from_value::<RequestLogEntry>(legacy).unwrap().purpose.is_none());
+        assert!(legacy.get("locallyRejected").is_none());
+        let old = serde_json::from_value::<RequestLogEntry>(legacy).unwrap();
+        assert!(old.purpose.is_none() && !old.locally_rejected);
         row.purpose = Some(MemoryExtract);
         assert_eq!(serde_json::to_value(row).unwrap()["purpose"], "memoryExtract");
+    }
+
+    #[test]
+    fn only_rejected_request_keeps_local_evidence_through_refresh_and_finish() {
+        let _guard = request_log_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("requests.jsonl");
+        set_request_log_path_for_tests(Some(path.clone()));
+        let first = entry("rejected-memory");
+        let second = entry("other-request");
+        start_request(&first);
+        start_request(&second);
+        super::mark_local_rejection(&first.id);
+        update_running(&first);
+        finish_request(&first);
+        finish_request(&second);
+        set_request_log_path_for_tests(None);
+        let rows = super::read_request_logs_at(&path, 10).unwrap();
+        assert!(rows.iter().any(|row| row.id == first.id && row.locally_rejected));
+        assert!(rows.iter().any(|row| row.id == second.id && !row.locally_rejected));
     }
 
     #[test]
@@ -1291,6 +1765,7 @@ mod tests {
         RequestLogEntry {
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             id: id.to_string(),
             timestamp_ms: 0,
@@ -1330,6 +1805,10 @@ mod tests {
             final_response_evidence: None,
             final_response_id: None,
             agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
         }
     }
 
@@ -1894,6 +2373,86 @@ mod tests {
     }
 
     #[test]
+    fn recent_logs_incremental_tail_reuses_cache_and_handles_append_truncate_and_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        for index in 0..5 {
+            append_request_log_at(&path, &entry(&format!("init-{index}"))).unwrap();
+        }
+
+        TEST_RECENT_TAIL_FULL_SCANS.with(|count| count.set(0));
+        let first = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            first.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 同一路径反复轮询不应挤掉自身的缓存。
+        for _ in 0..RECENT_TAIL_CACHE_PATHS * 2 {
+            assert_eq!(read_recent_request_logs_at(&path, 3).unwrap().len(), 3);
+        }
+        assert_eq!(TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()), 1);
+
+        // 文件无变化时再次读取，不应重新触发全尾部扫描。
+        let second = read_recent_request_logs_at(&path, 3).unwrap();
+        assert_eq!(
+            second.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["init-4", "init-3", "init-2"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "文件未变化时应复用增量 tail 缓存，避免重扫"
+        );
+
+        // 追加新行后只做增量读取，不触发全尾部扫描。
+        append_request_log_at(&path, &entry("appended-5")).unwrap();
+        append_request_log_at(&path, &entry("appended-6")).unwrap();
+        let third = read_recent_request_logs_at(&path, 4).unwrap();
+        assert_eq!(
+            third.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["appended-6", "appended-5", "init-4", "init-3"]
+        );
+        assert_eq!(
+            TEST_RECENT_TAIL_FULL_SCANS.with(|c| c.get()),
+            1,
+            "仅追加新行时应按偏移增量读取，避免全尾部重扫"
+        );
+
+        // 截断或轮转替换后必须自动失效并读取到新内容。
+        clear_request_logs_at(&path).unwrap();
+        assert!(read_recent_request_logs_at(&path, 5).unwrap().is_empty());
+        append_request_log_at(&path, &entry("rotated-0")).unwrap();
+        let rotated = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            rotated.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["rotated-0"]
+        );
+
+        // 原地覆写同长度/更短内容也能正确感知。
+        let mut short_item = entry("short-a");
+        short_item.model = "m1".to_string();
+        let raw = format!("{}\n", serde_json::to_string(&short_item).unwrap());
+        std::fs::write(&path, &raw).unwrap();
+        let overwritten = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-a"]
+        );
+        let mut same_len = entry("short-b");
+        same_len.model = "m2".to_string();
+        let raw2 = format!("{}\n", serde_json::to_string(&same_len).unwrap());
+        assert_eq!(raw.len(), raw2.len());
+        std::fs::write(&path, &raw2).unwrap();
+        let overwritten2 = read_recent_request_logs_at(&path, 5).unwrap();
+        assert_eq!(
+            overwritten2.iter().map(|item| item.id.as_str()).collect::<Vec<_>>(),
+            ["short-b"]
+        );
+    }
+
+    #[test]
     fn recent_logs_include_running_requests() {
         let _guard = request_log_test_guard();
         let temp = tempfile::tempdir().unwrap();
@@ -1931,6 +2490,26 @@ mod tests {
         assert!(!logs.is_empty());
         assert_eq!(logs[0].id, "entry-39");
         assert!(logs.len() < 40, "裁剪后不应保留全部记录: {}", logs.len());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_descriptor_does_not_extend_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(REQUEST_LOG_FILE);
+        let capture = RequestLogCapture::new(path.clone()).unwrap();
+        let inherited = capture._lease.try_clone().unwrap();
+        let first = capture.id;
+        let other = RequestLogCapture::new(path.clone()).unwrap();
+        assert_ne!(other.id, first);
+        drop(capture);
+        // 仍活着的另一采集器不能被误回收，退出的槽位应可立即重新占用。
+        let next = RequestLogCapture::new(path.clone()).unwrap();
+        assert_eq!(next.id, first);
+        drop(inherited);
+        let probe = open_log_lock(&path, &format!("capture-{first}")).unwrap();
+        assert!(fs2::FileExt::try_lock_exclusive(&probe).is_err());
+        drop((next, other));
     }
 
     #[test]
@@ -2456,8 +3035,13 @@ mod tests {
             phase: Some("waiting".to_string()),
             state: Some("running".to_string()),
             agent: None,
+            request_body_bytes: None,
+            inline_image_count: None,
+            inline_image_bytes: None,
+            payload_shrunk: None,
             route: None,
             purpose: None,
+            locally_rejected: false,
             context_summary: None,
             final_response_evidence: None,
             final_response_id: None,

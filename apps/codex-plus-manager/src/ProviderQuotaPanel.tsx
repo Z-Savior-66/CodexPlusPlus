@@ -2,14 +2,14 @@ import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CalendarDays, ChartLine, RefreshCw } from "lucide-react";
 import { Button } from "./components/ui/button";
-import { getLanguage, t, tf } from "./i18n";
+import { intlLocale, t, tf } from "./i18n";
 import { formatRemaining, maskAccountName, quotaWindowLabel, type GatewayPoolEntry, type QuotaObservation, type QuotaWindow } from "./gateway-model";
 import { quotaCursorReading, quotaCycle, quotaPace, quotaPercentLeft, quotaTimeScale, quotaShortWindowBand, quotaTrend } from "./quota-timeline";
 import { QuotaCalendar } from "./QuotaCalendar";
 import "./ProviderQuotaPanel.css";
 
 function quotaDate(value: number): string {
-  return new Date(value).toLocaleString(getLanguage() === "en" ? "en-US" : "zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  return new Date(value).toLocaleString(intlLocale(), { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function windowName(window: QuotaWindow): string {
@@ -17,15 +17,52 @@ function windowName(window: QuotaWindow): string {
   return label.args.length ? tf(label.text, label.args) : t(label.text);
 }
 
-function useQuotaClock() {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 30_000); return () => clearInterval(timer); }, []);
+/** 允许对系统高精度时钟与渲染端 Date.now() 之间的极小前倾安排短延迟补刷，但绝不信任明显位于未来的异常时间戳。 */
+const CLOCK_SKEW_CATCHUP_MAX_MS = 5_000;
+
+function latestQuotaObservedMs(
+  entries: readonly GatewayPoolEntry[],
+  observations: readonly QuotaObservation[] = [],
+): number | undefined {
+  let latest: number | undefined;
+  const note = (at: number | null | undefined) => {
+    if (typeof at === "number" && Number.isFinite(at) && at > 0) {
+      latest = latest === undefined ? at : Math.max(latest, at);
+    }
+  };
+  for (const entry of entries) {
+    const quota = entry.quota;
+    if (!quota) continue;
+    note(quota.updatedAtMs);
+    for (const window of quota.windows) note(window.observedAtMs);
+  }
+  for (const point of observations) note(point.observedAtMs);
+  return latest;
+}
+
+function useQuotaClock(latestObservedMs?: number) {
+  const [tick, setTick] = useState(Date.now);
+  const now = Math.max(tick, Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setTick(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const leadMs = latestObservedMs != null
+    && latestObservedMs > now
+    && latestObservedMs - now <= CLOCK_SKEW_CATCHUP_MAX_MS
+    ? latestObservedMs - now
+    : null;
+  useEffect(() => {
+    if (leadMs == null) return;
+    const timer = setTimeout(() => setTick(Date.now()), leadMs + 20);
+    return () => clearTimeout(timer);
+  }, [leadMs, latestObservedMs]);
   return now;
 }
 
 /** 在原有供应商详情里补充剩余比例、进度和准确的重置时间。 */
 export function AccountQuotaDetails({ entry }: { entry: GatewayPoolEntry }) {
-  const now = useQuotaClock();
+  const now = useQuotaClock(latestQuotaObservedMs([entry]));
   const quota = entry.quota;
   return <div className="gw-account-quota-details">
     <div className="gw-account-windows">
@@ -48,7 +85,7 @@ export function QuotaCards({ entries, busy, refresh }: {
   busy?: string | null;
   refresh?: (entry: GatewayPoolEntry) => void;
 }) {
-  const now = useQuotaClock();
+  const now = useQuotaClock(latestQuotaObservedMs(entries));
   return <div className="gw-quota-cards">{entries.map(entry =>
     <QuotaCard key={entry.id} entry={entry} now={now} busy={busy} refresh={refresh} />
   )}</div>;
@@ -87,20 +124,21 @@ type WindowQuotaValue = {
 type QuotaValueSummary = {
   providerId: string;
   windows: WindowQuotaValue[];
+  localIntervals: [number | null, number, number][];
 };
 
-function useQuotaValue(entry: GatewayPoolEntry): WindowQuotaValue[] {
-  const [loaded, setLoaded] = useState<{ id: string; data: WindowQuotaValue[] }>();
+function useQuotaValue(entry: GatewayPoolEntry) {
+  const [loaded, setLoaded] = useState<{ id: string; at?: number; data: QuotaValueSummary }>();
   useEffect(() => {
     let active = true;
     const id = entry.id;
     invoke<QuotaValueSummary>("load_gateway_quota_value", { id }).then(
-      summary => { if (active) setLoaded({ id, data: summary?.windows ?? [] }); },
-      () => { if (active) setLoaded({ id, data: [] }); },
+      summary => { if (active && summary?.providerId === id) setLoaded({ id, at: entry.quota?.updatedAtMs, data: summary }); },
+      () => { if (active) setLoaded(undefined); },
     );
     return () => { active = false; };
   }, [entry.id, entry.quota?.updatedAtMs]);
-  return loaded?.id === entry.id ? loaded.data : [];
+  return loaded?.id === entry.id && loaded.at === entry.quota?.updatedAtMs ? loaded.data : undefined;
 }
 
 function formatUsd(value: number): string {
@@ -112,8 +150,22 @@ function QuotaCard({ entry, now, busy, refresh }: {
 }) {
   const quota = entry.quota;
   const state = useQuotaHistory(entry);
-  const values = useQuotaValue(entry);
+  const estimate = useQuotaValue(entry);
+  const [historyTick, setHistoryTick] = useState(0);
   const history = state?.data ?? [];
+  // 异步拉取本地历史返回时 QuotaCards 未必同步重渲染，此处对齐最新本地时间并在极小时钟差下短延迟补刷。
+  const currentNow = Math.max(now, historyTick, Date.now());
+  const latestObservedMs = latestQuotaObservedMs([entry], history);
+  const leadMs = latestObservedMs != null
+    && latestObservedMs > currentNow
+    && latestObservedMs - currentNow <= CLOCK_SKEW_CATCHUP_MAX_MS
+    ? latestObservedMs - currentNow
+    : null;
+  useEffect(() => {
+    if (leadMs == null) return;
+    const timer = setTimeout(() => setHistoryTick(Date.now()), leadMs + 20);
+    return () => clearTimeout(timer);
+  }, [leadMs, latestObservedMs]);
   const windows = new Map<number | null, QuotaWindow>();
   for (const point of [...history].sort((a, b) => a.observedAtMs - b.observedAtMs)) windows.set(point.windowMinutes, point);
   for (const window of quota?.windows ?? []) windows.set(window.windowMinutes, window);
@@ -126,11 +178,11 @@ function QuotaCard({ entry, now, busy, refresh }: {
     </div>
     {state?.data === null && <p className="gw-quota-card-note">{t("无法读取本地额度历史")}</p>}
     {!windows.size && <p className="gw-quota-card-note">{state ? t("等待首次额度采样") : t("读取中…")}</p>}
-    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} values={values} now={now} />}
+    {windows.size > 0 && <QuotaChart entry={entry} windows={[...windows.values()]} history={history} values={estimate?.windows ?? []} localIntervals={estimate?.localIntervals ?? []} now={currentNow} />}
   </article>;
 }
 
-function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
+function QuotaChart({ entry, history, windows, values, localIntervals, now }: { localIntervals?: QuotaValueSummary["localIntervals"]; entry: GatewayPoolEntry; history: QuotaObservation[]; windows: QuotaWindow[]; values: WindowQuotaValue[]; now: number }) {
   const [selected, setSelected] = useState<number | "all">("all");
   const [page, setPage] = useState<"trend" | "calendar">("trend");
   const [showRecent, setShowRecent] = useState(false);
@@ -138,7 +190,7 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
   const tooltipId = useId();
   const quota = entry.quota;
   const age = entry.subscriptionPolicy?.maxAgeSeconds;
-  const locale = getLanguage() === "en" ? "en-US" : "zh-CN";
+  const locale = intlLocale();
   const percent = (value: number) => value.toLocaleString(locale, { maximumFractionDigits: 2 });
   const series = [...windows].sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity)).map((window, index) => {
     const minutes = window.windowMinutes;
@@ -149,7 +201,7 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
       name: windowName(window),
       last: cycle.points.at(-1),
       fresh: Boolean(quota && current && quotaPercentLeft(quota, current, now, age) !== null),
-      trend: quotaTrend(cycle.points, minutes, now, quota, age),
+      trend: quotaTrend(cycle.points, minutes, now, quota, age, localIntervals),
       pace: quotaPace(quota, minutes, now, age),
     };
   });
@@ -345,6 +397,7 @@ function QuotaChart({ entry, history, windows, values, now }: { entry: GatewayPo
           : forecast.reachesReset ? tf("重置时预计剩余 {0}%", [percent(forecast.endLeft)])
             : tf("短期推算：{0} 剩余 {1}%", [quotaDate(forecast.endAt), percent(forecast.endLeft)]))
           : !last ? t("等待首次额度采样") : reason === "stale" ? t("最近读数已过期，暂不预测")
+            : reason === "unattributed" ? t("本机消耗样本不足，暂不预测")
             : reason === "flat" ? t("消耗变化太小，暂不预测") : reason === "exhausted" ? t("最近实测已用完")
               : tf("已记录 {0} 个样本，暂不预测", [cycle.points.length]);
         return <div className="gw-quota-curve-reading" data-series={key} data-tone={tone} key={key}>

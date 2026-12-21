@@ -1102,12 +1102,25 @@
   }
 
   function currentSessionRef() {
-    const rows = sessionRows();
-    for (const row of rows) {
+    const currentId = locationThreadId();
+    const currentIdentity = normalizedCodexThreadUuid(currentId) || currentId;
+    for (const row of sessionRows()) {
+      // 只跳过 isCurrentSessionRow 一定拒绝的行，避免读整列标题和 React 主机元数据。
+      // 远端、草稿及旧版无 id 行仍走完整解析，不能仅凭路由推断主机。
+      const active = row.getAttribute("data-app-action-sidebar-thread-active");
+      if (active === "false") continue;
+      if (!currentIdentity && active !== "true") {
+        const aria = row.getAttribute("aria-current");
+        if (aria !== "page" && aria !== "true") continue;
+      }
+      if (currentIdentity) {
+        const id = normalizedCodexThreadUuid(row.getAttribute("data-app-action-sidebar-thread-id"));
+        if (id && id !== currentIdentity) continue;
+      }
       const ref = sessionRefFromRow(row);
       if (ref.session_id && isCurrentSessionRow(row, ref)) return ref;
     }
-    return { session_id: locationThreadId(), title: "" };
+    return { session_id: currentId, title: "" };
   }
 
   function currentThreadScrollSessionId() {
@@ -1548,7 +1561,11 @@
       runtime.scrollListenerVersion = "";
       listenerReplaced = true;
     }
-    runtime.scrollListener = runtime.scrollListener || (() => {
+    runtime.scrollListener = runtime.scrollListener || ((event) => {
+      // 捕获阶段也会收到侧栏、代码块等嵌套滚动，只有正文自身位移才需要恢复或保存。
+      if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+          && event?.target && event.target !== runtime.activeScroller
+          && !(runtime.scrollListenerUsesWindow && (event.target === document || event.target === window))) return;
       // 原生 footer 的补偿在绘制前触发 scroll，不能等下一轮定时恢复才校正。
       if (document.visibilityState !== "hidden" && !runtime.resumeSessionId && activeThreadScrollRestoreLock()) {
         restoreThreadScrollPosition(runtime.activeSessionId);
@@ -1739,6 +1756,10 @@
   }
 
   function eventTargetsActiveThreadScroller(event) {
+    // 焦点可能仍在正文里。先排除侧栏，避免每个滚轮事件都遍历全部会话并撤销正文恢复（#3858）。
+    if (window.__CODEX_PLUS_SIDEBAR_SCROLL_OPTIMIZATION__ !== false
+        && (event?.type === "wheel" || event?.type === "touchmove")
+        && event.target?.closest?.(selectors.sidebarScrollRoot)) return false;
     if (event?.type === "click") {
       const button = event.target?.closest?.("button");
       const root = currentThreadScroller()?.closest?.("[data-request-input-activity-root]");

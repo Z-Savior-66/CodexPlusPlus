@@ -397,6 +397,53 @@ async fn rate_limit_on_one_model_does_not_block_other_models_on_the_same_key() {
     assert_eq!(plan(&gateway).candidates.len(), 1, "重置后恢复");
 }
 
+#[tokio::test]
+async fn quota_exhaustion_isolates_the_model_and_rewritten_auto_review_in_both_directions() {
+    let (base, seen) = mock_upstream(Arc::new(|_, hit| {
+        if hit == 1 || hit == 4 {
+            Reply {
+                status: 429,
+                headers: vec![],
+                body: json!({"error":{
+                    "type":"usage_limit_reached",
+                    "resets_in_seconds": if hit == 1 { 4694 } else { 611 }
+                }}).to_string(),
+            }
+        } else {
+            ok()
+        }
+    })).await;
+    let (other, other_seen) = mock_upstream(Arc::new(|_, _| ok())).await;
+    let mut shared = provider("rl-purpose", &base, &["a"]);
+    shared.relay.model_list = "rl-model\nother-model\ncodex-auto-review".into();
+    let mut independent = provider("rl-independent", &other, &["b"]);
+    independent.relay.model_list = "deepseek-v4-flash".into();
+    let mut gateway = gateway(vec![shared, independent]);
+    gateway.bindings.insert("codex".into(), gateway.bindings["claude"].clone());
+    let resolve = |g: &GatewaySettings, model| {
+        route::resolve_plan(g, &ToolId::Codex, model, Some("same-thread")).unwrap()
+    };
+    let settings = retrying_settings();
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "rl-model")).await), Some(429));
+    assert!(resolve(&gateway, "rl-model").cooling.is_some());
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "deepseek-v4-flash")).await), Some(200));
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "other-model")).await), Some(200));
+    assert_eq!(status(&send(&settings, &resolve(&gateway, "codex-auto-review")).await), Some(200));
+    gateway.bindings.get_mut("codex").unwrap().auto_review_model = "rl-purpose/rl-model".into();
+    let review = resolve(&gateway, "codex-auto-review");
+    assert_eq!(review.candidates[0].upstream_model, "rl-model");
+    assert_eq!(status(&send(&settings, &review).await), Some(429));
+    let normal_wait = resolve(&gateway, "rl-model").cooling.expect("普通会话仍在冷却");
+    let review_wait = resolve(&gateway, "codex-auto-review").cooling.expect("审批有独立的冷却时间");
+    assert!(normal_wait > Duration::from_secs(4000));
+    assert!(review_wait <= Duration::from_secs(611));
+    assert_eq!(route::resolve_plan(&gateway, &ToolId::Codex, "deepseek-v4-flash", None)
+        .unwrap().candidates.len(), 1, "新建会话也能使用独立供应商");
+    assert_eq!(seen.lock().unwrap().len(), 4);
+    assert_eq!(other_seen.lock().unwrap().len(), 1);
+    key_pool::reset("rl-purpose");
+}
+
 /// 只有一家供应商时熔断不拦请求：连续 5xx 后下一次照样发给它（半开），成功即恢复。
 #[tokio::test]
 async fn breaker_does_not_block_the_only_provider() {
