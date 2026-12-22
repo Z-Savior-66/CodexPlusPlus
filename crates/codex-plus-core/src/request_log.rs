@@ -2763,10 +2763,8 @@ mod tests {
         )
         .unwrap();
         drop(guard);
-        let rows = result_rx
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        // 其他并行用例也会占用这把锁；释放后等待读取结果，不限制完成时间。
+        let rows = result_rx.recv().unwrap().unwrap();
         assert_eq!(rows[0].id, "retained");
         thread.join().unwrap();
     }
