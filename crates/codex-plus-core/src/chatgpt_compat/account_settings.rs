@@ -1,5 +1,5 @@
 //! 本地账号的账号级设置（强调色 `chat_theme`、可用推理级别与持续模式
-//! `model_picker_reasoning_effort_visibility`）。
+//! `model_picker_reasoning_effort_visibility`、原生自定义侧边栏 `sidebar_customization`）。
 //!
 //! 登录 ChatGPT 账号时，部分设置跟着账号走：
 //! 读 `settings/user` 里的 `settings.<feature>`，在设置里改时发
@@ -10,8 +10,9 @@
 //! 这里改成本机自己记：没改过时强调色是 `default`（和没登录时一样）、推理级别沿用录制基线，
 //! 改了就存下来、在 `PATCH` 应答与后续 `GET /settings/user` 里原样回写。
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +22,12 @@ pub const DEFAULT_CHAT_THEME: &str = "default";
 
 const FEATURE_CHAT_THEME: &str = "chat_theme";
 const FEATURE_REASONING_EFFORT_VISIBILITY: &str = "model_picker_reasoning_effort_visibility";
+const FEATURE_SIDEBAR_CUSTOMIZATION: &str = "sidebar_customization";
+
+/// Codex 桌面端 `sidebar_customization` Zod 校验边界。
+const MAX_SIDEBAR_ITEM_ID_UTF16: usize = 512;
+const MAX_SIDEBAR_ENTRIES: usize = 256;
+const MAX_SIDEBAR_PINNED_ITEMS: usize = 8;
 
 /// Codex 桌面端支持的推理强度档位规范顺序（含「持续模式」对应的 `persistent`）。
 const CANONICAL_REASONING_EFFORTS: &[&str] = &[
@@ -46,12 +53,23 @@ const DEFAULT_ENABLED_REASONING_EFFORTS: &[&str] = &[
     "ultra",
 ];
 
+/// 纯 API 解锁更多入口时无法使用、用户未自定义侧栏时默认不固定的内置项（用户仍可手动打开或固定）。
+const DEFAULT_UNPINNED_SIDEBAR_ITEMS: &[&str] = &["builtin:health", "builtin:maps"];
+
 /// 本机保存的 `model_picker_reasoning_effort_visibility` 状态。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReasoningEffortVisibility {
     pub enabled: Vec<String>,
     pub source: String,
     pub uses_defaults: bool,
+}
+
+/// 本机保存的 `sidebar_customization` 状态（与 Codex 桌面端 Zod 结构一致）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidebarCustomization {
+    pub pin_overrides: BTreeMap<String, bool>,
+    pub order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -61,6 +79,8 @@ struct Saved {
     chat_theme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning_effort_visibility: Option<ReasoningEffortVisibility>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sidebar_customization: Option<SidebarCustomization>,
 }
 
 /// 存在状态目录里的账号级设置。
@@ -87,6 +107,27 @@ impl AccountSettingsStore {
         crate::settings::atomic_write(&self.path, serde_json::to_string_pretty(saved)?.as_bytes())
     }
 
+    /// 读出来改一项再整份写回。各设置同存一个文件，请求又是并发处理的，不排队会用旧内容盖掉别的设置。
+    fn update(&self, change: impl FnOnce(&mut Saved)) -> anyhow::Result<()> {
+        self.try_update::<(), anyhow::Error>(|saved| {
+            change(saved);
+            Ok(())
+        })
+    }
+
+    /// 在同一把写锁内完成「读取 → 校验/合并 → 落盘」，避免局部 PATCH 并发丢更新。
+    fn try_update<T, E>(&self, change: impl FnOnce(&mut Saved) -> Result<T, E>) -> Result<T, E>
+    where
+        E: From<anyhow::Error>,
+    {
+        static WRITE: Mutex<()> = Mutex::new(());
+        let _guard = WRITE.lock().unwrap_or_else(|error| error.into_inner());
+        let mut saved = self.load();
+        let output = change(&mut saved)?;
+        self.save(&saved)?;
+        Ok(output)
+    }
+
     /// 当前强调色；没改过是 [`DEFAULT_CHAT_THEME`]。
     pub fn chat_theme(&self) -> String {
         self.load()
@@ -96,35 +137,33 @@ impl AccountSettingsStore {
     }
 
     pub fn set_chat_theme(&self, theme: &str) -> anyhow::Result<()> {
-        let mut saved = self.load();
-        saved.chat_theme = Some(theme.to_string());
-        self.save(&saved)
+        self.update(|saved| saved.chat_theme = Some(theme.to_string()))
     }
 
     /// 已保存的推理级别可见性；没改过返回 `None`（沿用录制基线）。
     pub fn reasoning_effort_visibility(&self) -> Option<ReasoningEffortVisibility> {
-        let visibility = self.load().reasoning_effort_visibility?;
-        let source = if valid_visibility_source(&visibility.source) {
-            visibility.source
-        } else if visibility.uses_defaults {
-            "default".to_string()
-        } else {
-            "user".to_string()
-        };
-        Some(ReasoningEffortVisibility {
-            enabled: normalize_enabled_efforts(visibility.enabled),
-            source,
-            uses_defaults: visibility.uses_defaults,
-        })
+        normalize_saved_visibility(self.load().reasoning_effort_visibility?)
     }
 
     pub fn set_reasoning_effort_visibility(
         &self,
         visibility: ReasoningEffortVisibility,
     ) -> anyhow::Result<()> {
-        let mut saved = self.load();
-        saved.reasoning_effort_visibility = Some(visibility);
-        self.save(&saved)
+        self.update(|saved| saved.reasoning_effort_visibility = Some(visibility))
+    }
+
+    /// 已保存的原生侧边栏自定义配置；没改过或磁盘值不合法时返回 `None`（沿用录制基线）。
+    pub fn sidebar_customization(&self) -> Option<SidebarCustomization> {
+        self.load()
+            .sidebar_customization
+            .filter(valid_sidebar_customization)
+    }
+
+    pub fn set_sidebar_customization(
+        &self,
+        customization: SidebarCustomization,
+    ) -> anyhow::Result<()> {
+        self.update(|saved| saved.sidebar_customization = Some(customization))
     }
 }
 
@@ -151,6 +190,73 @@ fn valid_reasoning_effort(effort: &str) -> bool {
 
 fn valid_visibility_source(source: &str) -> bool {
     matches!(source, "default" | "migrated" | "user")
+}
+
+/// 侧边栏项标识：匹配 Codex 桌面端 `/^(builtin|mcp):.+/` 且 UTF-16 长度不超过 512。
+fn valid_sidebar_item_id(id: &str) -> bool {
+    let rest = id
+        .strip_prefix("builtin:")
+        .or_else(|| id.strip_prefix("mcp:"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    !rest.is_empty()
+        && id.encode_utf16().count() <= MAX_SIDEBAR_ITEM_ID_UTF16
+        && !id.contains('\n')
+        && !id.contains('\r')
+        && !id.contains('\u{2028}')
+        && !id.contains('\u{2029}')
+}
+
+fn valid_sidebar_customization(customization: &SidebarCustomization) -> bool {
+    if customization.pin_overrides.len() > MAX_SIDEBAR_ENTRIES
+        || customization.order.len() > MAX_SIDEBAR_ENTRIES
+    {
+        return false;
+    }
+    let pinned_count = customization
+        .pin_overrides
+        .values()
+        .filter(|pinned| **pinned)
+        .count();
+    if pinned_count > MAX_SIDEBAR_PINNED_ITEMS {
+        return false;
+    }
+    customization
+        .pin_overrides
+        .keys()
+        .all(|id| valid_sidebar_item_id(id))
+        && customization
+            .order
+            .iter()
+            .all(|id| valid_sidebar_item_id(id))
+}
+
+fn parse_sidebar_customization(raw_value: &str) -> Option<SidebarCustomization> {
+    let Value::Object(map) = serde_json::from_str::<Value>(raw_value).ok()? else {
+        return None;
+    };
+    let Value::Object(pin_overrides_obj) = map.get("pinOverrides")? else {
+        return None;
+    };
+    let Value::Array(order_arr) = map.get("order")? else {
+        return None;
+    };
+    let mut pin_overrides = BTreeMap::new();
+    for (key, value) in pin_overrides_obj {
+        let pinned = value.as_bool()?;
+        pin_overrides.insert(key.clone(), pinned);
+    }
+    let mut order = Vec::with_capacity(order_arr.len());
+    for item in order_arr {
+        let id = item.as_str()?;
+        order.push(id.to_string());
+    }
+    let customization = SidebarCustomization {
+        pin_overrides,
+        order,
+    };
+    valid_sidebar_customization(&customization).then_some(customization)
 }
 
 fn normalize_enabled_efforts(efforts: impl IntoIterator<Item = String>) -> Vec<String> {
@@ -226,22 +332,43 @@ pub fn effective_reasoning_effort_visibility(
         .unwrap_or_else(|| baseline_visibility(settings_user_body))
 }
 
-fn apply_reasoning_effort_visibility_patch(
+fn normalize_saved_visibility(
+    visibility: ReasoningEffortVisibility,
+) -> Option<ReasoningEffortVisibility> {
+    let source = if valid_visibility_source(&visibility.source) {
+        visibility.source
+    } else if visibility.uses_defaults {
+        "default".to_string()
+    } else {
+        "user".to_string()
+    };
+    Some(ReasoningEffortVisibility {
+        enabled: normalize_enabled_efforts(visibility.enabled),
+        source,
+        uses_defaults: visibility.uses_defaults,
+    })
+}
+
+fn validate_reasoning_effort_visibility_patch(
+    patch_map: &serde_json::Map<String, Value>,
+) -> bool {
+    !patch_map.is_empty()
+        && patch_map
+            .iter()
+            .all(|(effort, val)| valid_reasoning_effort(effort) && (val.is_boolean() || val.is_null()))
+}
+
+fn merge_reasoning_effort_visibility_patch(
+    current: Option<ReasoningEffortVisibility>,
     patch_map: &serde_json::Map<String, Value>,
     settings_user_body: &str,
-    store: &AccountSettingsStore,
 ) -> Option<ReasoningEffortVisibility> {
-    if patch_map.is_empty() {
+    if !validate_reasoning_effort_visibility_patch(patch_map) {
         return None;
     }
-    for (effort, val) in patch_map {
-        if !valid_reasoning_effort(effort) || !(val.is_boolean() || val.is_null()) {
-            return None;
-        }
-    }
 
-    let mut enabled: HashSet<String> = store
-        .reasoning_effort_visibility()
+    let mut enabled: HashSet<String> = current
+        .and_then(normalize_saved_visibility)
         .map(|saved| saved.enabled.into_iter().collect())
         .unwrap_or_else(|| baseline_enabled_efforts(settings_user_body));
 
@@ -276,34 +403,40 @@ fn apply_reasoning_effort_visibility_patch(
     })
 }
 
-fn parse_reasoning_effort_visibility_patch(
-    raw_value: &str,
-    settings_user_body: &str,
-    store: &AccountSettingsStore,
-) -> Option<ReasoningEffortVisibility> {
-    let Value::Object(patch_map) = serde_json::from_str::<Value>(raw_value).ok()? else {
-        return None;
-    };
-    apply_reasoning_effort_visibility_patch(&patch_map, settings_user_body, store)
+enum PatchVisibilityError {
+    Invalid,
+    SaveFailed,
+}
+
+impl From<anyhow::Error> for PatchVisibilityError {
+    fn from(_: anyhow::Error) -> Self {
+        Self::SaveFailed
+    }
 }
 
 /// 按局部 patch 更新虚拟账号的 `model_picker_reasoning_effort_visibility` 并从磁盘回读，
-/// 仅修改 patch 中出现的档位，不覆盖其他档位或强调色。
+/// 仅修改 patch 中出现的档位，不覆盖其他档位或强调色；读、合并、写在同一把锁内完成。
 pub fn patch_reasoning_effort_visibility(
     patch_map: &serde_json::Map<String, Value>,
     settings_user_body: &str,
     store: &AccountSettingsStore,
 ) -> anyhow::Result<ReasoningEffortVisibility> {
-    let next = apply_reasoning_effort_visibility_patch(patch_map, settings_user_body, store)
-        .ok_or_else(|| anyhow::anyhow!("推理档位偏好参数不合法"))?;
-    if next.enabled.is_empty() {
-        anyhow::bail!("至少需要保留一个可用的推理强度档位");
+    if !validate_reasoning_effort_visibility_patch(patch_map) {
+        anyhow::bail!("推理档位偏好参数不合法");
     }
-    store.set_reasoning_effort_visibility(next)?;
-    Ok(effective_reasoning_effort_visibility(
-        settings_user_body,
-        store,
-    ))
+    store.try_update(|saved| {
+        let next = merge_reasoning_effort_visibility_patch(
+            saved.reasoning_effort_visibility.clone(),
+            patch_map,
+            settings_user_body,
+        )
+        .ok_or_else(|| anyhow::anyhow!("推理档位偏好参数不合法"))?;
+        if next.enabled.is_empty() {
+            anyhow::bail!("至少需要保留一个可用的推理强度档位");
+        }
+        saved.reasoning_effort_visibility = Some(next.clone());
+        Ok(next)
+    })
 }
 
 /// 将虚拟账号的 `model_picker_reasoning_effort_visibility` 恢复为默认基线（不含 `persistent`），不改动其他账号设置。
@@ -350,6 +483,17 @@ pub fn with_saved_settings(body: &str, store: &AccountSettingsStore) -> String {
                 json!(visibility),
             );
         }
+        if let Some(sidebar) = store.sidebar_customization() {
+            settings.insert(FEATURE_SIDEBAR_CUSTOMIZATION.to_string(), json!(sidebar));
+        } else if let Some(pin_overrides) = settings
+            .get_mut(FEATURE_SIDEBAR_CUSTOMIZATION)
+            .and_then(|sidebar| sidebar.get_mut("pinOverrides"))
+            .and_then(Value::as_object_mut)
+        {
+            for item in DEFAULT_UNPINNED_SIDEBAR_ITEMS {
+                pin_overrides.insert((*item).to_string(), json!(false));
+            }
+        }
     }
     serde_json::to_string(&value).unwrap_or_else(|_| body.to_string())
 }
@@ -364,6 +508,9 @@ fn settings_object_reply(settings_user_body: &str, store: &AccountSettingsStore)
                 json!(visibility),
             );
         }
+        if let Some(sidebar) = store.sidebar_customization() {
+            object.insert(FEATURE_SIDEBAR_CUSTOMIZATION.to_string(), json!(sidebar));
+        }
         Value::Object(object)
     };
     serde_json::from_str::<Value>(&with_saved_settings(settings_user_body, store))
@@ -375,9 +522,10 @@ fn settings_object_reply(settings_user_body: &str, store: &AccountSettingsStore)
 
 /// 改账号级设置的请求（`/settings/account_user_setting?feature=…&value=…`）。
 ///
-/// 识别强调色（`chat_theme`）与可用推理级别 / 持续模式（`model_picker_reasoning_effort_visibility`）：
-/// 存下来，应答回写整份 `settings`（Codex 按设置对象的形状解析并核对对应字段）。
-/// 别的设置项照旧回空对象，不记。值不合法时回 400，Codex 会回弹原值。
+/// 识别强调色（`chat_theme`）、可用推理级别 / 持续模式（`model_picker_reasoning_effort_visibility`）
+/// 与原生自定义侧边栏（`sidebar_customization`）：
+/// 存下来，应答回写整份 `settings`（Codex 按设置对象的形状解析并核对对应字段，或立即重拉 `settings/user`）。
+/// 别的设置项照旧回空对象，不记。值不合法时回 400/422，Codex 会回弹原值。
 pub fn account_user_setting_reply(
     path: &str,
     settings_user_body: &str,
@@ -408,19 +556,53 @@ pub fn account_user_setting_reply(
             (200, settings_object_reply(settings_user_body, store))
         }
         Some(FEATURE_REASONING_EFFORT_VISIBILITY) => {
-            let Some(visibility) = get("value").and_then(|raw| {
-                parse_reasoning_effort_visibility_patch(raw, settings_user_body, store)
-            }) else {
+            let Some(Value::Object(patch_map)) = get("value")
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+            else {
                 return (
                     400,
                     r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
                 );
             };
-            if store.set_reasoning_effort_visibility(visibility).is_err() {
+            if !validate_reasoning_effort_visibility_patch(&patch_map) {
                 return (
+                    400,
+                    r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
+                );
+            }
+            match store.try_update(|saved| {
+                let next = merge_reasoning_effort_visibility_patch(
+                    saved.reasoning_effort_visibility.clone(),
+                    &patch_map,
+                    settings_user_body,
+                )
+                .ok_or(PatchVisibilityError::Invalid)?;
+                saved.reasoning_effort_visibility = Some(next);
+                Ok(())
+            }) {
+                Ok(()) => (200, settings_object_reply(settings_user_body, store)),
+                Err(PatchVisibilityError::Invalid) => (
+                    400,
+                    r#"{"detail":"invalid model_picker_reasoning_effort_visibility"}"#.to_string(),
+                ),
+                Err(PatchVisibilityError::SaveFailed) => (
                     500,
                     r#"{"detail":"could not save model_picker_reasoning_effort_visibility"}"#
                         .to_string(),
+                ),
+            }
+        }
+        Some(FEATURE_SIDEBAR_CUSTOMIZATION) => {
+            let Some(customization) = get("value").and_then(parse_sidebar_customization) else {
+                return (
+                    422,
+                    r#"{"detail":"invalid sidebar_customization"}"#.to_string(),
+                );
+            };
+            if store.set_sidebar_customization(customization).is_err() {
+                return (
+                    500,
+                    r#"{"detail":"could not save sidebar_customization"}"#.to_string(),
                 );
             }
             (200, settings_object_reply(settings_user_body, store))
@@ -433,7 +615,7 @@ pub fn account_user_setting_reply(
 mod tests {
     use super::*;
 
-    const SETTINGS_USER: &str = r#"{"user_id":"user-local","settings":{"chat_theme":"black","contrast_mode":"default","model_picker_reasoning_effort_visibility":{"enabled":["none","low","medium","high","xhigh","max","ultra"],"source":"migrated","uses_defaults":false}}}"#;
+    const SETTINGS_USER: &str = r#"{"user_id":"user-local","settings":{"chat_theme":"black","contrast_mode":"default","model_picker_reasoning_effort_visibility":{"enabled":["none","low","medium","high","xhigh","max","ultra"],"source":"migrated","uses_defaults":false},"sidebar_customization":{"pinOverrides":{"builtin:projects":true,"builtin:health":true,"builtin:maps":true},"order":["builtin:pull-requests","builtin:projects","builtin:health","builtin:maps"]}}}"#;
 
     #[test]
     fn settings_user_reports_default_until_changed_then_the_saved_theme() {
@@ -622,5 +804,281 @@ mod tests {
         assert_eq!(reset.source, "default");
         assert!(reset.uses_defaults);
         assert_eq!(store.chat_theme(), "purple");
+    }
+
+    #[test]
+    fn concurrent_changes_to_different_settings_are_all_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let store = AccountSettingsStore::at(dir.path().join(format!("{round}.json")));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    store.set_chat_theme("purple").unwrap();
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    store
+                        .set_sidebar_customization(SidebarCustomization {
+                            pin_overrides: BTreeMap::new(),
+                            order: vec!["builtin:projects".to_string()],
+                        })
+                        .unwrap();
+                });
+            });
+            assert_eq!(store.chat_theme(), "purple", "第 {round} 次丢了强调色");
+            assert!(store.sidebar_customization().is_some(), "第 {round} 次丢了侧边栏设置");
+        }
+    }
+
+    fn sidebar_setting_path(raw: Option<&str>) -> String {
+        let mut params = vec![("feature", "sidebar_customization".to_string())];
+        if let Some(value) = raw {
+            params.push(("value", value.to_string()));
+        }
+        let url = reqwest::Url::parse_with_params(
+            "https://localhost/backend-api/settings/account_user_setting",
+            &params,
+        )
+        .unwrap();
+        format!("{}?{}", url.path(), url.query().unwrap_or_default())
+    }
+
+    #[test]
+    fn sidebar_customization_persists_toggles_order_reset_and_coexists_with_other_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountSettingsStore::at(dir.path().join("s.json"));
+
+        // 未修改过时沿用录制基线。
+        let initial: Value = serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(
+            initial["settings"]["sidebar_customization"]["pinOverrides"]["builtin:projects"],
+            json!(true)
+        );
+
+        // 先保存强调色与推理档位偏好，验证三者共存不互相覆盖。
+        let (status, _) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=chat_theme&value=purple",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let (status, _) = account_user_setting_reply(
+            "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22persistent%22%3Atrue%7D",
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+
+        // 取消勾选 builtin:health / builtin:maps，勾选 builtin:images 与 mcp:demo，并调整顺序。
+        let updated = json!({
+            "pinOverrides": {
+                "builtin:health": false,
+                "builtin:images": true,
+                "builtin:maps": false,
+                "builtin:projects": true,
+                "mcp:demo": true
+            },
+            "order": [
+                "builtin:images",
+                "builtin:projects",
+                "mcp:demo"
+            ]
+        });
+        let updated_raw = updated.to_string();
+        let (status, reply) = account_user_setting_reply(
+            &sidebar_setting_path(Some(&updated_raw)),
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["chat_theme"], "purple");
+        assert!(
+            reply["model_picker_reasoning_effort_visibility"]["enabled"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "persistent")
+        );
+        assert_eq!(reply["sidebar_customization"], updated);
+
+        let reloaded: Value =
+            serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(reloaded["settings"]["sidebar_customization"], updated);
+
+        // 允许最多 8 个 true 同时附带多个 false。
+        let eight_pinned = json!({
+            "pinOverrides": {
+                "builtin:a": true,
+                "builtin:b": true,
+                "builtin:c": true,
+                "builtin:d": true,
+                "builtin:e": true,
+                "builtin:f": true,
+                "builtin:g": true,
+                "builtin:h": true,
+                "builtin:i": false,
+                "mcp:j": false
+            },
+            "order": ["builtin:a", "builtin:b"]
+        });
+        let eight_raw = eight_pinned.to_string();
+        let (status, reply) = account_user_setting_reply(
+            &sidebar_setting_path(Some(&eight_raw)),
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["sidebar_customization"], eight_pinned);
+
+        // 重置为清空覆盖与默认顺序。
+        let reset = json!({
+            "pinOverrides": {},
+            "order": []
+        });
+        let reset_raw = reset.to_string();
+        let (status, reply) = account_user_setting_reply(
+            &sidebar_setting_path(Some(&reset_raw)),
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["sidebar_customization"], reset);
+        let after_reset: Value =
+            serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(after_reset["settings"]["sidebar_customization"], reset);
+    }
+
+    #[test]
+    fn rejects_invalid_sidebar_customization_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountSettingsStore::at(dir.path().join("s.json"));
+
+        let nine_pinned = json!({
+            "pinOverrides": {
+                "builtin:1": true,
+                "builtin:2": true,
+                "builtin:3": true,
+                "builtin:4": true,
+                "builtin:5": true,
+                "builtin:6": true,
+                "builtin:7": true,
+                "builtin:8": true,
+                "builtin:9": true
+            },
+            "order": []
+        });
+        let overlong_id = format!("builtin:{}", "a".repeat(505));
+        let too_long_payload = json!({
+            "pinOverrides": { overlong_id: true },
+            "order": []
+        });
+        let too_many_order = json!({
+            "pinOverrides": {},
+            "order": (0..257).map(|i| format!("builtin:item-{i}")).collect::<Vec<_>>()
+        });
+        let newline_id = json!({
+            "pinOverrides": { "builtin:bad\nid": true },
+            "order": []
+        });
+
+        let bad_values = vec![
+            None,
+            Some("not-json".to_string()),
+            Some("[]".to_string()),
+            Some("{}".to_string()),
+            Some(r#"{"pinOverrides":{}}"#.to_string()),
+            Some(r#"{"order":[]}"#.to_string()),
+            Some(r#"{"pinOverrides":{"projects":true},"order":[]}"#.to_string()),
+            Some(r#"{"pinOverrides":{"builtin:":true},"order":[]}"#.to_string()),
+            Some(r#"{"pinOverrides":{"mcp:":true},"order":[]}"#.to_string()),
+            Some(r#"{"pinOverrides":{"builtin:projects":"yes"},"order":[]}"#.to_string()),
+            Some(r#"{"pinOverrides":{},"order":["invalid-id"]}"#.to_string()),
+            Some(r#"{"pinOverrides":{},"order":[123]}"#.to_string()),
+            Some(nine_pinned.to_string()),
+            Some(too_long_payload.to_string()),
+            Some(too_many_order.to_string()),
+            Some(newline_id.to_string()),
+        ];
+
+        for bad in bad_values {
+            let path = sidebar_setting_path(bad.as_deref());
+            let (status, _) = account_user_setting_reply(&path, SETTINGS_USER, &store);
+            assert_eq!(status, 422, "非法 sidebar_customization 应回 422: {path}");
+        }
+    }
+
+    #[test]
+    fn default_sidebar_unpins_health_and_maps_while_keeping_user_saved_pins() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = AccountSettingsStore::at(dir.path().join("s.json"));
+
+        // 未自定义侧栏时：回放把健康与地图设为不固定，其它默认项保留。
+        for baseline in [SETTINGS_USER, super::super::settings_user_baseline_body()] {
+            let initial: Value = serde_json::from_str(&with_saved_settings(baseline, &store)).unwrap();
+            let pins = &initial["settings"]["sidebar_customization"]["pinOverrides"];
+            assert_eq!(pins["builtin:projects"], json!(true));
+            assert_eq!(pins["builtin:health"], json!(false), "未自定义时健康应默认不固定");
+            assert_eq!(pins["builtin:maps"], json!(false), "未自定义时地图应默认不固定");
+        }
+
+        // 用户主动保存过侧栏设置（含固定健康/地图）时，原样返回。
+        let user_saved = json!({
+            "pinOverrides": {
+                "builtin:health": true,
+                "builtin:maps": true,
+                "builtin:projects": true
+            },
+            "order": ["builtin:health", "builtin:maps", "builtin:projects"]
+        });
+        let (status, _) = account_user_setting_reply(
+            &sidebar_setting_path(Some(&user_saved.to_string())),
+            SETTINGS_USER,
+            &store,
+        );
+        assert_eq!(status, 200);
+        let reloaded: Value = serde_json::from_str(&with_saved_settings(SETTINGS_USER, &store)).unwrap();
+        assert_eq!(reloaded["settings"]["sidebar_customization"], user_saved);
+    }
+
+    #[test]
+    fn concurrent_reasoning_effort_visibility_patches_do_not_lose_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..200 {
+            let store = AccountSettingsStore::at(dir.path().join(format!("effort-{round}.json")));
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    start.wait();
+                    let mut patch = serde_json::Map::new();
+                    patch.insert("ultra".into(), Value::Bool(false));
+                    patch_reasoning_effort_visibility(&patch, SETTINGS_USER, &store).unwrap();
+                });
+                scope.spawn(|| {
+                    start.wait();
+                    let (status, _) = account_user_setting_reply(
+                        "/backend-api/settings/account_user_setting?feature=model_picker_reasoning_effort_visibility&value=%7B%22persistent%22%3Atrue%7D",
+                        SETTINGS_USER,
+                        &store,
+                    );
+                    assert_eq!(status, 200);
+                });
+            });
+            let effective = effective_reasoning_effort_visibility(SETTINGS_USER, &store);
+            assert!(
+                !effective.enabled.iter().any(|item| item == "ultra"),
+                "第 {round} 轮并发丢了 ultra=false：{:?}",
+                effective.enabled
+            );
+            assert!(
+                effective.enabled.iter().any(|item| item == "persistent"),
+                "第 {round} 轮并发丢了 persistent=true：{:?}",
+                effective.enabled
+            );
+        }
     }
 }

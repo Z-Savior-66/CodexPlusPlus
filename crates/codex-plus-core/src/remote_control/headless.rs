@@ -17,7 +17,7 @@ use anyhow::{Context, bail};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, watch};
 
-use super::follower::{SettingsChange, normalize_service_tier, permission_mode_of, permission_preset, history_turn, VIEW_TURN_LIMIT};
+use super::follower::{SettingsChange, normalize_service_tier, permission_mode_of, permission_preset, sandbox_level_of, history_turn, VIEW_TURN_LIMIT};
 use super::sidecar::Sidecar;
 
 /// 一轮跑完后等多久放锁：给网页留出读完最后几条推送的时间，也避免连发两条时反复拿锁放锁。
@@ -33,6 +33,7 @@ struct SessionState {
     service_tier: Option<String>,
     /// None：还没拿过锁，不知道会话当前的权限（网页显示「沿用会话设置」）。
     permission_mode: Option<String>,
+    sandbox: Option<&'static str>,
     runtime: &'static str,
     revision: u64,
     turns: Vec<Value>,
@@ -41,6 +42,15 @@ struct SessionState {
     token_usage: Value,
     /// 网页改过、还没随 `turn/start` 发出去的设置。
     pending: SettingsChange,
+}
+
+fn preset_sandbox(mode: &str) -> Option<&'static str> {
+    let preset = permission_preset(mode)?;
+    sandbox_level_of(&json!({
+        "permissions": preset.profile,
+        "approvalPolicy": preset.approval_policy,
+        "approvalsReviewer": preset.reviewer,
+    }))
 }
 
 /// 一个会话的后台执行状态。
@@ -123,6 +133,7 @@ impl HeadlessSession {
                 "effort": match &state.pending.effort { Some(effort) => effort.clone(), None => state.effort.clone() },
                 "serviceTier": match &state.pending.service_tier { Some(tier) => tier.clone(), None => state.service_tier.clone() },
                 "permissionMode": state.pending.permission_mode.clone().or_else(|| state.permission_mode.clone()),
+                "sandbox": match &state.pending.permission_mode { Some(mode) => preset_sandbox(mode), None => state.sandbox },
                 "collaborationMode": "default",
             },
             "truncatedTurns": skip,
@@ -191,6 +202,7 @@ impl HeadlessSession {
             "approvalsReviewer": resumed.get("approvalsReviewer"),
         });
         state.permission_mode = Some(permission_mode_of(&settings).to_string());
+        state.sandbox = sandbox_level_of(&settings);
         self.touch(&mut state);
         Ok(())
     }
@@ -229,8 +241,16 @@ impl HeadlessSession {
         };
         let mut state = self.state.lock().await;
         // 先记下这一轮，免得 turn/started 还没到时插话、中断找不到轮次，或者放锁抢在前面。
-        state.runtime = "active";
-        state.turn_id = result.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
+        // 很快结束的一轮，turn/completed 可能已经先处理完：不能再改回运行中，否则下一条消息会被当成插话而失败。
+        let turn_id = result.pointer("/turn/id").and_then(Value::as_str).map(str::to_string);
+        let finished = turn_id.is_some() && state.turns.iter().any(|turn| {
+            turn.get("id").and_then(Value::as_str) == turn_id.as_deref()
+                && turn.get("status").and_then(Value::as_str).is_some_and(|status| status != "inProgress")
+        });
+        if !finished {
+            state.runtime = "active";
+            state.turn_id = turn_id;
+        }
         if let Some(model) = pending.model {
             state.model = Some(model);
         }
@@ -241,6 +261,7 @@ impl HeadlessSession {
             state.service_tier = service_tier;
         }
         if let Some(mode) = pending.permission_mode {
+            state.sandbox = preset_sandbox(&mode);
             state.permission_mode = Some(mode);
         }
         self.touch(&mut state);
@@ -393,7 +414,14 @@ impl HeadlessSession {
                 state.token_usage = super::follower::token_usage(params.get("tokenUsage"));
             }
             "thread/name/updated" => {
-                if let Some(name) = params.get("name").and_then(Value::as_str) {
+                // Codex app-server v2 使用 `threadName`，旧路径可能使用 `name`，两者一并兼容。
+                if let Some(name) = params
+                    .get("threadName")
+                    .or_else(|| params.get("name"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                {
                     state.title = Some(name.to_string());
                 }
             }
@@ -431,7 +459,7 @@ fn upsert_item(turn: &mut Value, item: Value) {
 fn refresh_from_thread(state: &mut SessionState, thread: &Value) {
     state.title = thread
         .get("name")
-        .filter(|name| !name.is_null())
+        .filter(|name| name.as_str().is_some_and(|s| !s.trim().is_empty()))
         .or_else(|| thread.get("preview"))
         .and_then(Value::as_str)
         .map(str::to_string)
@@ -535,4 +563,39 @@ pub fn sandbox_policy_for(profile: &str) -> Value {
 /// 后台执行是否支持这种协作模式（`turn/start` 没有协作模式字段，不支持计划模式）。
 pub fn headless_supports(collaboration_mode: &str) -> bool {
     collaboration_mode != "plan"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn thread_name_updated_notification_updates_view_title_from_thread_name_field() {
+        let mut state = SessionState {
+            title: Some("远程会话".to_string()),
+            runtime: "idle",
+            ..Default::default()
+        };
+        let (changed, _) = watch::channel(0);
+        let session = Arc::new(HeadlessSession {
+            thread_id: "11111111-1111-4111-8111-111111111111".to_string(),
+            sidecar: Weak::new(),
+            state: Mutex::new(state),
+            lifecycle: Mutex::new(()),
+            changed,
+            alive: AtomicBool::new(true),
+            holding: AtomicBool::new(false),
+        });
+        // Codex app-server v2 ThreadNameUpdatedNotification 使用 `threadName` 字段。
+        session
+            .apply(&json!({
+                "method": "thread/name/updated",
+                "params": {
+                    "threadId": "11111111-1111-4111-8111-111111111111",
+                    "threadName": "修复远程标题更新"
+                }
+            }))
+            .await;
+        assert_eq!(session.view().await["title"], "修复远程标题更新");
+    }
 }

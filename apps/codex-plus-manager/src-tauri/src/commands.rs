@@ -5499,6 +5499,7 @@ fn spawn_weixin_connect(
         account_id: settings.weixin_connect_account_id,
         allow_from: settings.weixin_connect_allow_from,
         allow_outbound_attachments: settings.weixin_connect_allow_outbound_attachments,
+        outbound_scope: settings.weixin_connect_outbound_scope,
         route_tag: settings.weixin_connect_route_tag,
         work_dir: settings.weixin_connect_work_dir,
         model: settings.weixin_connect_model,
@@ -5762,6 +5763,7 @@ fn save_settings_inner(
     };
     // 原生登录仅由独立选择命令更新，普通偏好表单不能覆盖刚发布的身份。
     settings.native_auth_selection = previous.native_auth_selection.clone();
+    settings.chatgpt_compat_restore = previous.chatgpt_compat_restore;
     // 导入草稿使用预览时的版本，最终由 SettingsStore 在写锁内校验。
     if importing {
         settings.session_retention_policies = previous.session_retention_policies.clone();
@@ -6223,37 +6225,37 @@ pub async fn activate_dream_skin_theme(
     let theme_changed = previous_runtime_signature
         != codex_plus_core::assets::dream_skin_runtime_content_signature(&settings);
     let (runtime, saved_for_next_launch, message) = if should_apply {
-        if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
+        match codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
             true,
             &settings.codex_app_dream_skin_theme_config,
         ) {
-            (
+            Err(error) => (
                 codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
                 true,
                 format!("主题已保存，下次启动生效；同步基础主题失败：{error}"),
-            )
-        } else if theme_changed {
-            (
+            ),
+            Ok(_) if theme_changed => (
                 codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
                     true, false,
                 ),
                 true,
                 "主题已保存；为避免不同主题样式残留，需要重启 Codex 后完整切换。".to_string(),
-            )
-        } else {
-            match codex_plus_core::dream_skin_runtime::apply_dream_skin_live(
-                request.debug_port,
-                request.helper_port,
-            )
-            .await
-            {
-                Ok(runtime) => (runtime, false, "Dream Skin 主题已应用。".to_string()),
-                Err(error) => (
-                    codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port)
-                        .await,
-                    true,
-                    format!("主题已保存，下次启动生效；实时应用失败：{error}"),
-                ),
+            ),
+            Ok(base_theme_changed) => {
+                let live = codex_plus_core::dream_skin_runtime::apply_dream_skin_live(
+                    request.debug_port,
+                    request.helper_port,
+                )
+                .await
+                .map_err(|error| error.to_string());
+                let fallback_status = if !base_theme_changed && live.is_err() {
+                    codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await
+                } else {
+                    codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(
+                        true, false,
+                    )
+                };
+                activate_dream_skin_same_theme_outcome(base_theme_changed, live, fallback_status)
             }
         }
     } else {
@@ -6285,20 +6287,81 @@ pub async fn dream_skin_status(
     )
 }
 
+fn activate_dream_skin_same_theme_outcome(
+    base_theme_changed: bool,
+    live: Result<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, String>,
+    fallback_status: codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus,
+) -> (codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, bool, String) {
+    if base_theme_changed {
+        let message = if live.is_ok() {
+            "主题已应用；基础主题配置已更新，重启 Codex 后完整生效。".to_string()
+        } else {
+            "主题已保存，基础主题配置已更新，重启 Codex 后生效。".to_string()
+        };
+        return (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                true, false,
+            ),
+            true,
+            message,
+        );
+    }
+    match live {
+        Ok(runtime) => (runtime, false, "Dream Skin 主题已应用。".to_string()),
+        Err(error) => (
+            fallback_status,
+            true,
+            format!("主题已保存，下次启动生效；实时应用失败：{error}"),
+        ),
+    }
+}
+
+fn restore_dream_skin_outcome(
+    base_theme_changed: bool,
+    codex_running: bool,
+    live: Result<(), String>,
+) -> (codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus, String) {
+    match live {
+        Ok(()) if !base_theme_changed => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::restored(),
+            "已恢复 Codex 原始外观。".to_string(),
+        ),
+        Ok(()) => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                false, false,
+            ),
+            "外观配置已恢复，重启 Codex 后完整生效。".to_string(),
+        ),
+        Err(_) if !codex_running => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(false, false),
+            "已恢复 Codex 原始外观，下次启动 Codex 生效。".to_string(),
+        ),
+        Err(error) => (
+            codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(
+                false, false,
+            ),
+            format!("外观配置已恢复，重启 Codex 后完整生效；当前无法清理实时皮肤：{error}"),
+        ),
+    }
+}
+
 #[tauri::command]
 pub async fn restore_dream_skin(
     request: DreamSkinRuntimeRequest,
 ) -> CommandResult<codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus> {
     let store = SettingsStore::default();
-    if let Err(error) = codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
+    let base_theme_changed = match codex_plus_core::dream_skin::sync_default_dream_skin_base_theme(
         false,
         &codex_plus_core::settings::DreamSkinThemeConfig::default(),
     ) {
-        return failed(
-            &format!("恢复 Codex 原始外观失败：{error}"),
-            codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
-        );
-    }
+        Ok(changed) => changed,
+        Err(error) => {
+            return failed(
+                &format!("恢复 Codex 原始外观失败：{error}"),
+                codex_plus_core::dream_skin_runtime::dream_skin_status(request.debug_port).await,
+            );
+        }
+    };
     if let Err(error) = store.update(json!({
         "codexAppDreamSkinEnabled": false,
         "codexAppDreamSkinPaused": false
@@ -6308,16 +6371,13 @@ pub async fn restore_dream_skin(
             codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(false, false),
         );
     }
-    let live = codex_plus_core::dream_skin_runtime::pause_dream_skin_live(request.debug_port).await;
-    let status =
-        codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::pending_restart(false, false);
-    match live {
-        Ok(()) => ok("外观配置已恢复，重启 Codex 后完整生效。", status),
-        Err(error) => ok(
-            &format!("外观配置已恢复，重启 Codex 后完整生效；当前无法清理实时皮肤：{error}"),
-            status,
-        ),
-    }
+    let live = codex_plus_core::dream_skin_runtime::pause_dream_skin_live(request.debug_port)
+        .await
+        .map_err(|error| error.to_string());
+    let codex_running = live.is_ok()
+        || !codex_plus_core::watcher::find_session_index_cleanup_blocking_processes().is_empty();
+    let (status, message) = restore_dream_skin_outcome(base_theme_changed, codex_running, live);
+    ok(&message, status)
 }
 
 fn dream_skin_market_payload(
@@ -11686,7 +11746,7 @@ pub fn switch_relay_profile(
                 }
                 (None, None) => "供应商已切换。".to_string(),
             };
-            // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：退回「不登录」并说一声。
+            // 切到官方登录 / 内置 OpenAI 供应商后本地账号用不了：关掉「解锁更多入口」并说一声。
             let (message, settings) = match codex_plus_core::chatgpt_compat_apply::fall_back_when_blocked(&home, &store) {
                 Ok(true) => {
                     crate::gateway_commands::notify_settings_changed();
@@ -12194,7 +12254,7 @@ pub fn import_mcp_servers_json(request: McpImportRequest) -> CommandResult<Conte
 pub async fn sync_live_context_entries(
     request: ContextSettingsRequest,
 ) -> CommandResult<LiveContextEntriesPayload> {
-    tauri::async_runtime::spawn_blocking(move || sync_live_context_entries_blocking(request))
+    tauri::async_runtime::spawn_blocking(move || sync_live_context_entries_blocking(request, None))
         .await
         .unwrap_or_else(|error| {
             failed(
@@ -12213,8 +12273,11 @@ fn check_codex_mcp_path() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `removed` 是用户刚删除的条目（kind, id）。公共配置里已经没有它，合并时会被当成用户自己写在
+/// live config.toml 里的条目保留下来，所以要在这里明确删掉（#3923）。
 fn sync_live_context_entries_blocking(
     request: ContextSettingsRequest,
+    removed: Option<(&str, &str)>,
 ) -> CommandResult<LiveContextEntriesPayload> {
     if let Err(error) = check_codex_mcp_path() {
         return failed(&format!("{error:#}"), LiveContextEntriesPayload { entries: empty_context_entries() });
@@ -12235,7 +12298,13 @@ fn sync_live_context_entries_blocking(
     let updated_config = match codex_plus_core::relay_config::sync_live_config_context_entries(
         &current_config,
         &request.settings.relay_context_config_contents,
-    ) {
+    )
+    .and_then(|config| match removed {
+        Some((kind, id)) => {
+            codex_plus_core::relay_config::delete_context_entry_from_common_config(&config, kind, id)
+        }
+        None => Ok(config),
+    }) {
         Ok(config) => config,
         Err(error) => {
             return failed(
@@ -12251,6 +12320,15 @@ fn sync_live_context_entries_blocking(
     if let Err(error) = updated_config.parse::<toml_edit::DocumentMut>() {
         return failed(
             &format!("同步结果不是合法 TOML，已拒绝写入 live config.toml：{error}"),
+            LiveContextEntriesPayload {
+                entries: empty_context_entries(),
+            },
+        );
+    }
+    // 没装 Codex（live config.toml 不存在）且没有要写的内容时，不凭空建一个空文件。
+    if updated_config.trim().is_empty() && !config_path.exists() {
+        return ok(
+            "live MCP&插件已同步。",
             LiveContextEntriesPayload {
                 entries: empty_context_entries(),
             },
@@ -12353,6 +12431,10 @@ fn apply_context_entry_blocking(
     if let Err(error) = check_codex_mcp_path() {
         return failed(&format!("{error:#}"), AppliedContextEntryPayload { saved: None, live_entries: None });
     }
+    let removed = request
+        .toml_body
+        .is_none()
+        .then(|| (request.kind.clone(), request.id.clone()));
     let changed = match request.toml_body {
         Some(toml_body) => upsert_context_entry_blocking(ContextEntryRequest {
             settings: request.settings,
@@ -12387,7 +12469,7 @@ fn apply_context_entry_blocking(
     }
     let synced = sync_live_context_entries_blocking(ContextSettingsRequest {
         settings: saved.payload.settings.clone(),
-    });
+    }, removed.as_ref().map(|(kind, id)| (kind.as_str(), id.as_str())));
     let synced_ok = synced.status == "ok";
     CommandResult {
         status: synced.status,
@@ -12406,13 +12488,12 @@ fn apply_context_entry_blocking(
 #[tauri::command]
 pub fn delete_context_entry(request: ContextDeleteRequest) -> CommandResult<ContextEntriesPayload> {
     let mut settings = request.settings;
-    match codex_plus_core::relay_config::delete_context_entry_from_common_config(
-        &settings.relay_context_config_contents,
+    match codex_plus_core::relay_config::delete_context_entry_from_settings(
+        &mut settings,
         &request.kind,
         &request.id,
     ) {
-        Ok(common) => {
-            settings.relay_context_config_contents = common;
+        Ok(()) => {
             list_context_entries(ContextSettingsRequest { settings })
         }
         Err(error) => failed(
@@ -14883,6 +14964,85 @@ cwd = \"/tmp\"
         assert_eq!(result.payload.revision, current_revision);
     }
 
+    /// #3923：删掉的 MCP 要从 live config.toml 和各供应商配置里一起消失，用户自己写的其它条目不动。
+    #[test]
+    fn deleting_an_mcp_server_removes_it_from_the_live_codex_config() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("codex-home");
+        fs::create_dir_all(&codex_home).unwrap();
+        let live = codex_home.join("config.toml");
+        fs::write(
+            &live,
+            "model = \"gpt-5\"\n\n[mcp_servers.gone]\ncommand = \"npx\"\n\n[mcp_servers.gone.env]\nA = \"1\"\n\n[mcp_servers.mine]\ncommand = \"uvx\"\n",
+        )
+        .unwrap();
+        let previous_home = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(
+            temp.path().join("settings.json"),
+        ));
+        let store = SettingsStore::default();
+        store
+            .save(&BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        let result = apply_context_entry_blocking(ApplyContextEntryRequest {
+            settings: store.load().unwrap(),
+            kind: "mcp".into(),
+            id: "gone".into(),
+            toml_body: None,
+        });
+        let stored = store.load().unwrap();
+        let config = fs::read_to_string(&live).unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        match previous_home {
+            Some(value) => unsafe { std::env::set_var("CODEX_HOME", value) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        assert_eq!(result.status, "ok", "{}", result.message);
+        assert!(!stored.relay_context_config_contents.contains("gone"));
+        assert!(!config.contains("gone"), "{config}");
+        assert!(config.contains("[mcp_servers.mine]"), "{config}");
+        assert!(config.contains("model = \"gpt-5\""), "{config}");
+    }
+
+    #[test]
+    fn deleting_an_mcp_server_without_codex_installed_does_not_create_its_config() {
+        let _guard = lock_codex_home_for_test();
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join("missing-codex-home");
+        let previous_home = std::env::var_os("CODEX_HOME");
+        unsafe { std::env::set_var("CODEX_HOME", &codex_home) };
+        let previous = codex_plus_core::paths::set_settings_path_for_tests(Some(
+            temp.path().join("settings.json"),
+        ));
+        let result = apply_context_entry_blocking(ApplyContextEntryRequest {
+            settings: BackendSettings {
+                enhancements_enabled: false,
+                codex_app_auto_takeover: false,
+                relay_context_config_contents: "[mcp_servers.gone]\ncommand = \"npx\"\n".into(),
+                ..BackendSettings::default()
+            },
+            kind: "mcp".into(),
+            id: "gone".into(),
+            toml_body: None,
+        });
+        let stored = SettingsStore::default().load().unwrap();
+        codex_plus_core::paths::set_settings_path_for_tests(previous);
+        match previous_home {
+            Some(value) => unsafe { std::env::set_var("CODEX_HOME", value) },
+            None => unsafe { std::env::remove_var("CODEX_HOME") },
+        }
+        assert_eq!(result.status, "ok", "{}", result.message);
+        assert!(!stored.relay_context_config_contents.contains("gone"));
+        assert!(!codex_home.join("config.toml").exists());
+    }
+
     #[test]
     fn manager_preferences_save_preserves_the_latest_explicit_native_login() {
         let _guard = lock_codex_home_for_test();
@@ -15313,6 +15473,48 @@ base_url = "https://example.invalid/v1"
         assert!(activation.contains("previous_runtime_signature"));
         assert!(activation.contains("theme_changed"));
         assert!(activation.contains("pending_restart"));
+    }
+
+    #[test]
+    fn restore_dream_skin_skips_restart_prompt_when_live_cleaned_and_base_theme_unchanged() {
+        let (status, message) = restore_dream_skin_outcome(false, true, Ok(()));
+        assert!(!status.restart_required, "实时清理成功且未改基础主题时不应要求重启");
+        assert_eq!(status.state, codex_plus_core::dream_skin_runtime::DreamSkinState::Pass);
+        assert!(!message.contains("重启"), "提示文案不应提示重启：{message}");
+
+        // 基础主题文件被改动（例如 Windows config.toml 被还原）时，仍应提示重启。
+        let (status, message) = restore_dream_skin_outcome(true, true, Ok(()));
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex"));
+
+        // Codex 没在运行时，不应提示重启，给出下次启动生效提示。
+        let (status, message) = restore_dream_skin_outcome(false, false, Err("connection refused".into()));
+        assert!(!status.restart_required);
+        assert_eq!(status.state, codex_plus_core::dream_skin_runtime::DreamSkinState::NotRunning);
+        assert!(message.contains("下次启动"));
+
+        // Codex 在运行但实时清理失败时，应提示重启并附带失败原因。
+        let (status, message) = restore_dream_skin_outcome(false, true, Err("cdp timeout".into()));
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex") && message.contains("cdp timeout"));
+    }
+
+    #[test]
+    fn activate_dream_skin_prompts_restart_when_base_theme_changed_without_theme_switch() {
+        let live_ok = Ok(codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::restored());
+        let fallback = codex_plus_core::dream_skin_runtime::DreamSkinRuntimeStatus::not_running(true, false);
+
+        let (status, saved_for_next_launch, message) =
+            activate_dream_skin_same_theme_outcome(true, live_ok.clone(), fallback.clone());
+        assert!(saved_for_next_launch, "基础主题文件改动时应标记需重启生效");
+        assert!(status.restart_required);
+        assert!(message.contains("重启 Codex"));
+
+        let (status, saved_for_next_launch, message) =
+            activate_dream_skin_same_theme_outcome(false, live_ok, fallback);
+        assert!(!saved_for_next_launch, "基础主题未改动且实时应用成功时不应要求重启");
+        assert!(!status.restart_required);
+        assert!(!message.contains("重启"));
     }
 
     #[test]

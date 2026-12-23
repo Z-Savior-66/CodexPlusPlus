@@ -816,7 +816,9 @@
     if (document?.readyState === "loading") {
       await new Promise(resolve => document.addEventListener("DOMContentLoaded", resolve, { once: true }));
     }
-    const entries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
+    // Rspack 的 runtime 排在所有入口脚本最后：26.1111 起入口从 4 个变成 5 个（#3103），
+    // 26.1215 起增至 24 个（#3908）。上限只防异常页面，超限时保留头部与尾部入口避免截断 runtime。
+    const matchedEntries = [...(document?.scripts ?? [])].map((script) => script.src).filter((src) => {
       try {
         const parsed = new URL(src);
         // app:// 是 Electron 注册的标准协议；按协议 + 主机比较，不依赖非特殊协议的 origin 序列化。
@@ -826,11 +828,14 @@
         return false;
       }
     });
+    const maxEntries = 64;
+    const entries = matchedEntries.length <= maxEntries
+      ? matchedEntries
+      : [...matchedEntries.slice(0, 16), ...matchedEntries.slice(-(maxEntries - 16))];
     const rspack = root.__codexPlusNativeFastRspack;
     if ((features.fast || features.picker) && rspack) {
       const candidates = [];
-      // Rspack 的 runtime 位于入口脚本末尾，26.1215 已有 24 个入口。
-      for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url)).slice(-12)) {
+      for (const url of entries.filter(url => /\/\d+\.[a-f\d]+\.js$/.test(url))) {
         let source;
         try { source = await (options.fetchText ?? defaultFetchText)(url); } catch { continue; }
         if (typeof source === "string" && source.length <= moduleSourceLimit && rspack.isRuntime(source)) candidates.push({ url, source });
@@ -851,7 +856,7 @@
         }
       }
     }
-    const discovered = await discoverModules(entries.slice(0, 12), active, options.fetchText);
+    const discovered = await discoverModules(entries, active, options.fetchText);
     return prepareModules(discovered);
   }
 

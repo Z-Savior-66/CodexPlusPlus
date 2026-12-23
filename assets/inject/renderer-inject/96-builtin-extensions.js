@@ -39,6 +39,7 @@
       // 由 Rust 经 CDP 驱动，页面侧只登记；被顶替时 Rust 侧不再补载，顶替它的拓展订阅 codexpp/session-index-repaired 自己做。
       { id: "history-turn-recovery", name: "历史轮次补全" },
       { id: "capacity-auto-retry", name: "容量不足自动重试", apply: codexPlusCapacityAutoRetryExtension },
+      { id: "quota-auto-continue", name: "额度恢复后自动继续", apply: codexPlusQuotaAutoContinueExtension },
       { id: "model-picker-groups", name: "模型分组", apply: codexPlusModelPickerGroupsExtension },
       { id: "dream-skin", name: "皮肤主题", apply: codexPlusDreamSkinExtension },
       { id: "plugin-market-unlock", name: "插件市场解锁", apply: codexPlusPluginMarketUnlockExtension },
@@ -53,7 +54,7 @@
       { id: "paste-fix", name: "粘贴修复", apply: codexPlusPasteFixExtension },
       { id: "prompt-args", name: "自定义 prompt 参数", apply: codexPlusPromptArgsExtension },
       { id: "shell-command", name: "! 命令", apply: codexPlusShellCommandExtension },
-      { id: "context-tuning", name: "上下文与压缩", apply: codexPlusContextTuningExtension },
+      { id: "context-tuning", name: "上下文与子代理", apply: codexPlusContextTuningExtension },
       { id: "daily-ui", name: "界面与日常操作", apply: codexPlusDailyUiExtension },
       { id: "offline-auto-review", name: "拿不到远程开关时补开「替我审批」", apply: codexPlusOfflineAutoReviewExtension },
       { id: "statsig-overrides", name: "Statsig 界面增强", apply: codexPlusStatsigOverridesExtension },
@@ -182,6 +183,37 @@
   /** 容量不足自动重试：轮询定时器装上时按设置启动，改设置即启停，卸下时清掉定时器与浮标。 */
   function codexPlusCapacityAutoRetryExtension(ctx) {
     codexPlusAlignWith(ctx, syncCodexPlusCapacityAutoRetry, { settings: "heartbeat" });
+  }
+
+  /** 额度恢复后自动继续：只对逐个选中的会话生效，关开关 / 停用 / 顶替时立即停轮询、撤浮标与菜单项。 */
+  function codexPlusQuotaAutoContinueExtension(ctx) {
+    codexPlusAlignWith(ctx, syncCodexPlusQuotaAutoContinue, { settings: "heartbeat" });
+    codexPlusRowActionWhen(ctx, () => quotaAutoContinueEnabled(), {
+      id: "quota-auto-continue",
+      label: "额度恢复后自动继续",
+      surfaces: ["sidebar"],
+      order: 15,
+      render: renderQuotaAutoContinueRowAction,
+    });
+    const refreshCurrent = () => {
+      if (quotaAutoContinueEnabled()) void refreshQuotaAutoContinueCurrentThread({ force: true });
+    };
+    ctx.on("codex/turn/started", (params) => {
+      if (quotaAutoContinueEnabled() && String(params?.threadId || "") === quotaAutoContinueCurrentThreadId()) quotaAutoContinueClearCurrentFailure();
+    });
+    ctx.on("codex/turn/completed", refreshCurrent);
+    ctx.on("codex/error", refreshCurrent);
+    ctx.on("locale/change", () => {
+      quotaAutoContinueNotifyMenuItems();
+      quotaAutoContinueRenderChip();
+    });
+    ctx.onScan(() => {
+      if (quotaAutoContinueEnabled()) void refreshQuotaAutoContinueCurrentThread({ force: false });
+    }, { phase: "deferred" });
+    ctx.effect(() => () => {
+      quotaAutoContinueController?.dispose?.();
+      quotaAutoContinueRenderChip?.();
+    });
   }
 
   /** 模型分组：模型菜单的轮询随拓展装上开始；卸下时扫描一次清理分组、停下轮询。 */
@@ -386,11 +418,20 @@
 
   /** 微信会话同步：微信写入的会话通知桌面目录，读到设置（含心跳）时按设置里的待同步清单跑一次。 */
   function codexPlusWeixinDesktopSyncExtension(ctx) {
-    const sync = () => void syncWeixinDesktopThreads();
+    const sync = () => {
+      syncWeixinMessageNotesActive(true);
+      void syncWeixinDesktopThreads();
+    };
     ctx.on("settings/loaded", sync);
+    ctx.on("settings/changed", () => syncWeixinMessageNotesActive(true));
+    ctx.on("locale/change", () => refreshWeixinMessageNoteLabels());
     ctx.effect(() => {
       codexPlusWeixinSyncHeartbeat = sync;
-      return () => { codexPlusWeixinSyncHeartbeat = null; };
+      syncWeixinMessageNotesActive(true);
+      return () => {
+        codexPlusWeixinSyncHeartbeat = null;
+        syncWeixinMessageNotesActive(false);
+      };
     });
   }
 

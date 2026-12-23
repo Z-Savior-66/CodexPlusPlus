@@ -113,7 +113,7 @@
   }
 
   function codexPlusRpcContextSendRequest(client, signal) {
-    return async (method, params, options) => {
+    const request = async (method, params, options) => {
       signal?.throwIfAborted();
       // Keep the desktop cache attached during native unload, so the composer does not resume
       // the thread with its old config while we wait for thread/loaded/list.
@@ -122,6 +122,9 @@
       signal?.throwIfAborted();
       return result;
     };
+    // 失败或中止后恢复原订阅时不受外层 abort 信号阻断，防止连接长期处于未订阅状态。
+    request.restore = (params, options) => client.sendRequest("thread/resume", params, options);
+    return request;
   }
 
   function codexPlusRpcReceiverHost(port, expr) {
@@ -384,8 +387,16 @@
     if (expr[2][0] === "startConversation") {
       // 新会话 id 只在 startConversation 的回包里；不改回包，只把发出时的连接/上下文快照记到这个会话上。
       const hostId = codexPlusRpcReceiverHost(port, expr);
-      if (!codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
-      handler = { extend: (result) => { codexPlusRpcNoteConversationStart(frame, result); return null; } };
+      const request = expr[3][0];
+      const hasFiles = hostId === "local" && request?.attachments?.[0]?.length;
+      if (!hasFiles && !codexPlusRpcWantsStartNotes(hostId) && !(hostId === "local" && codexPlusRpcContextEnabled())) return;
+      handler = { extend: (result) => {
+        codexPlusRpcNoteConversationStart(frame, result);
+        if (hasFiles && result?.conversationId) {
+          codexPlusRememberSubmittedFiles(result.conversationId, request, request.attachments);
+        }
+        return null;
+      } };
     } else if (
       (expr[2][0] === "sendRequest" && ["thread/start", "thread/fork", "thread/resume"].includes(expr[3][0]))
       || expr[2][0] === "resumeThread"
@@ -651,7 +662,8 @@
     if (method === "sendRequest" && typeof codexGatewayPreparations !== "undefined"
         && internalResume !== undefined && internalResume === codexGatewayPreparations.get(original.threadId)?.resuming) return plan;
     if (threadId && (codexPlusRpcColdContextResuming.has(threadId)
-        || (method === "resumeThread" && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
+        || ((method === "resumeThread" || (method === "sendRequest" && expr[3][0] === "thread/resume"))
+          && window.__codexPlusContextRefreshPending?.has(threadId)))) return plan;
     const providerSyncEnabled = typeof codexPlusBackendSettings !== "undefined"
       && !!codexPlusBackendSettings.providerSyncEnabled;
     const managed = typeof codexManagedSessionConnection === "function" && codexManagedSessionConnection();
@@ -753,6 +765,12 @@
     if (!hasStart && !hasSteer) return null;
     const localTurn = value.executionHostId === "local" && typeof value.conversationId === "string"
       && (value.start?.request?.threadId === undefined || value.start.request.threadId === value.conversationId);
+    if (localTurn && hasStart && value.start.context?.attachments) {
+      codexPlusRememberSubmittedFiles(value.conversationId, value.start.request, value.start.context.attachments);
+    }
+    if (localTurn && hasSteer && value.steer.attachments) {
+      codexPlusRememberSubmittedFiles(value.conversationId, value.steer, value.steer.attachments);
+    }
     const refreshContext = hasStart && localTurn && codexPlusRpcContextEnabled();
     const localResume = localTurn && codexPlusRpcIsPlainObject(value.resume)
       && value.conversationId === value.resume.conversationId;

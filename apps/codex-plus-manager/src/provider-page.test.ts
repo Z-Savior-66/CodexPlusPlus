@@ -109,12 +109,14 @@ function fake(attrs: Record<string, string>, value = "") {
 }
 
 /** 在桩环境里执行 43 分片，拿到内部函数。 */
-function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: (question: any) => any }) {
+function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: (question: any) => any; window?: Record<string, any> }) {
   const calls: Array<{ path: string; payload: any }> = [];
   const toasts: string[] = [];
+  const toastCalls: Array<{ message: string; options: any }> = [];
   const document = { querySelector: () => null, querySelectorAll: () => [], activeElement: null, hidden: false };
+  const windowStub = { addEventListener: () => {}, removeEventListener: () => {}, ...(stubs.window ?? {}) };
   const api = new Function(
-    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "codexPlusMenuIcons", "Element", "HTMLElement",
+    "codexPlusProviderEditing", "postJson", "codexPlusAsk", "showToast", "escapeHtml", "document", "window", "codexPlusMenuIcons", "Element", "HTMLElement",
     `${pageSource}\n${gatewaySource}\nreturn { state: codexPlusProviderPageState, applyList: codexPlusProviderApplyList, commit: codexPlusProviderCommit,
       use: codexPlusProviderUse, selectKey: codexPlusProviderSelectKey, applyModelLines: codexPlusProviderApplyModelLines,
       modelLines: codexPlusProviderModelLines, duplicate: codexPlusProviderDuplicate, renderPage: renderCodexPlusProviderPage,
@@ -125,7 +127,7 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       detail: renderCodexPlusProviderDetail, gwDetail: renderCodexPlusGatewayDetail, menuChanged: codexPlusProviderMenuChanged,
       startNew: codexPlusProviderStartNew, save: codexPlusProviderSave, click: codexPlusProviderHandleClick, input: codexPlusProviderHandleInput,
       unifiedList: renderCodexPlusProviderUnifiedList, rowAction: codexPlusProviderRowAction, switchDirect: codexPlusProviderSwitchDirect, switchChatgpt: codexPlusProviderSwitchChatgptDirect, gwClick: codexPlusGatewayHandleClick, modeSwitch: renderCodexPlusProviderModeSwitch, modeInfo: renderCodexPlusProviderModeInfo,
-      login: renderCodexPlusLoginIdentity, loginChoose: codexPlusLoginIdentityChoose, gwSignature: codexPlusGatewaySignature };`,
+      login: renderCodexPlusLoginIdentity, loginLoad: codexPlusLoginIdentityLoad, loginChoose: codexPlusLoginIdentityChoose, loginPoll: codexPlusLoginIdentityPoll, menuChanged: codexPlusProviderMenuChanged, gwSignature: codexPlusGatewaySignature };`,
   )(
     loadEditing(),
     async (path: string, payload: any) => {
@@ -133,15 +135,19 @@ function loadPage(stubs: { postJson: (path: string, payload: any) => any; ask?: 
       return stubs.postJson(path, payload);
     },
     async (question: any) => stubs.ask?.(question) ?? null,
-    (message: string) => toasts.push(message),
+    (message: string, options?: any) => {
+      toasts.push(message);
+      toastCalls.push({ message, options });
+    },
     (value: unknown) => String(value ?? ""),
     document,
+    windowStub,
     // 41 分片的菜单图标，桩里不加载 41。
     { chevron: "<svg data-icon=\"chevron\"></svg>", check: "<svg data-icon=\"check\"></svg>" },
     FakeElement,
     FakeElement,
   );
-  return { ...api, calls, toasts };
+  return { ...api, calls, toasts, toastCalls };
 }
 
 function listResult(revision = "r1", activeRelayId = "a") {
@@ -679,20 +685,43 @@ describe("供应商页的网关页签（44 分片）", () => {
     assert.match(html, /codex-plus-provider-key-count" title="2 个 Key">.*2<\/span>/);
   });
 
-  it("「Codex 登录身份」和管理器同一个选择：本地账号在官方登录下置灰，选了走 set_codex_login_identity", async () => {
+  it("「Codex 登录身份」和管理器同一个选择：纯 API 下有「解锁更多入口」开关，官方登录下打不开", async () => {
     const login = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
     const page = loadPage({ postJson: (path, payload) => (payload?.command === "set_codex_login_identity" ? { ...login, localLogin: true } : listResult()) });
     page.gw.login = { ...login, localLoginBlockedReason: "当前用的是官方登录" };
     const blocked = page.login();
     assert.match(blocked, /Codex 登录身份/);
-    assert.match(blocked, /虚拟账号暂不可用：当前用的是官方登录/);
-    assert.match(blocked.replaceAll("&quot;", '"'), /\["local","虚拟账号",true\]/);
+    assert.match(blocked, /解锁更多入口[\s\S]*当前用的是官方登录/);
+    assert.match(blocked, /data-enabled="false" data-codex-gateway-action="toggle-unlock" disabled/);
+    assert.doesNotMatch(blocked, /"local"|&quot;local&quot;|不登录"/);
+    page.gw.login = { ...login, localLogin: true, localLoginBlockedReason: "当前用的是官方登录" };
+    assert.match(page.login(), /data-enabled="true" data-codex-gateway-action="toggle-unlock">/, "已经开着的仍可以关");
+    page.gw.login = { ...login, selection: { mode: "account", accountRef: "chatgpt-1" } };
+    assert.doesNotMatch(page.login(), /解锁更多入口/, "ChatGPT 账号下没有这个开关");
     page.gw.login = login;
+    assert.match(page.login(), /需要从 Codex\+\+ 启动 Codex/);
     await page.loginChoose("local");
     await page.loginChoose("account:chatgpt-1");
     const sent = page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
     assert.deepEqual(sent, [{ kind: "local", accountRef: null }, { kind: "account", accountRef: "chatgpt-1" }]);
     assert.match(page.login(), /data-codex-gateway-action="edit-local-profile"/);
+  });
+
+  it("下拉里从账号切回「纯 API」传 api，由后端恢复之前的解锁；已经是纯 API 时再选不动开关", async () => {
+    const login = { status: "ok", managed: true, selection: { mode: "account", accountRef: "chatgpt-1" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null };
+    const unlocked = { ...login, selection: { mode: "none" }, localLogin: true };
+    const page = loadPage({ postJson: (_path, payload) => (payload?.command === "set_codex_login_identity" ? unlocked : listResult()) });
+    const sent = () => page.calls.filter((call: { path: string; payload: any }) => call.payload?.command === "set_codex_login_identity").map((call: any) => call.payload.args);
+    page.gw.login = login;
+    page.menuChanged("login-identity", "none", null);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(sent(), [{ kind: "api", accountRef: null }]);
+    for (const current of [unlocked, { ...unlocked, localLogin: false }]) {
+      page.gw.login = current;
+      page.menuChanged("login-identity", "none", null);
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(sent().length, 1);
   });
 
   it("Key 冷却 / 熔断时，直连关联行与纯共享行的三点菜单都提供「重置 Key 状态」并走网关重置", async () => {
@@ -728,6 +757,229 @@ describe("供应商页的网关页签（44 分片）", () => {
       .map((call: any) => call.payload.args);
     assert.deepEqual(sent, [{ relayId: "gw-linked" }, { relayId: "gw-shared" }]);
     assert.doesNotMatch(page.unifiedList("aggregate"), /reset-health/);
+  });
+
+  it("「Codex 登录身份」未改动时不显示重启按钮，切换成功后显示并防重复点击，切回原身份后隐藏", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
+    let current = { ...base };
+    let failSave = true;
+    let resolveRestart: ((value: any) => void) | null = null;
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (path === "/dream-skin" && payload?.action === "restart") {
+          return new Promise((resolve) => { resolveRestart = resolve; });
+        }
+        if (payload?.command === "get_native_auth_state") return { ...current };
+        if (payload?.command === "set_codex_login_identity") {
+          if (failSave) return { status: "failed", message: "保存失败" };
+          if (payload.args.kind === "local") current = { ...base, localLogin: true, selection: { mode: "none" } };
+          else if (payload.args.kind === "account") current = { ...base, localLogin: false, selection: { mode: "account", accountRef: payload.args.accountRef } };
+          else current = { ...base, localLogin: false, selection: { mode: "none" } };
+          return { ...current };
+        }
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+
+    await page.loginChoose("local");
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+
+    failSave = false;
+    await page.loginChoose("local");
+    const afterChange = page.login();
+    assert.match(afterChange, /class="codex-plus-action-button[^"]*"[^>]*data-codex-gateway-action="restart-codex"/);
+    assert.match(afterChange, />重启 Codex<\/button>/);
+    assert.doesNotMatch(afterChange, /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+
+    // 切回最初身份：没有待生效改动，按钮消失。
+    await page.loginChoose("none");
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+
+    // 再切到账号并触发重启：请求未返回前按钮禁用且二次点击不重复发请求。
+    await page.loginChoose("account:chatgpt-1");
+    const firstClick = page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    const inFlight = page.login();
+    assert.match(inFlight, /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+    assert.match(inFlight, />正在重启…<\/button>/);
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    assert.equal(page.calls.filter((call: { path: string; payload: any }) => call.path === "/dream-skin" && call.payload?.action === "restart").length, 1);
+
+    resolveRestart!({ status: "accepted", message: "Codex 已请求重启" });
+    await firstClick;
+    assert.match(page.login(), /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+    assert.ok(page.toasts.includes("正在重启 Codex…"));
+
+    // Codex 没退出成功：页面还在，过一会儿放开按钮让用户重试。
+    t.mock.timers.tick(30000);
+    assert.match(page.login(), />重启 Codex<\/button>/);
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+  });
+
+  it("「Codex 登录身份」重启失败或抛错时展示错误并恢复按钮，允许重试", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const base = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null, restartBlockedReason: null };
+    let restartAttempts = 0;
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (path === "/dream-skin" && payload?.action === "restart") {
+          restartAttempts += 1;
+          if (restartAttempts === 1) return { status: "failed", message: "停止旧进程失败" };
+          if (restartAttempts === 2) return Promise.reject(new Error("桥接断开"));
+          return { status: "accepted", message: "Codex 已请求重启" };
+        }
+        if (payload?.command === "get_native_auth_state") return { ...base };
+        if (payload?.command === "set_codex_login_identity") return { ...base, localLogin: true };
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    await page.loginChoose("local");
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    const failedHtml = page.login();
+    assert.match(failedHtml, /role="alert"[^>]*>停止旧进程失败/);
+    assert.doesNotMatch(failedHtml, /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+    assert.ok(page.toasts.includes("停止旧进程失败"));
+
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    assert.match(page.login(), /role="alert"[^>]*>桥接断开/);
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    assert.equal(restartAttempts, 3);
+    assert.doesNotMatch(page.login(), /桥接断开/);
+  });
+
+  it("「Codex 登录身份」存在 restartBlockedReason 或 drift 时禁止重启并显示原因", async () => {
+    const base = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null, restartBlockedReason: null };
+    const reason = "Codex 本地服务连接未启用；登录选择已保存，接入后再应用";
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (payload?.command === "get_native_auth_state") return { ...base };
+        if (payload?.command === "set_codex_login_identity") {
+          return { ...base, selection: { mode: "account", accountRef: "chatgpt-1" }, restartBlockedReason: reason };
+        }
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    await page.loginChoose("account:chatgpt-1");
+    const blockedHtml = page.login();
+    assert.match(blockedHtml, new RegExp(reason));
+    assert.match(blockedHtml, /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    assert.equal(page.calls.filter((call: { path: string }) => call.path === "/dream-skin").length, 0);
+
+    // 即使切换到 local 且后端返回 drift，也显示原因并阻止重启。
+    page.gw.login = { ...base, localLogin: true, drift: "当前 auth 与显式选择不一致" };
+    const driftHtml = page.login();
+    assert.match(driftHtml, /当前 auth 与显式选择不一致/);
+    assert.match(driftHtml, /data-codex-gateway-action="restart-codex"[^>]*disabled/);
+    await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+    assert.equal(page.calls.filter((call: { path: string }) => call.path === "/dream-skin").length, 0);
+  });
+
+  it("多开实例下「Codex 登录身份」切换后不显示重启按钮、保留文字提示且不触发主实例重启", async () => {
+    const base = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null, restartBlockedReason: null };
+    for (const marker of [{ __CODEX_PLUS_INSTANCE_LABEL__: "工作实例" }, { __CODEX_PLUS_INSTANCE_ID__: "inst-2" }]) {
+      const page = loadPage({
+        window: marker,
+        postJson: (_path, payload) => {
+          if (payload?.command === "get_native_auth_state") return { ...base };
+          if (payload?.command === "set_codex_login_identity") return { ...base, localLogin: true };
+          return listResult();
+        },
+      });
+      await page.loginLoad();
+      await page.loginChoose("local");
+      const html = page.login();
+      assert.doesNotMatch(html, /data-codex-gateway-action="restart-codex"/);
+      assert.match(html, /改完重启 Codex 后生效。/);
+      await page.gwClick(fake({ "data-codex-gateway-action": "restart-codex" }));
+      assert.equal(page.calls.filter((call: { path: string }) => call.path === "/dream-skin").length, 0);
+    }
+  });
+
+  it("「Codex 登录身份」在别处改动被轮询到时显示重启按钮，改回原值后隐藏", async () => {
+    const base = { status: "ok", managed: true, selection: { mode: "none" }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null, restartBlockedReason: null };
+    let remote = { ...base };
+    const page = loadPage({
+      postJson: (_path, payload) => (payload?.command === "get_native_auth_state" ? { ...remote } : listResult()),
+    });
+    await page.loginLoad();
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+
+    remote = { ...base, localLogin: true };
+    page.loginPoll();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.match(page.login(), /data-codex-gateway-action="restart-codex"/);
+
+    remote = { ...base };
+    page.loginPoll();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.doesNotMatch(page.login(), /data-codex-gateway-action="restart-codex"/);
+  });
+
+  it("「Codex 登录身份」保存成功提示内附「重启 Codex」按钮，受阻/多开/切回原身份时不附 (#3904)", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const base = { status: "ok", managed: true, selection: { mode: "none" } as { mode: string; accountRef?: string }, localLogin: false, accounts: [{ id: "chatgpt-1", name: "工作" }], actualLabel: "", drift: null as string | null, restartBlockedReason: null as string | null };
+    let current = { ...base };
+    let blockedReason: string | null = null;
+    const page = loadPage({
+      postJson: (path, payload) => {
+        if (path === "/dream-skin" && payload?.action === "restart") {
+          return { status: "accepted", message: "Codex 已请求重启" };
+        }
+        if (payload?.command === "get_native_auth_state") return { ...current };
+        if (payload?.command === "set_codex_login_identity") {
+          if (payload.args.kind === "local") current = { ...base, localLogin: true, selection: { mode: "none" }, restartBlockedReason: blockedReason };
+          else if (payload.args.kind === "account") current = { ...base, localLogin: false, selection: { mode: "account", accountRef: payload.args.accountRef }, restartBlockedReason: blockedReason };
+          else current = { ...base, localLogin: false, selection: { mode: "none" }, restartBlockedReason: blockedReason };
+          return { ...current };
+        }
+        return listResult();
+      },
+    });
+    await page.loginLoad();
+    await page.loginChoose("local");
+    const savedToast = page.toastCalls.at(-1);
+    assert.equal(savedToast?.message, "登录身份已保存，重启 Codex 后生效");
+    assert.equal(savedToast?.options?.type, "success");
+    assert.equal(savedToast?.options?.actionLabel, "重启 Codex", "切换登录身份后的提示条应附带「重启 Codex」操作按钮");
+    assert.equal(typeof savedToast?.options?.onAction, "function");
+    assert.ok((savedToast?.options?.durationMs ?? 0) >= 10000, "带重启按钮的提示应留出足够停留时长");
+
+    // 直接从提示条点击「重启 Codex」应触发主实例重启通道。
+    await savedToast.options.onAction();
+    assert.equal(page.calls.filter((call: { path: string; payload: any }) => call.path === "/dream-skin" && call.payload?.action === "restart").length, 1);
+
+    // 切回最初身份（无需重启）时，提示条不附带重启按钮。
+    page.gw.loginRestarting = false;
+    await page.loginChoose("none");
+    const revertedToast = page.toastCalls.at(-1);
+    assert.equal(revertedToast?.options?.actionLabel, undefined, "切回原身份无需重启时不应附带重启按钮");
+
+    // 存在 restartBlockedReason 时，提示条不附带重启按钮。
+    blockedReason = "Codex 本地服务连接未启用";
+    await page.loginChoose("account:chatgpt-1");
+    const blockedToast = page.toastCalls.at(-1);
+    assert.equal(blockedToast?.options?.actionLabel, undefined, "重启受阻时提示条不应附带重启按钮");
+
+    // 多开实例下提示条不附带重启按钮。
+    const multiPage = loadPage({
+      window: { __CODEX_PLUS_INSTANCE_LABEL__: "工作实例" },
+      postJson: (_path, payload) => {
+        if (payload?.command === "get_native_auth_state") return { ...base };
+        if (payload?.command === "set_codex_login_identity") return { ...base, localLogin: true };
+        return listResult();
+      },
+    });
+    await multiPage.loginLoad();
+    await multiPage.loginChoose("local");
+    const multiToast = multiPage.toastCalls.at(-1);
+    assert.equal(multiToast?.options?.actionLabel, undefined, "多开实例下提示条不应附带重启按钮");
   });
 
   it("网关路由不开放给拓展、Codex 页面用 /providers/gateway", () => {

@@ -183,6 +183,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   /** 流式响应相邻数据块之间的空闲超时（秒，30~3600）。 */
   upstreamStreamIdleTimeoutSecs: number;
   codexAppCapacityAutoRetry: boolean;
+  codexAppQuotaAutoContinue: boolean;
   codexAppTurnRewind: boolean;
   codexAppStepwiseEnabled: boolean;
   codexAppAnswerOutlineEnabled: boolean;
@@ -211,6 +212,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   weixinConnectAccountId: string;
   weixinConnectAllowFrom: string;
   weixinConnectAllowOutboundAttachments: boolean;
+  weixinConnectOutboundScope: "workspace" | "all";
   weixinConnectRouteTag: string;
   weixinConnectWorkDir: string;
   weixinConnectModel: string;
