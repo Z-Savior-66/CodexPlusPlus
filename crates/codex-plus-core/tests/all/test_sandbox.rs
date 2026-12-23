@@ -25,6 +25,11 @@ fn this_process_runs_inside_the_home_sandbox() {
     for path in [dirs.home_dir(), dirs.config_dir(), dirs.data_dir(), dirs.data_local_dir()] {
         assert!(path.starts_with(root), "用户目录没落在沙箱里：{}", path.display());
     }
+    #[cfg(windows)]
+    assert!(
+        home.join("AppData").join("Local").is_dir(),
+        "Windows 沙箱必须预建 AppData\\Local，避免 PowerShell 5.1 把缓存写到当前盘根目录"
+    );
     assert!(codex_plus_core::user_dirs::desktop_dir().expect("desktop").starts_with(root));
 }
 

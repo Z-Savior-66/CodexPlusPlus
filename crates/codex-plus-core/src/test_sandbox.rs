@@ -91,12 +91,17 @@ pub fn enter() -> &'static Path {
             std::env::set_var(MARKER, &root);
             if cfg!(windows) {
                 std::env::set_var("USERPROFILE", &home);
+                // 预建 AppData\Local：Windows PowerShell 5.1 启动时调 GetFolderPath(LocalApplicationData)
+                // 会展开 %USERPROFILE%\AppData\Local，目录不存在时返回空串并把 \Microsoft\Windows\PowerShell
+                // 写到当前盘根目录。
+                let local_app_data = home.join("AppData").join("Local");
+                let _ = std::fs::create_dir_all(&local_app_data);
                 // 父进程给清空环境的子进程明确设过的目录照用（它们本来就是测试的临时目录）。
                 if !(cleared && std::env::var_os("APPDATA").is_some()) {
                     std::env::set_var("APPDATA", home.join("AppData").join("Roaming"));
                 }
                 if !(cleared && std::env::var_os("LOCALAPPDATA").is_some()) {
-                    std::env::set_var("LOCALAPPDATA", home.join("AppData").join("Local"));
+                    std::env::set_var("LOCALAPPDATA", &local_app_data);
                 }
             }
         }
