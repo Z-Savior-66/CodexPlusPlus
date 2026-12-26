@@ -16,6 +16,7 @@ import { isSuccessStatus, stringifyError } from "./app-shared";
 import { protocolLabel } from "./gateway-model";
 import { Avatar } from "./gateway-ui";
 import { t, tf } from "@/i18n";
+import { homePath } from "./lib/utils";
 import {
   THIRD_PARTY_SOURCES,
   THIRD_PARTY_SOURCE_NAME,
@@ -241,7 +242,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
                   placeholder={t("默认 ~/.cc-switch/cc-switch.db")}
                   value={ccsDbPathDraft}
                 />
-                <button className="gw-text-button" disabled={ccsPathSaving} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
+                <button className="cx-secondary" disabled={ccsPathSaving} onClick={() => void selectCcsDatabase()} title={t("选择数据库")} type="button">
                   <FolderOpen className="h-3.5 w-3.5" />
                   {t("选择")}
                 </button>
@@ -254,12 +255,12 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
               {ccsPathDirty ? <small className="tpi-warning">{t("路径已修改，点「应用」读取新数据库后再导入。")}</small> : null}
               {ccsProviders?.fallbackReason ? <small className="tpi-warning">{ccsProviders.fallbackReason}</small> : null}
               {ccsProviders && isSuccessStatus(ccsProviders.status) ? (
-                <small className="tpi-meta" title={ccsProviders.dbPath}>{t("实际来源")}：{ccsProviders.dbPath}</small>
+                <small className="tpi-meta" title={ccsProviders.dbPath}>{t("实际来源")}：{homePath(ccsProviders.dbPath)}</small>
               ) : null}
             </div>
           ) : magpie?.path ? (
             <div className="tpi-origin">
-              <small className="tpi-meta" title={magpie.path}>{t("实际来源")}：{magpie.path}</small>
+              <small className="tpi-meta" title={magpie.path}>{t("实际来源")}：{homePath(magpie.path)}</small>
             </div>
           ) : null}
           {/* Magpie 的两种导入方式二选一（默认当作上游）：先选方式，下面只列这种方式要导的。别的来源只有复制，不出这一排。 */}
@@ -288,7 +289,7 @@ export function ThirdPartyImportDialog({ ccsProviders, form, actions, onClose }:
           <button aria-label={t("刷新列表")} className="gw-icon-button" disabled={busy} onClick={() => void reload()} title={t("刷新列表")} type="button">
             <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
           </button>
-          <button className="gw-primary-button" disabled={busy || total === 0} onClick={() => void submit()} type="button">
+          <button className="cx-primary" disabled={busy || total === 0} onClick={() => void submit()} type="button">
             {importing ? t("导入中…") : tf("导入 {0} 个", [total])}
           </button>
         </footer>

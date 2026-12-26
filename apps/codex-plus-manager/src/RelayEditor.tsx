@@ -69,6 +69,7 @@ import { ModelPicker, type PickerState } from "./ProviderFormDialog";
 import { pendingPickerModels, pickerRows } from "./provider-sync-model";
 import { DEFAULT_AUTO_COMPACT_PERCENT, autoCompactOptions, normalizeAutoCompactPercent } from "./auto-compact";
 import {
+  autoCompactPercentToTokenLimit,
   builtinEntryToImportDocument,
   builtinRowBackfillValue,
   clearModelMetadataForSlug,
@@ -142,7 +143,7 @@ import { CxLoading } from "./cx-layout";
 import { errorText } from "@/lib/utils";
 import { useModalShell } from "./use-modal-shell";
 import { usePopoverLayer } from "./use-popover-layer";
-import { t, tf } from "@/i18n";
+import { intlLocale, t, tf } from "@/i18n";
 import {
   deriveRelayProfileFromFiles,
   applyRelayProfilePatchToFiles,
@@ -170,6 +171,7 @@ import {
   relaySessionProvider,
   normalizeAnthropicMaxTokens,
 } from "./relay-profile-editing";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import { vlmTestTranslation } from "./vlm-test-translation";
 import type {
   Actions,
@@ -576,8 +578,15 @@ export function RelayProfileDetail({
   // 行编辑守卫：编辑器里还有未保存的模型行改动时，外部变化（元数据、live 文件、别处保存设置
   // 触发的重渲染）不许把用户的增删覆盖回已保存列表。
   const unsavedRowEditsRef = useRef(false);
+  const hasUnsavedChangesRef = useRef(false);
   const lastDetailProfileIdRef = useRef(profile.id);
   useEffect(() => {
+    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
+    lastDetailProfileIdRef.current = profile.id;
+    // 编辑器里还有未保存改动时，后台 relayFiles 刷新不能把当前草稿无声覆盖掉。
+    if (!switchedProfile && hasUnsavedChangesRef.current) {
+      return;
+    }
     const useLiveFiles = isActive && profileUsesLiveFiles && relayFiles;
     const liveDraft = isAggregateRelayProfile(profile)
       ? normalizeAggregateRelayProfile(profile, form)
@@ -595,8 +604,6 @@ export function RelayProfileDetail({
       ? applyRelayProfilePatchToFiles(liveDraft, { apiKey: storedApiKey })
       : liveDraft;
     setDraft(nextDraft);
-    const switchedProfile = lastDetailProfileIdRef.current !== profile.id;
-    lastDetailProfileIdRef.current = profile.id;
     const nextRows = modelWindowRowsFromProfile(nextDraft.modelList, nextDraft.modelWindows || "", nextDraft.modelVlm, nextDraft.modelAutoCompact)
       .map((row) => withModelRowSortId(row));
     // 未保存判断的基线：用载入后的草稿按同样方式序列化，刚打开时不会误报「有未保存修改」。
@@ -684,7 +691,8 @@ export function RelayProfileDetail({
     modelMetadata: profile.modelMetadata || "",
     modelVlm: profile.modelVlm || "",
   }), [currentDraft, profile.modelList, profile.modelWindows, profile.modelAutoCompact, profile.modelMetadata, profile.modelVlm]);
-  // 交给上面的行编辑守卫：有未保存行改动时，外部变化不覆盖模型行。
+  // 交给上面的编辑守卫：有未保存改动时，外部刷新不覆盖草稿与模型行。
+  hasUnsavedChangesRef.current = hasUnsavedChanges;
   unsavedRowEditsRef.current = hasUnsavedModelChanges;
   const saveDraft = async () => {
     if (savingDraft) return;
@@ -787,6 +795,8 @@ export function RelayProfileDetail({
       }
       const savedSettings = await onFormChange(next);
       if (!savedSettings) return;
+      baselineDraftRef.current = JSON.stringify(normalizedDraft);
+      hasUnsavedChangesRef.current = false;
       if (requiresRestart) {
         const restarted = await actions.restart(true);
         if (!restarted) return;
@@ -1010,7 +1020,7 @@ export function RelayProfileDetail({
               <span className="pf-error" role={blockingIssue ? "alert" : undefined}>
                 {blockingIssue || ""}
               </span>
-              <Button onClick={() => void requestClose()} size="sm" type="button" variant="ghost">
+              <Button onClick={() => void requestClose()} size="sm" type="button" variant="secondary">
                 {t("取消")}
               </Button>
               <Button
@@ -1945,6 +1955,9 @@ function RelayProfileEditor({
                       );
                     })}
                   </div>
+                  {normalizedApiKeys.apiKeys.length > 1 ? (
+                    <small className="pf-note">{t("多账号与多 Key 自动切换/轮换仅在聚合模式生效，直连模式只使用当前选中的单个 Key。")}</small>
+                  ) : null}
                 </div>
               </>
             ) : (
@@ -2178,6 +2191,10 @@ function RelayProfileEditor({
                         return null;
                       }
                       const slug = row.model.trim();
+                      const compactLimit = autoCompactPercentToTokenLimit(
+                        suffixWindowString(slug) ?? (row.window.trim() || profile.contextWindow),
+                        row.autoCompact.trim() || DEFAULT_AUTO_COMPACT_PERCENT,
+                      );
                         // 面板身份只用 index：slug 双轨（draft 副本 vs 实时输入）曾导致
                         // 改名时面板整体卸载、blur 后重挂抢焦点。
                         const importing = metadataImportTarget?.index === index;
@@ -2296,8 +2313,9 @@ function RelayProfileEditor({
                                 setMetadataImportError("");
                               }}
                               options={autoCompactOptions(row.autoCompact).map((value) => ({ value, label: value }))}
-                              title={t("自动压缩留空时沿用 Codex 默认行为；填写百分比后会按该模型的上下文窗口重新计算阈值。")}
+                              title={t("按该模型的上下文窗口和百分比计算自动压缩阈值。")}
                             />
+                            {compactLimit !== null ? <small className="compact-limit-preview">{compactLimit.toLocaleString(intlLocale())} tokens</small> : null}
                           </div>
                           <div className="relay-model-cell relay-model-cell-image">
                             <span className="relay-model-cell-label">{t("发图方式")}</span>
@@ -2488,6 +2506,9 @@ function RelayProfileEditor({
                               placeholder={t("需要补充供应商模型信息时填写；不填则使用 Codex++ 默认配置（自动压缩 90%、图片原样发送）。从供应商的 models.json 或 model.json 复制，支持多个模型。")}
                               rows={7}
                             />
+                            {importPrefillSource === "builtin" && Boolean(metadataImportPreview?.metadata.base_instructions) ? (
+                              <p className="field-hint">{t("这里预填了内置模型指令。Codex 会按模板生成请求前缀，建议保留默认值。清空并保存会移除自定义覆盖。")}</p>
+                            ) : null}
                             {metadataImportError ? <div className="relay-model-metadata-import-error" role="alert">{metadataImportError}</div> : null}
                             {metadataImportPreview?.contextWindow && row.window.trim() && metadataImportPreview.contextWindow !== row.window.trim() ? (
                               <div className="relay-model-metadata-import-warning" role="status">
@@ -2602,6 +2623,11 @@ function RelayProfileEditor({
                 <p className="pf-hint">
                   {t("自动压缩留空沿用默认；需要自定义 Fast（priority）或元数据，点对应行右侧的配置图标。")}
                 </p>
+                {modelWindowRows.some((row) => row.autoCompact.trim()) ? (
+                  <p className="pf-hint">
+                    {t("Codex 额外估算历史推理时可能提前压缩。经本地代理的请求可在「会话 → Codex → 修复与维护」开启「按上报用量判断压缩（实验）」。如在一轮结束时提前压缩，请检查 Codex++ 设置里的「回合结束后压缩」。")}
+                  </p>
+                ) : null}
             </section>
             {showApiFields ? (
               <section className="pf-section relay-field-model-routes">
@@ -2875,7 +2901,7 @@ function RelayProfileEditor({
                     onChange={(event) => promptPrefix.onChange(event.currentTarget.checked)}
                     type="checkbox"
                   />
-                  <span><strong>{t("前缀稳定层")}</strong><small>{t("按供应商稳定可选历史块的顺序并移除成对 image_resize_notice；默认关闭，适合已确认上游支持的缓存场景。")}</small></span>
+                  <span><strong>{t("前缀稳定层")}</strong><small>{t("仅在转为 Chat Completions 时整理历史块顺序、移除 image_resize_notice。使用原生 Responses 时可保持关闭。")}</small></span>
                   <ToggleVisual />
                 </label>
                 <label
@@ -2942,7 +2968,7 @@ function RelayProfileEditor({
         </>
       ) : null}
       {activeTab === "advanced" ? (
-        <section className="pf-section relay-advanced-block">
+        <section className="pf-section">
           <h4>{t("上下文默认值")}<small>{t("留空即沿用全局默认值")}</small></h4>
           <div className="relay-two-col">
             <label className="pf-field relay-field-context-window">
@@ -4011,11 +4037,18 @@ function RelayFileEditors({
           <p className="pf-note">
             {isActive
               ? profile.relayMode === "pureApi"
-                ? t("当前使用中：保留此供应商的 auth 存档，避免 Codex 登录密钥覆盖供应商密钥")
+                ? t("当前使用中：仅保留此纯 API 供应商的 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
                 : t("当前使用中：打开时从 Codex 主目录的 auth.json 回填，保存后会作为此供应商 auth 存档")
-              : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
+              : profile.relayMode === "pureApi"
+                ? t("切换到此纯 API 供应商时会写入其 API Key 存档；不用于导入或恢复 ChatGPT 订阅登录。已有订阅 auth.json 请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入。")
+                : t("切换到此供应商时会写入 Codex 主目录的 auth.json")}
             {authHasSecrets && !revealSecrets ? ` · ${t("已隐藏凭据，点右上角「显示完整凭据」可查看或编辑")}` : ""}
           </p>
+          {profile.relayMode === "pureApi" && authJsonLooksLikeChatGptSubscription(profile.authContents) ? (
+            <p className="pf-note pf-note-warn" role="status">
+              {t("检测到 ChatGPT 订阅 OAuth 凭据。纯 API 供应商的 auth.json 不会作为订阅登录生效，请通过「添加供应商 → ChatGPT auth.json」或「Codex 登录身份 → 导入 auth.json」导入并切换。")}
+            </p>
+          ) : null}
           <SyncedTextarea
             className="relay-file-textarea relay-modal-code-editor"
             displayValue={authHasSecrets && !revealSecrets ? maskedAuthContents : undefined}

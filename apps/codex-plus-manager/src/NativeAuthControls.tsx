@@ -1,12 +1,14 @@
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import { Check, Loader2, RefreshCw, RotateCw } from "lucide-react";
 import { t } from "./i18n";
 import { CODEX_GATEWAY_RELAY_ID, enhancementPlatform } from "./app-shared";
 import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, type NativeAuthResult, type NativeAuthState } from "./native-auth-model";
 import { AppSelect } from "./AppSelect";
 import { CxCard, CxRow } from "./cx-layout";
+import { maskAccountName } from "./gateway-model";
 import { AGENT_ICONS, Switch } from "./gateway-ui";
 import { LocalAccountProfile } from "./ChatgptCompatSection";
 import type { BackendSettings } from "./app-types";
@@ -54,8 +56,10 @@ function useSavedAuthAccounts() {
  * 「Codex 登录身份」：ChatGPT 账号或纯 API；纯 API 下可以打开「解锁更多入口」（后端的本地账号，默认关）。
  * 后端 `set_codex_login_identity` 一起改原生登录选择和解锁开关，两边写 auth.json 不互相覆盖。
  */
-export function NativeAuthControl({ onRestart, form, onSave }: {
+export function NativeAuthControl({ onRestart, onImportAuthJson, form, onSave }: {
   onRestart?: () => Promise<boolean>;
+  /** 可选：直接打开 ChatGPT auth.json 导入弹窗，便于恢复已有订阅凭据（#3936）。 */
+  onImportAuthJson?: () => void;
   /** 有这两项才显示「解锁更多入口」的「编辑资料」。 */
   form?: BackendSettings;
   onSave?: (next: BackendSettings) => void;
@@ -70,9 +74,27 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
   const pending = chosen !== null && chosen !== current;
   // 「解锁更多入口」只属于已经生效的纯 API；还没点「应用」时不能提前改。
   const pureApi = value === "none" && !pending;
+  const localProjectAvailable = !pending && value.startsWith("account:")
+    && form?.relayProfilesEnabled && form.activeRelayId === CODEX_GATEWAY_RELAY_ID;
   const unlocked = pureApi && Boolean(state?.localLogin);
   const [repairing, setRepairing] = useState(false);
-  const busy = loading || saving || restarting || repairing;
+  const [openingProject, setOpeningProject] = useState(false);
+  const busy = loading || saving || restarting || repairing || openingProject;
+  const startLocalThread = async () => {
+    if (busy || !localProjectAvailable) return;
+    setOpeningProject(true);
+    setError("");
+    try {
+      const project = await open({ directory: true, multiple: false, title: t("选择工作目录") });
+      if (!project) return;
+      const result = await invoke<{ status: string; message: string }>("open_local_project_thread", { project });
+      if (result.status !== "ok") setError(t(result.message));
+    } catch (failure) {
+      setError(String(failure));
+    } finally {
+      setOpeningProject(false);
+    }
+  };
   const repairAccount = metadataRepairAccount(state, pending);
   const repair = async () => {
     if (busy || !repairAccount) return;
@@ -145,7 +167,7 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
     <CxCard className="native-auth-control">
       <CxRow
         className="native-auth-current"
-        detail={state ? `${t("当前身份：")}${state.actualLabel ? t(state.actualLabel) : t("未登录")}` : undefined}
+        detail={state ? `${t("当前身份：")}${state.actualLabel ? maskAccountName(t(state.actualLabel)) : t("未登录")}` : undefined}
         icon={<i aria-hidden="true" className="gw-agent-mono native-auth-codex-icon" style={{ "--gw-agent-icon": `url("${AGENT_ICONS.codex}")` } as CSSProperties} />}
         // 「Codex 登录身份」：Codex 自己用哪个身份登录；和各供应商绑定的「供应商登录账号」区分开。
         title={t("Codex 登录身份")}
@@ -163,8 +185,8 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
               label: t("保存并使用当前 ChatGPT 登录"),
               hint: t("保存在本机，不启用账号轮换"),
             }] : []),
-            { value: "none", label: t("纯 API"), hint: t("不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留") },
-            ...(state?.accounts.map((account) => ({ value: `account:${account.id}`, label: savedAuthLabel(account) })) ?? []),
+            { value: "none", label: t("纯 API"), hint: t("已保存的账号会保留") },
+            ...(state?.accounts.map((account) => ({ value: `account:${account.id}`, label: maskAccountName(savedAuthLabel(account)) })) ?? []),
             ...(current.startsWith("account:") && !state?.accounts.some((account) => `account:${account.id}` === current) ? [{ value: current, label: t("已选账号不可用") }] : []),
           ]}
           value={value}
@@ -189,10 +211,23 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
             {t("重启 Codex")}
           </button>
         ) : null}
+        {onImportAuthJson ? (
+          <button className="cx-secondary native-auth-restart" disabled={busy} onClick={onImportAuthJson} title={t("粘贴或读取已有 ChatGPT 订阅 auth.json 凭据")} type="button">
+            {t("导入 auth.json")}
+          </button>
+        ) : null}
         <button aria-label={t("刷新登录账号")} className="native-auth-action" disabled={busy} onClick={() => { setChosen(null); void reload(); }} title={t("刷新登录账号")} type="button">
           <RefreshCw className={loading ? "animate-spin" : ""} />
         </button>
       </CxRow>
+      {localProjectAvailable ? (
+        <CxRow title={t("本地 Codex 对话")} detail={t("ChatGPT 的 Work 新对话可能只显示云端模型。选择本地项目后，可使用聚合供应商、模型组和对应的思考强度。")}>
+          <button className="cx-secondary" disabled={busy} onClick={() => void startLocalThread()} type="button">
+            {openingProject ? <Loader2 className="animate-spin" /> : null}
+            {t("选择项目并新建")}
+          </button>
+        </CxRow>
+      ) : null}
       {pureApi ? (
         <CxRow
           className="native-auth-unlock"
@@ -222,7 +257,9 @@ export function NativeAuthControl({ onRestart, form, onSave }: {
       ) : null}
       {noSavedAccounts ? (
         <p className="native-auth-pending native-auth-notice">
-          {t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
+          {onImportAuthJson
+            ? t("尚未保存 ChatGPT 订阅账号；可点击「导入 auth.json」恢复已有凭据，或点页面右上角「添加供应商」登录 ChatGPT 账号。")
+            : t("尚未保存 ChatGPT 订阅账号；点击页面右上角「添加供应商」登录 ChatGPT 账号后，即可在这里切换使用。")}
         </p>
       ) : null}
     </CxCard>
@@ -243,7 +280,7 @@ export function SavedAuthAccountField({ value, onChange }: { value: string; onCh
             onChange={onChange}
             options={[
               { value: "", label: t("未绑定账号") },
-              ...(state?.accounts.map((account) => ({ value: account.id, label: savedAuthLabel(account) })) ?? []),
+              ...(state?.accounts.map((account) => ({ value: account.id, label: maskAccountName(savedAuthLabel(account)) })) ?? []),
               ...(value && !state?.accounts.some((account) => account.id === value) ? [{ value, label: t("已绑定账号不可用") }] : []),
             ]}
             value={value}

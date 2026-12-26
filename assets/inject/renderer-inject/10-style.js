@@ -267,10 +267,11 @@
         animation: codex-plus-toast-in .2s ease;
       }
       @keyframes codex-plus-toast-in { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+      .codex-delete-toast[data-toast-has-action="true"] { max-width: min(520px, calc(100vw - 32px)); }
       .codex-delete-toast-icon { display: flex; flex: none; width: 16px; height: 16px; }
       .codex-delete-toast-icon svg { width: 16px; height: 16px; }
       .codex-delete-toast-text { min-width: 0; }
-      .codex-delete-toast button { flex: none; margin-left: 4px; padding: 2px 8px; border: 0; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: inherit; font: inherit; font-size: 12px; cursor: pointer; pointer-events: auto; }
+      .codex-delete-toast button { flex: none; margin-left: 4px; padding: 2px 8px; border: 0; border-radius: calc(8px * var(--codex-corner-radius-scale, 1)); background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: inherit; font: inherit; font-size: 12px; white-space: nowrap; cursor: pointer; pointer-events: auto; }
       .codex-delete-toast .codex-delete-toast-close { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; margin-left: 2px; border-radius: 6px; background: transparent; color: var(--color-text-tertiary, var(--codex-plus-text-secondary)); font-size: 15px; line-height: 1; }
       .codex-delete-toast .codex-delete-toast-close:hover,
       .codex-delete-toast .codex-delete-toast-close:focus-visible { background: var(--color-token-list-hover-background, var(--codex-plus-bg-hover)); color: var(--color-text-foreground, var(--codex-plus-text)); }
@@ -748,6 +749,8 @@
       .codex-plus-provider-banner[data-tone="ok"] { color: var(--codex-plus-success, #10a37f); border-color: color-mix(in srgb, var(--codex-plus-success, #10a37f) 35%, transparent); }
       .codex-plus-provider-banner[data-tone="warn"] { color: var(--codex-plus-warning, #d97706); border-color: color-mix(in srgb, var(--codex-plus-warning, #d97706) 40%, transparent); }
       .codex-plus-provider-banner[data-tone="error"] { color: var(--codex-plus-danger, #dc2626); background: var(--codex-plus-danger-bg, rgba(220,38,38,.08)); border-color: color-mix(in srgb, var(--codex-plus-danger, #dc2626) 40%, transparent); }
+      .codex-plus-provider-banner-action { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+      .codex-plus-provider-banner-action > button { flex: 0 0 auto; }
       /* 模型行编辑器：星标 | 模型名 | 窗口下拉 | 移除。 */
       .codex-plus-provider-model-list { display: flex; flex-direction: column; gap: 6px; width: 100%; min-width: 0; }
       .codex-plus-provider-model-row { display: grid; grid-template-columns: 28px minmax(0, 1fr) 120px auto; align-items: center; gap: 8px; }
@@ -1714,6 +1717,10 @@
         background: transparent !important;
       }
       html[data-codex-plus-page-open] [data-app-shell-active-page="true"] {
+        visibility: hidden !important;
+      }
+      /* 旧外壳会把外层标题栏提层。功能页打开期间单独隐藏其中的会话标题和操作。 */
+      html[data-codex-plus-page-open] [data-app-shell-titlebar] [data-app-shell-main-titlebar] {
         visibility: hidden !important;
       }
       /* 新外壳把标题栏也放在活动页内。只露出原生导航，避免同时露出被覆盖的会话标题和操作。 */
@@ -3273,6 +3280,7 @@
       .codex-plus-extensions-detail-aside dl { display: grid; grid-template-columns: 32% minmax(0, 1fr); gap: 6px 12px; margin: 0; }
       .codex-plus-extensions-detail-aside dt { color: var(--codex-plus-text-secondary); }
       .codex-plus-extensions-detail-aside dd { margin: 0; font-variant-numeric: tabular-nums; user-select: text; }
+      .codex-plus-extensions-detail-aside dd .codex-plus-extension-badge { margin-inline-start: 3px; vertical-align: middle; }
       .codex-plus-extensions-aside-links { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
       .codex-plus-extensions-detail-aside a { color: var(--color-text-link, var(--color-token-text-link, var(--codex-plus-switch-on, #3485ff))); text-decoration: none; }
       .codex-plus-extensions-detail-aside a:hover { text-decoration: underline; }

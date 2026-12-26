@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { EN_PLAIN } from "./i18n-en.ts";
+import { TW_PLAIN } from "./i18n-zh-tw.ts";
 import { loginIdentityArgs, metadataRepairAccount, nativeAuthSelection, savedAuthLabel, shouldShowCodexLoginIdentity, type NativeAuthState } from "./native-auth-model.ts";
 
 const state: NativeAuthState = { managed: false, selection: null, actualAccountRef: "a", actualLabel: "A", accounts: [], drift: null };
@@ -75,4 +77,49 @@ test("检测到当前桌面登录时仍需明确应用，提交时只带进程�
   assert.deepEqual(loginIdentityArgs("current:" + detected.currentLoginRevision), {
     kind: "current", accountRef: detected.currentLoginRevision,
   });
+});
+
+test("纯 API 供应商 auth.json 编辑区准确区分订阅凭据并引导至导入入口 (#3936)", async () => {
+  const { authJsonLooksLikeChatGptSubscription } = await import("./native-auth-model.ts");
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    auth_mode: "chatgpt",
+    tokens: { access_token: "at-1", refresh_token: "rt-1", account_id: "acct-1" },
+  })), true);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    id_token: "id-1",
+    access_token: "at-1",
+    refresh_token: "rt-1",
+    account_id: "acct-1",
+    email: "user@example.test",
+    type: "codex",
+  })), true);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({ OPENAI_API_KEY: "sk-test" })), false);
+  assert.equal(authJsonLooksLikeChatGptSubscription(JSON.stringify({
+    tokens: { access_token: "at-local", refresh_token: "local-refresh", account_id: "acc-local" },
+  })), false);
+  assert.equal(authJsonLooksLikeChatGptSubscription("not-json"), false);
+
+  const editor = readFileSync(new URL("./RelayEditor.tsx", import.meta.url), "utf8");
+  assert.match(editor, /authJsonLooksLikeChatGptSubscription\(profile\.authContents\)/);
+  assert.match(editor, /不用于导入或恢复 ChatGPT 订阅登录/);
+
+  const nativeAuth = readFileSync(new URL("./NativeAuthControls.tsx", import.meta.url), "utf8");
+  assert.match(nativeAuth, /onImportAuthJson\?: \(\) => void/);
+  assert.match(nativeAuth, /t\("导入 auth\.json"\)/);
+});
+
+test("纯 API 提示精简且官方 GPT 上下文说明清楚覆盖关系，英/繁词典同步 (#3904)", () => {
+  const nativeAuth = readFileSync(new URL("./NativeAuthControls.tsx", import.meta.url), "utf8");
+  const pureApiHint = "已保存的账号会保留";
+  assert.match(nativeAuth, /value:\s*"none",\s*label:\s*t\("纯 API"\),\s*hint:\s*t\("已保存的账号会保留"\)/);
+  assert.doesNotMatch(nativeAuth, /不登录 ChatGPT，用供应商的 API Key；已保存的账号会保留/);
+
+  const connectionMode = readFileSync(new URL("./CodexConnectionMode.tsx", import.meta.url), "utf8");
+  const contextDetail = "一键批量覆盖各官方账号「编辑 → 窗口」设置（默认保留各自设置），含自动聚合，重启 Codex 生效；实际窗口上限取决于上游。";
+  assert.ok(connectionMode.includes(`detail={t("${contextDetail}")}`), "官方 GPT 上下文应明确说明批量覆盖单账号窗口设置");
+
+  for (const key of [pureApiHint, contextDetail]) {
+    assert.ok(EN_PLAIN[key], `i18n-en.ts 缺少 EN_PLAIN["${key}"]`);
+    assert.ok(TW_PLAIN[key], `i18n-zh-tw.ts 缺少 TW_PLAIN["${key}"]`);
+  }
 });

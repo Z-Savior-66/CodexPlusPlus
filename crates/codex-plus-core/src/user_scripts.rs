@@ -276,6 +276,8 @@ fn is_false(value: &bool) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarketScriptInstall {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
     pub id: String,
     pub name: String,
     pub version: String,
@@ -665,6 +667,7 @@ impl UserScriptManager {
     }
 
     pub fn record_market_install(&self, script: &MarketScript) -> anyhow::Result<UserScriptConfig> {
+        use sha2::{Digest, Sha256};
         let _guard = self.lock_for_update()?;
         let mut config = self.load_config_for_update()?;
         let key = format!("user:{}", market_script_filename(&script.id));
@@ -672,6 +675,7 @@ impl UserScriptManager {
         config.market.insert(
             key,
             MarketScriptInstall {
+                content_digest: Some(format!("{:x}", Sha256::digest(fs::read(self.user_script_path_for_market_id(&script.id))?))),
                 id: script.id.clone(),
                 name: script.name.clone(),
                 version: script.version.clone(),
@@ -1300,20 +1304,39 @@ impl UserScriptManager {
             if write.files.contains_key(path) {
                 anyhow::bail!("文件 {path} 重复出现");
             }
-            if extension_asset_mime(path).is_none() {
+            let Some(mime) = extension_asset_mime(path) else {
                 anyhow::bail!("{path} 不是支持的资源类型（图片、音频、字体）；文本文件请用 content");
-            }
+            };
             if !source.is_absolute() {
                 anyhow::bail!("{path} 的 sourcePath 必须是绝对路径");
             }
-            let metadata = fs::metadata(source).with_context(|| format!("读不到 {}", source.display()))?;
+            let metadata = fs::symlink_metadata(source)
+                .with_context(|| format!("读不到 {}", source.display()))?;
+            if metadata.file_type().is_symlink() {
+                anyhow::bail!("{path} 的 sourcePath 不能是符号链接：{}", source.display());
+            }
             if !metadata.is_file() {
                 anyhow::bail!("{} 不是普通文件", source.display());
+            }
+            let canonical_source = fs::canonicalize(source)
+                .with_context(|| format!("读不到 {}", source.display()))?;
+            if is_sensitive_home_path(source) || is_sensitive_home_path(&canonical_source) {
+                anyhow::bail!(
+                    "{path} 的 sourcePath 位于受保护的敏感目录中，拒绝读取：{}",
+                    source.display()
+                );
             }
             if metadata.len() > EXTENSION_ASSET_MAX_BYTES as u64 {
                 anyhow::bail!("{path} 超过单个资源上限 {} KiB，先压缩或缩小尺寸", EXTENSION_ASSET_MAX_BYTES / 1024);
             }
-            let bytes = fs::read(source).with_context(|| format!("读不到 {}", source.display()))?;
+            let bytes = fs::read(&canonical_source)
+                .with_context(|| format!("读不到 {}", source.display()))?;
+            if bytes.len() > EXTENSION_ASSET_MAX_BYTES {
+                anyhow::bail!("{path} 超过单个资源上限 {} KiB，先压缩或缩小尺寸", EXTENSION_ASSET_MAX_BYTES / 1024);
+            }
+            if !asset_bytes_match_mime(mime, &bytes) {
+                anyhow::bail!("{path} 的文件内容与目标资源类型（{mime}）不匹配");
+            }
             asset_total += bytes.len();
             asset_bytes.push((path.clone(), bytes));
         }
@@ -1398,16 +1421,8 @@ impl UserScriptManager {
             anyhow::bail!("已有清单的 permissions 不是对象，未覆盖");
         }
         for (path, content) in &write.files {
+            ensure_safe_package_parent(&directory, path)?;
             let target = directory.join(path);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("无法创建目录 {}", parent.display()))?;
-                // 中间目录可能是指向包外的软链：落盘前确认真实位置仍在包内。
-                let parent = parent.canonicalize().context("无法解析拓展子目录")?;
-                if !parent.starts_with(&directory) {
-                    anyhow::bail!("{path} 指向拓展包以外，未写入");
-                }
-            }
             if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
                 anyhow::bail!("{path} 是符号链接，未写入");
             }
@@ -1415,15 +1430,8 @@ impl UserScriptManager {
                 .with_context(|| format!("无法写入 {path}"))?;
         }
         for (path, bytes) in &asset_bytes {
+            ensure_safe_package_parent(&directory, path)?;
             let target = directory.join(path);
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("无法创建目录 {}", parent.display()))?;
-                let parent = parent.canonicalize().context("无法解析拓展子目录")?;
-                if !parent.starts_with(&directory) {
-                    anyhow::bail!("{path} 指向拓展包以外，未写入");
-                }
-            }
             if fs::symlink_metadata(&target).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
                 anyhow::bail!("{path} 是符号链接，未写入");
             }
@@ -1805,6 +1813,8 @@ impl UserScriptManager {
             .and_then(|value| value.get("scripts").or(Some(value)))
             .and_then(Value::as_object);
         let installs = crate::extension_discovery::installed_records(&self.community_store(), self);
+        let config_dir = self.user_dir.parent().unwrap_or(&self.user_dir);
+        let published = crate::extension_publish::load_publish_state(config_dir);
         Ok(self
             .scan_script_files(config)?
             .into_iter()
@@ -1845,7 +1855,34 @@ impl UserScriptManager {
                     "package": script.package.as_ref().map(|package| {
                         let installed = installs.get(&package.id)
                             .filter(|_| script.key == extension_package_key(&package.id));
-                        package.summary(&script.key, installed)
+                        let mut summary = package.summary(&script.key, installed);
+                        if script.key == extension_package_key(&package.id) {
+                            let modified = if let Some(record) = installed {
+                                record.package_digest.as_ref().map(|_| record.channel == crate::extension_discovery::CHANNEL_LOCAL)
+                            } else if let Some(record) = published.get(&package.id).filter(|r| {
+                                r["repo"]
+                                    .as_str()
+                                    .zip(summary["repo"].as_str())
+                                    .is_some_and(|(published_repo, local_repo)| published_repo.eq_ignore_ascii_case(local_repo))
+                            }) {
+                                let comparison = crate::extension_publish::published_digest(config_dir, &package.id, record)
+                                    .and_then(|expected| expected.map(|digest| {
+                                        crate::extension_discovery::package_digest(&self.user_dir.join(&package.id), true)
+                                            .map(|actual| actual != digest)
+                                    }).transpose());
+                                match comparison {
+                                    Ok(value) => value,
+                                    Err(error) => {
+                                        summary["fileComparisonError"] = json!(error.to_string());
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            summary["filesModified"] = json!(modified);
+                        }
+                        summary
                     }),
                     "enabled": script.enabled,
                     "claude_enabled": script.package.as_ref()
@@ -1862,6 +1899,7 @@ impl UserScriptManager {
                     "market_id": market.as_ref().map(|item| item.id.as_str()).unwrap_or(""),
                     "version": market.as_ref().map(|item| item.version.as_str()).unwrap_or(""),
                     "installed": market.is_some(),
+                    "filesModified": script.files_modified,
                     "source_url": market.as_ref().map(|item| item.script_url.as_str()).unwrap_or(""),
                     "homepage": market.as_ref().map(|item| item.homepage.as_str()).unwrap_or("")
                 })
@@ -1951,14 +1989,15 @@ impl UserScriptManager {
                 package
             });
             // 单文件脚本的 React 文本节点覆写检查（#3495）：非阻塞，仅在管理页提示，拓展包豁免。
-            let compat_warning = if package.is_none() {
-                fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|script_source| react_text_override_warning(&script_source))
-            } else {
-                None
-            };
+            let script_source = package.is_none().then(|| fs::read_to_string(&path).ok()).flatten();
+            let compat_warning = script_source.as_deref().and_then(react_text_override_warning);
+            let files_modified = config.market.get(&key).and_then(|record| record.content_digest.as_ref())
+                .zip(script_source.as_ref()).map(|(digest, text)| {
+                    use sha2::{Digest, Sha256};
+                    format!("{:x}", Sha256::digest(text.as_bytes())) != *digest
+                });
             scripts.push(UserScriptFile {
+                files_modified,
                 enabled: config.scripts.get(&key).copied().unwrap_or(true),
                 key,
                 name: package
@@ -1978,6 +2017,7 @@ impl UserScriptManager {
 
 #[derive(Debug)]
 struct UserScriptFile {
+    files_modified: Option<bool>,
     key: String,
     name: String,
     source: String,
@@ -2533,6 +2573,118 @@ const EXTENSION_WRITE_MAX_TOTAL_BYTES: usize = 1024 * 1024;
 /// 资源会以 data URL 随清单下发给页面，太大会拖慢每次加载。
 const EXTENSION_ASSET_MAX_BYTES: usize = 1024 * 1024;
 const EXTENSION_ASSET_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+const SENSITIVE_HOME_SUBDIRS: [&str; 6] = [
+    ".ssh", ".codex", ".claude", ".aws", ".gnupg", ".config",
+];
+
+fn is_sensitive_home_path(path: &std::path::Path) -> bool {
+    let mut homes = Vec::new();
+    if let Some(base) = crate::user_dirs::BaseDirs::new() {
+        let home = base.home_dir().to_path_buf();
+        if let Ok(canonical) = fs::canonicalize(&home) {
+            homes.push(canonical);
+        }
+        homes.push(home);
+    }
+    for home in homes {
+        for subdir in SENSITIVE_HOME_SUBDIRS {
+            let sensitive = home.join(subdir);
+            if path.starts_with(&sensitive) {
+                return true;
+            }
+            if let Ok(canonical_sensitive) = fs::canonicalize(&sensitive)
+                && path.starts_with(&canonical_sensitive)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// 逐级检查父目录并创建缺失子目录：在 `create_dir` 之前先用 `symlink_metadata` 拒绝任何
+/// 符号链接组件，避免跟随包内软链在拓展包外创建目录。
+fn ensure_safe_package_parent(directory: &std::path::Path, relative_path: &str) -> anyhow::Result<()> {
+    let Some(rel_parent) = std::path::Path::new(relative_path).parent() else {
+        return Ok(());
+    };
+    let mut current = directory.to_path_buf();
+    for component in rel_parent.components() {
+        match component {
+            std::path::Component::CurDir => continue,
+            std::path::Component::Normal(segment) => {
+                current.push(segment);
+                match fs::symlink_metadata(&current) {
+                    Ok(metadata) => {
+                        if metadata.file_type().is_symlink() {
+                            anyhow::bail!("{relative_path} 的父目录包含指向拓展包以外的符号链接，未写入");
+                        }
+                        if !metadata.is_dir() {
+                            anyhow::bail!("{relative_path} 的父路径不是目录，未写入");
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&current)
+                            .with_context(|| format!("无法创建目录 {}", current.display()))?;
+                    }
+                    Err(error) => {
+                        return Err(error)
+                            .with_context(|| format!("无法检查目录 {}", current.display()));
+                    }
+                }
+            }
+            _ => anyhow::bail!("{relative_path} 指向拓展包以外，未写入"),
+        }
+    }
+    let canonical = current.canonicalize().context("无法解析拓展子目录")?;
+    if !canonical.starts_with(directory) {
+        anyhow::bail!("{relative_path} 指向拓展包以外，未写入");
+    }
+    Ok(())
+}
+
+/// 校验二进制资源内容的文件头魔数与目标 MIME 类型一致，防止将任意敏感文本伪装成图片/字体等资源读入拓展包。
+fn asset_bytes_match_mime(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg" => bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF,
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "image/svg+xml" => std::str::from_utf8(bytes).is_ok_and(|text| {
+            let lower = text
+                .trim_start_matches('\u{feff}')
+                .trim_start()
+                .to_ascii_lowercase();
+            (lower.starts_with("<svg")
+                || lower.starts_with("<?xml")
+                || lower.starts_with("<!doctype svg"))
+                && lower.contains("<svg")
+        }),
+        "image/x-icon" => {
+            bytes.len() >= 4
+                && (bytes.starts_with(&[0x00, 0x00, 0x01, 0x00])
+                    || bytes.starts_with(&[0x00, 0x00, 0x02, 0x00]))
+        }
+        "image/avif" => {
+            bytes.len() >= 12
+                && &bytes[4..8] == b"ftyp"
+                && matches!(&bytes[8..12], b"avif" | b"avis" | b"mif1")
+        }
+        "audio/mpeg" => {
+            bytes.starts_with(b"ID3")
+                || (bytes.len() >= 2 && bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0)
+        }
+        "audio/wav" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+        "audio/ogg" => bytes.starts_with(b"OggS"),
+        "audio/mp4" => bytes.len() >= 12 && &bytes[4..8] == b"ftyp",
+        "font/woff" => bytes.starts_with(b"wOFF"),
+        "font/woff2" => bytes.starts_with(b"wOF2"),
+        "font/ttf" => bytes.starts_with(&[0x00, 0x01, 0x00, 0x00]) || bytes.starts_with(b"true"),
+        "font/otf" => bytes.starts_with(b"OTTO"),
+        _ => false,
+    }
+}
 
 /// 支持的资源类型（按扩展名），返回 MIME。
 pub(crate) fn extension_asset_mime(path: &str) -> Option<&'static str> {
@@ -3628,6 +3780,7 @@ pub fn market_script_filename(id: &str) -> String {
 fn market_install_from_value(value: &Value) -> Option<MarketScriptInstall> {
     let raw = value.as_object()?;
     Some(MarketScriptInstall {
+        content_digest: string_field(raw, "content_digest"),
         id: string_field(raw, "id")?,
         name: string_field(raw, "name").unwrap_or_default(),
         version: string_field(raw, "version")?,
@@ -4066,5 +4219,90 @@ mod runtime_status_tests {
         let selected = live_runtime_target(&targets).unwrap();
 
         assert_eq!(selected.id, "main");
+    }
+
+    #[test]
+    fn write_extension_assets_rejects_mismatched_magic_symlinks_and_sensitive_dirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = UserScriptManager::new(
+            temp.path().join("builtin"),
+            temp.path().join("user"),
+            temp.path().join("user_scripts.json"),
+        );
+
+        // 1. 伪装成 PNG 的文本文件必须被拒绝。
+        let fake_png = temp.path().join("fake.png");
+        fs::write(&fake_png, b"OPENAI_API_KEY=sk-secret").unwrap();
+        let mut write = ExtensionWrite {
+            id: "asset-check".to_string(),
+            name: "测试".to_string(),
+            ..ExtensionWrite::default()
+        };
+        write
+            .files
+            .insert("renderer.js".to_string(), "// ok".to_string());
+        write
+            .assets
+            .insert("assets/fake.png".to_string(), fake_png.clone());
+        assert!(manager.write_extension_package(&write).is_err());
+
+        // 2. 符号链接 sourcePath 必须被拒绝。
+        #[cfg(unix)]
+        {
+            let real_png = temp.path().join("real.png");
+            fs::write(&real_png, b"\x89PNG\r\n\x1a\n").unwrap();
+            let linked_png = temp.path().join("linked.png");
+            std::os::unix::fs::symlink(&real_png, &linked_png).unwrap();
+            let mut sym_write = ExtensionWrite {
+                id: "asset-sym".to_string(),
+                name: "测试".to_string(),
+                ..ExtensionWrite::default()
+            };
+            sym_write
+                .files
+                .insert("renderer.js".to_string(), "// ok".to_string());
+            sym_write
+                .assets
+                .insert("assets/real.png".to_string(), linked_png);
+            assert!(manager.write_extension_package(&sym_write).is_err());
+
+            // 3. 包内父目录是符号链接时，在 create_dir 之前就应拒绝，不能在包外创建子目录。
+            let pkg_dir = temp.path().join("user/pkg-parent-sym");
+            fs::create_dir_all(&pkg_dir).unwrap();
+            fs::write(
+                pkg_dir.join(EXTENSION_MANIFEST_FILE),
+                json!({"id": "pkg-parent-sym", "engines": {"codexpp": EXTENSION_API_VERSION}})
+                    .to_string(),
+            )
+            .unwrap();
+            let outside_dir = temp.path().join("outside-target");
+            fs::create_dir_all(&outside_dir).unwrap();
+            std::os::unix::fs::symlink(&outside_dir, pkg_dir.join("escape")).unwrap();
+            let mut parent_write = ExtensionWrite {
+                id: "pkg-parent-sym".to_string(),
+                name: "测试".to_string(),
+                ..ExtensionWrite::default()
+            };
+            parent_write
+                .files
+                .insert("escape/newsub/a.js".to_string(), "// bad".to_string());
+            assert!(manager.write_extension_package(&parent_write).is_err());
+            assert!(!outside_dir.join("newsub").exists());
+        }
+
+        // 4. 魔数匹配辅助函数覆盖常见图片/音频/字体类型。
+        assert!(asset_bytes_match_mime("image/png", b"\x89PNG\r\n\x1a\n"));
+        assert!(asset_bytes_match_mime("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert!(asset_bytes_match_mime("image/gif", b"GIF89a"));
+        assert!(asset_bytes_match_mime("image/webp", b"RIFF\x00\x00\x00\x00WEBP"));
+        assert!(asset_bytes_match_mime("image/svg+xml", b"<svg xmlns='http://www.w3.org/2000/svg'/>"));
+        assert!(asset_bytes_match_mime("audio/mpeg", b"ID3\x03\x00"));
+        assert!(asset_bytes_match_mime("audio/wav", b"RIFF\x00\x00\x00\x00WAVE"));
+        assert!(asset_bytes_match_mime("audio/ogg", b"OggS\x00"));
+        assert!(asset_bytes_match_mime("font/woff", b"wOFF\x00"));
+        assert!(asset_bytes_match_mime("font/woff2", b"wOF2\x00"));
+        assert!(asset_bytes_match_mime("font/ttf", &[0x00, 0x01, 0x00, 0x00]));
+        assert!(asset_bytes_match_mime("font/otf", b"OTTO"));
+        assert!(!asset_bytes_match_mime("image/svg+xml", b"<html>not svg</html>"));
     }
 }

@@ -25,12 +25,21 @@ use crate::settings::RelayProfile;
 /// 而 Codex 自己的重试几秒内就用完了，比直连还糟。偶发的 429 多半几秒就恢复，先短冷却、连续再翻倍。
 const RATE_LIMIT_BASE_COOLDOWN: Duration = Duration::from_secs(5);
 const RATE_LIMIT_MAX_COOLDOWN: Duration = Duration::from_secs(10 * 60);
+/// 上游 `Retry-After` / `retry-after-ms` 对普通限流冷却的硬上限（1 小时），防止异常大值永久锁死 Key。
+const RATE_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
 /// 额度耗尽且上游没说何时恢复时的冷却时长。
 pub(crate) const QUOTA_DEFAULT_COOLDOWN: Duration = Duration::from_secs(60 * 60);
+/// 额度耗尽恢复时间的硬上限（31 天），防止恶意或异常超大 `resets_in_seconds` / `Retry-After` 永久锁死 Key。
+const QUOTA_MAX_COOLDOWN: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 /// 官方登录的 401：凭据由 Codex 的登录维护、指纹不会变，不能永久停用，冷却一会儿再试。
 const OFFICIAL_AUTH_COOLDOWN: Duration = Duration::from_secs(60);
 /// 关闭「认证失败时自动停用 Key」（#3386）后，401/403 改为短冷却，落在 COOLING_WAIT_LIMIT 内可自动恢复。
 const AUTH_FAILURE_COOLDOWN: Duration = Duration::from_secs(10);
+/// 上游「并发上限」类 429（#3963）：不是额度耗尽，也不是频率限流，别的请求一结束就恢复，
+/// 所以只短冷却，不按普通限流 5 秒起步指数退避。上游明确给了 `Retry-After` 就照办，但压在上限内。
+/// 没有别的候选可换时，由协议代理原地等一等再发，见 `ConcurrencyLimitWait`。
+const CONCURRENCY_LIMIT_COOLDOWN: Duration = Duration::from_secs(1);
+const CONCURRENCY_LIMIT_RETRY_AFTER_MAX: Duration = Duration::from_secs(20);
 /// 连续多少次 5xx/连接失败后熔断供应商，以及熔断时长。
 const BREAKER_THRESHOLD: u32 = 3;
 const BREAKER_OPEN: Duration = Duration::from_secs(60);
@@ -130,6 +139,28 @@ pub(crate) fn has_quota_hint(text_lower: &str) -> bool {
     QUOTA_HINTS.iter().any(|hint| text_lower.contains(hint))
 }
 
+/// 明确指向「同时进行的请求太多」的错误关键词（输入须已转小写）。只收各家上游的固定写法，
+/// 不用单独的 `concurrency` / `concurrent`，避免把普通频率限流的说明文字也算进来。
+const CONCURRENCY_HINTS: &[&str] = &[
+    "concurrency_limit_exceeded",
+    "concurrency limit exceeded",
+    "concurrent request limit",
+    "too many concurrent requests",
+    "max organization concurrency",
+    "并发数过高",
+    "并发请求数过高",
+    "超出并发限制",
+];
+
+/// 这次 429 是不是「并发上限」，而不是频率限流或额度耗尽（#3963）。
+pub(crate) fn is_concurrency_limited(status: u16, body: &[u8]) -> bool {
+    if status != 429 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    !has_quota_hint(&text) && CONCURRENCY_HINTS.iter().any(|hint| text.contains(hint))
+}
+
 /// 按状态码、响应头和错误体给失败分类。
 pub fn classify_failure(
     status: u16,
@@ -139,14 +170,32 @@ pub fn classify_failure(
     let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
     let quota_hint = has_quota_hint(&text);
     match status {
+        // 余额预留取决于本次请求：尝试下一个候选，原 Key 仍可接收较小的请求。
+        402 if is_balance_reservation_rejection(body) => FailureClass::Failover,
         402 => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
+        429 if crate::gateway::opencode::is_zen_free_client_restriction(status, body) => {
+            FailureClass::ClientError
+        }
         429 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text).or_else(|| retry_after(headers)),
+            reset_after: reset_after_from_body(&text)
+                .or_else(|| retry_after(headers))
+                .map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
+        },
+        429 if CONCURRENCY_HINTS.iter().any(|hint| text.contains(hint)) => FailureClass::RateLimited {
+            retry_after: Some(
+                retry_after(headers)
+                    .map(|wait| wait.min(CONCURRENCY_LIMIT_RETRY_AFTER_MAX))
+                    .unwrap_or(CONCURRENCY_LIMIT_COOLDOWN),
+            ),
         },
         429 => FailureClass::RateLimited {
-            retry_after: retry_after(headers).or_else(|| rate_limit_reset(headers)),
+            retry_after: retry_after(headers)
+                .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+                .or_else(|| rate_limit_reset(headers)),
         },
         401 => FailureClass::AuthInvalid,
         403 if text.contains("invalid_api_key")
@@ -156,9 +205,9 @@ pub fn classify_failure(
             FailureClass::AuthInvalid
         }
         403 if quota_hint => FailureClass::QuotaExhausted {
-            reset_after: reset_after_from_body(&text),
+            reset_after: reset_after_from_body(&text).map(|wait| wait.min(QUOTA_MAX_COOLDOWN)),
         },
-        400 | 413 | 422 => FailureClass::ClientError,
+        400 | 410 | 413 | 422 => FailureClass::ClientError,
         409 if text.contains("encrypted_agent_recovery_owner_conflict")
             || text.contains("encrypted agent items have conflicting compatible owners") =>
         {
@@ -169,6 +218,15 @@ pub fn classify_failure(
     }
 }
 
+fn is_balance_reservation_rejection(body: &[u8]) -> bool {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let error = value.get("error").filter(|error| error.is_object()).unwrap_or(&value);
+    error["code"] == "insufficient_balance"
+        && error["estimatedOutputTokens"].as_u64().is_some_and(|tokens| tokens > 0)
+}
+
 /// `Retry-After`（秒数或 HTTP 日期）与 `retry-after-ms`。
 pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
     if let Some(ms) = headers
@@ -177,9 +235,11 @@ pub(crate) fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Durati
         .and_then(|value| value.trim().parse::<f64>().ok())
         .filter(|value| value.is_finite() && *value >= 0.0)
     {
-        return Some(Duration::from_millis(ms as u64));
+        let max_ms = QUOTA_MAX_COOLDOWN.as_millis() as f64;
+        return Some(Duration::from_millis(ms.min(max_ms) as u64));
     }
     crate::protocol_proxy::exec_retry_after_duration(headers, SystemTime::now())
+        .map(|wait| wait.min(QUOTA_MAX_COOLDOWN))
 }
 
 /// OpenAI 风格的限流重置头（#2802）：`x-ratelimit-reset-requests` / `x-ratelimit-reset-tokens`
@@ -386,14 +446,16 @@ impl KeyHealth {
     }
 }
 
-/// 429 冷却多久：上游明确给了 Retry-After 就照办；没给时按连续次数指数退避，上限 10 分钟。
+/// 429 冷却多久：上游明确给了 Retry-After 就照办（按硬上限封顶）；没给时按连续次数指数退避，上限 10 分钟。
 fn rate_limit_backoff(retry_after: Option<Duration>, consecutive: u32) -> Duration {
-    retry_after.unwrap_or_else(|| {
-        let exponent = consecutive.saturating_sub(1).min(10);
-        RATE_LIMIT_BASE_COOLDOWN
-            .saturating_mul(1 << exponent)
-            .min(RATE_LIMIT_MAX_COOLDOWN)
-    })
+    retry_after
+        .map(|wait| wait.min(RATE_LIMIT_RETRY_AFTER_MAX))
+        .unwrap_or_else(|| {
+            let exponent = consecutive.saturating_sub(1).min(10);
+            RATE_LIMIT_BASE_COOLDOWN
+                .saturating_mul(1 << exponent)
+                .min(RATE_LIMIT_MAX_COOLDOWN)
+        })
 }
 
 #[derive(Default)]
@@ -874,8 +936,12 @@ pub fn record_failure_with_policy(
         }
         FailureClass::QuotaExhausted { reset_after } => {
             let model = entry.for_failure(key.purpose, upstream_model, now);
-            let until = reset_after.and_then(|wait| now.checked_add(wait)).unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
-            let wait_ms = reset_after.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
+            let capped = reset_after.map(|wait| wait.min(QUOTA_MAX_COOLDOWN));
+            let until = capped
+                .and_then(|wait| now.checked_add(wait))
+                .unwrap_or(now + QUOTA_DEFAULT_COOLDOWN);
+            let wait_ms =
+                capped.map_or(0, |wait| u64::try_from(wait.as_millis()).unwrap_or(u64::MAX));
             let clearable_ms = now_unix_ms().saturating_add(wait_ms);
             model.quota = Some(match model.quota.filter(|(_, prev, _)| *prev > now) {
                 Some((_, prev, prev_clearable)) => (now, prev.max(until), prev_clearable.max(clearable_ms)),
@@ -1399,6 +1465,24 @@ mod tests {
     }
 
     #[test]
+    fn balance_reservation_rejection_fails_over_without_cooling_the_key() {
+        let key = KeyRef {
+            relay_id: "request-balance-reservation-test".into(),
+            key_id: "fixture".into(),
+            purpose: Default::default(),
+            fingerprint: 1,
+        };
+        let now = Instant::now();
+        let class = classify_failure(
+            402, &HeaderMap::new(),
+            br#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
+        );
+        assert!(record_failure(&key, "thinking-model", &class, now));
+        assert_eq!(cooling_remaining(&key, "thinking-model", now), None);
+        reset(&key.relay_id);
+    }
+
+    #[test]
     fn classify_failure_table() {
         let none = HeaderMap::new();
         let cases: Vec<(u16, HeaderMap, &str, FailureClass)> = vec![
@@ -1410,6 +1494,13 @@ mod tests {
                     retry_after: Some(Duration::from_secs(12)),
                 },
             ),
+            (
+                429,
+                none.clone(),
+                r#"{"error":{"type":"FreeUsageLimitError","message":"Free models work in OpenCode"}}"#,
+                FailureClass::ClientError,
+            ),
+            (410, none.clone(), r#"{"error":"Model retired"}"#, FailureClass::ClientError),
             (
                 429,
                 headers(&[("retry-after-ms", "1500")]),
@@ -1455,6 +1546,12 @@ mod tests {
                 none.clone(),
                 "{}",
                 FailureClass::QuotaExhausted { reset_after: None },
+            ),
+            (
+                402,
+                none.clone(),
+                r#"{"error":"Insufficient balance","code":"insufficient_balance","estimatedOutputTokens":131072}"#,
+                FailureClass::Failover,
             ),
             (401, none.clone(), "{}", FailureClass::AuthInvalid),
             (
@@ -2133,6 +2230,35 @@ mod tests {
         }
     }
 
+    /// 并发上限类 429（#3963）：短冷却，不按普通限流的 5 秒起步指数退避；
+    /// 上游给了 Retry-After 就照办，但压在并发冷却上限内。额度耗尽类 429 不受影响。
+    #[test]
+    fn concurrency_limit_exceeded_gets_short_cooldown() {
+        let body = br#"{"error":{"message":"You exceeded your concurrent request limit for this model","type":"rate_limit_error","code":"concurrency_limit_exceeded"}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_secs(1)) }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "60")]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_secs(20)) }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after-ms", "500")]), body),
+            FailureClass::RateLimited { retry_after: Some(Duration::from_millis(500)) }
+        );
+        let quota = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":3600}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), quota),
+            FailureClass::QuotaExhausted { reset_after: Some(Duration::from_secs(3600)) }
+        );
+        assert!(is_concurrency_limited(429, body));
+        assert!(!is_concurrency_limited(503, body));
+        assert!(!is_concurrency_limited(429, quota));
+        assert!(!is_concurrency_limited(429, br#"{"error":{"message":"Rate limit reached for requests"}}"#));
+        assert!(is_concurrency_limited(429, "{\"error\":{\"code\":\"1302\",\"message\":\"您当前使用该API的并发数过高\"}}".as_bytes()));
+    }
+
     /// 额度耗尽正文里的 resets_at 时间戳溢出 Duration 时，不应 panic，应回退到 Retry-After。
     #[test]
     fn quota_reset_after_overflow_falls_back_to_retry_after() {
@@ -2177,5 +2303,54 @@ mod tests {
                 reset_after: Some(Duration::from_secs(45))
             }
         );
+    }
+
+    #[test]
+    fn excessive_retry_after_and_quota_reset_are_capped() {
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after", "999999999")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        assert_eq!(
+            classify_failure(429, &headers(&[("retry-after-ms", "1e30")]), b"{}"),
+            FailureClass::RateLimited {
+                retry_after: Some(RATE_LIMIT_RETRY_AFTER_MAX)
+            }
+        );
+        let huge_quota = br#"{"error":{"type":"usage_limit_reached","resets_in_seconds":9999999999}}"#;
+        assert_eq!(
+            classify_failure(429, &headers(&[]), huge_quota),
+            FailureClass::QuotaExhausted {
+                reset_after: Some(QUOTA_MAX_COOLDOWN)
+            }
+        );
+
+        let relay = relay("kp-cap-direct", &[("a", "sk-a")]);
+        let key = expand_keys(&relay)[0].key.clone();
+        let now = Instant::now();
+        record_failure(
+            &key,
+            "m",
+            &FailureClass::RateLimited {
+                retry_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(
+            cooling_remaining(&key, "m", now),
+            Some(RATE_LIMIT_RETRY_AFTER_MAX)
+        );
+        record_failure(
+            &key,
+            "m2",
+            &FailureClass::QuotaExhausted {
+                reset_after: Some(Duration::from_secs(365 * 24 * 3600)),
+            },
+            now,
+        );
+        assert_eq!(cooling_remaining(&key, "m2", now), Some(QUOTA_MAX_COOLDOWN));
+        reset(&relay.id);
     }
 }

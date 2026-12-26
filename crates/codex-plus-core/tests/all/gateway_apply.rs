@@ -68,6 +68,7 @@ fn deepseek_input() -> ProviderInput {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     }
 }
@@ -114,6 +115,7 @@ fn codex_metadata_disables_search_tool_for_kimi_and_auto_group() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     };
     create_provider(&ctx.gateway, &kimi, "preset:kimi", None).unwrap();
@@ -1746,6 +1748,98 @@ fn codex_rejects_a_pinned_default_with_an_unwritable_provider_id() {
     );
 }
 
+#[test]
+fn local_codex_keeps_custom_groups_and_compaction_limits_across_login_modes() {
+    let _state = crate::common::IsolatedTestState::new();
+    for signed_in in [false, true] {
+        let fixture = fixture(57459);
+        let ctx = &fixture.ctx;
+        std::fs::create_dir_all(&ctx.codex_home).unwrap();
+        ctx.settings
+            .save(&BackendSettings {
+                relay_profiles_enabled: true,
+                ..BackendSettings::default()
+            })
+            .unwrap();
+        if signed_in {
+            std::fs::write(
+                ctx.codex_home.join("auth.json"),
+                r#"{"auth_mode":"chatgpt","tokens":{"id_token":"fixture","access_token":"fixture","refresh_token":"fixture","account_id":"local-test"}}"#,
+            ).unwrap();
+        }
+        let provider = ProviderInput {
+            name: "Relay".into(),
+            base_url: "https://relay.test/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model: "model-0".into(),
+            model_list: (0..105)
+                .map(|i| format!("model-{i}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            ..deepseek_input()
+        };
+        create_provider(&ctx.gateway, &provider, "custom", None).unwrap();
+        ctx.gateway
+            .update(|gateway| {
+                let provider = &mut gateway.providers[0];
+                provider
+                    .model_windows
+                    .insert("deepseek-v4-pro".into(), 288_000);
+                provider
+                    .auto_compact
+                    .models
+                    .insert("deepseek-v4-pro".into(), 90.0);
+                Ok(())
+            })
+            .unwrap();
+        let (_, id) = save_group(
+            &ctx.gateway,
+            &GroupInput {
+                name: "本地组".into(),
+                mode: GroupMode::InOrder,
+                members: vec![GroupMember {
+                    model: "deepseek-v4-pro".into(),
+                    weight: 1,
+                }],
+                ..GroupInput::default()
+            },
+        )
+        .unwrap();
+        enable_binding(ctx, &ToolId::Codex, binding()).unwrap();
+        let config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(ctx.codex_home.join("config.toml")).unwrap())
+                .unwrap();
+        assert_eq!(
+            config["model_provider"].as_str() == Some("openai"),
+            signed_in
+        );
+        assert!(config.get("model_auto_compact_token_limit").is_none());
+        let catalog = codex_catalog(ctx);
+        let models = catalog["models"].as_array().unwrap();
+        assert!(models.len() > 100);
+        let slug = codex_plus_core::gateway::route::codex_transport_model(&format!("group/{id}"));
+        let group = models.iter().find(|model| model["slug"] == slug).unwrap();
+        assert_eq!(group["display_name"], "本地组");
+        assert_eq!(group["codex_plus_group_id"], "codex-plus-gateway-groups");
+        assert_eq!(group["visibility"], "list");
+        assert!(
+            group["supported_reasoning_levels"]
+                .as_array()
+                .is_some_and(|levels| !levels.is_empty())
+        );
+        for model in [
+            group,
+            models
+                .iter()
+                .find(|model| model["slug"] == "deepseek-v4-pro")
+                .unwrap(),
+        ] {
+            assert_eq!(model["context_window"], 288_000);
+            assert_eq!(model["auto_compact_token_limit"], 259_200);
+        }
+    }
+}
+
 /// 网关模式给 Codex 的模型目录与直连模式的按模型聚合一样：显示名、推理档位、按供应商分组，
 /// 模型组单独一组。没有内置元数据的模型（第三方的 claude-*）也要有推理档位。
 #[test]
@@ -1775,6 +1869,7 @@ fn codex_gateway_catalog_carries_display_names_reasoning_and_provider_groups() {
             disable_tool_search: None,
             local_compaction_prompt_at_end: None,
             multi_agent: None,
+            max_output_tokens: None,
             custom_headers: None,
         },
         "",
@@ -2039,6 +2134,7 @@ fn codex_group_offers_fast_only_when_every_member_supports_it() {
                 disable_tool_search: None,
                 local_compaction_prompt_at_end: None,
                 multi_agent: None,
+                max_output_tokens: None,
                 custom_headers: None,
             },
             "",
@@ -5540,6 +5636,7 @@ fn opencode_go_deepseek_metadata_drops_unsupported_medium_on_load() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     };
     let (_, opencode_id) =
@@ -5739,6 +5836,7 @@ fn opencode_go_hy4_metadata_uses_upstream_none_and_high() {
         disable_tool_search: None,
         local_compaction_prompt_at_end: None,
         multi_agent: None,
+        max_output_tokens: None,
         custom_headers: None,
     };
     let (_, go_id) = create_provider(&ctx.gateway, &opencode, "preset:opencode-go", None).unwrap();
@@ -6240,6 +6338,7 @@ fn unsigned_codex_gateway_declares_local_api_identity_for_native_fast() {
             disable_tool_search: None,
             local_compaction_prompt_at_end: None,
             multi_agent: None,
+            max_output_tokens: None,
             custom_headers: None,
         },
         "",
@@ -8045,4 +8144,51 @@ supports_websockets = true
         refresh_enabled(ctx).unwrap();
         assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
     }
+}
+
+#[test]
+fn import_auth_json_flat_format_uses_clean_chatgpt_slug_and_official_transport() {
+    use base64::Engine;
+    let _state = crate::common::IsolatedTestState::new();
+    let dir = std::env::temp_dir().join(format!("codex-import-auth-json-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = GatewayStore::at(dir.join("gateway.json"));
+
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        serde_json::json!({
+            "sub": "user-flat-e2e",
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-flat-e2e",
+                "chatgpt_plan_type": "plus"
+            }
+        })
+        .to_string(),
+    );
+    let raw = serde_json::json!({
+        "id_token": format!("{header}.{payload}.sig"),
+        "access_token": "at-flat-e2e",
+        "refresh_token": "rt-flat-e2e",
+        "account_id": "acct-flat-e2e",
+        "last_refresh": "2026-12-23T00:00:00Z",
+        "email": "private-user@example.test",
+        "type": "codex",
+        "expired": "2027-01-01T00:00:00Z"
+    })
+    .to_string();
+
+    let account = codex_plus_core::gateway::accounts::account_from_auth_json(&raw).unwrap();
+    let relay = codex_plus_core::gateway::accounts::chatgpt_relay(&account, &["gpt-5.4".to_string()]);
+    let (gateway, id) = codex_plus_core::gateway::apply::add_provider(&store, relay, "import:auth_json", None).unwrap();
+    assert_eq!(id, "chatgpt", "import:auth_json 应生成干净的 chatgpt slug，不把邮箱带入 id");
+    let provider = gateway.provider(&id).unwrap();
+    assert!(
+        codex_plus_core::official_login::member_uses_official_login_transport(&provider.relay),
+        "导入的平铺 auth.json 应作为官方 ChatGPT 订阅传输通道被识别"
+    );
+    assert!(
+        codex_plus_core::official_login::official_login_from_auth_contents(&provider.relay.auth_contents).is_some(),
+        "导入的凭据应能被原生登录/直连流程识别"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

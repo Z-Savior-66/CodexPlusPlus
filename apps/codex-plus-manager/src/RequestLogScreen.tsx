@@ -122,12 +122,16 @@ function requestLogRetryLabel(entry: RequestLogEntry) {
 /** 压缩模型说明的展示文字（#3142）。 */
 function compactionNoteText(note: CompactionNote): string {
   if (note.kind === "model") return tf("压缩改用 {0}", [note.model]);
+  // 分清「没请求压缩模型」和「请求后失败」（#3965）；这条记录里的供应商和错误都属于原模型。
+  if (note.reason === "failed") return tf("已请求压缩模型 {0}，但上游拒绝或出错，改由原模型压缩", [note.model]);
   const reason = note.reason === "unavailable" ? t("压缩模型不可用")
+    : note.reason === "checkpoint" ? t("历史里已有上游加密的压缩记录，只有签发它的供应商能读")
+    : note.reason === "continuation" ? t("续接请求只带增量，只能回原连接")
+    // 旧版本日志里的写法。
     : note.reason === "incompatible" ? t("压缩形态与压缩模型的上游不兼容")
     : note.reason === "window" ? t("压缩模型的窗口装不下待压缩内容")
-    : note.reason === "failed" ? t("压缩模型的上游拒绝或出错")
     : note.reason;
-  return tf("压缩模型 {0} 未使用（{1}），已用原模型", [note.model, reason]);
+  return tf("没有请求压缩模型 {0}（{1}），由原模型压缩", [note.model, reason]);
 }
 
 /** 重试原因的展示：网关记的限速排队换成「限速排队 Xs」，去掉别家压缩上下文换成说明，其它原样。 */
@@ -231,7 +235,6 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                 event.stopPropagation();
                 void invoke<{ status: string; message: string }>("cancel_request_log_live", { id: entry.id });
               }}
-              style={{ marginLeft: 6, fontSize: 11 }}
               title={t("主动中断这条正在等待或流式中的请求")}
               type="button"
             >
@@ -254,7 +257,7 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
         )}
         <span className="request-log-ellipsis request-log-source" role="cell" title={`${agentName(requestLogAgent(entry))} · ${provider}`}>
           <AgentGlyph agent={requestLogAgent(entry)} />
-          {provider || "-"}
+          <span className="request-log-ellipsis">{provider || "-"}</span>
         </span>
         <span className="request-log-ellipsis" role="cell" title={entry.upstreamModel ? `${model} → ${upstream}` : model}>
           {purpose && <em className="request-log-kind">{t(purpose)}</em>}
@@ -295,14 +298,13 @@ const RequestLogRow = memo(function RequestLogRow({ entry, model, upstream, prov
                   : (isImageRequest(entry) ? t("生成中") : t("流式中"))
                 : formatRequestLogTokens(entry.usage?.outputTokens)}
             </span>
-            <span role="cell">
+            <span className="request-log-cache" role="cell">
               {running ? (
                 <span className="request-log-muted">{(isImageRequest(entry) ? t("生成中") : t("流式中"))}</span>
               ) : entry.usage?.cachedTokens ? (
                 <>
                   {formatRequestLogTokens(entry.usage.cachedTokens)}
                   <small>
-                    {" · "}
                     {formatRequestLogCacheHitRatio(
                       entry.usage.inputTokens,
                       entry.usage.cachedTokens,
@@ -564,11 +566,17 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
         setError(result.message ? t(result.message) : t("读取请求日志失败。"));
       }
     } catch (cause) {
+      if (id !== latestLoad.current) return;
       setError(t(errorText(cause)));
     } finally {
-      setLoading(false);
+      if (id === latestLoad.current) setLoading(false);
     }
   };
+  const loadRef = useRef(load);
+  loadRef.current = load;
+  const handleReplayed = useCallback(() => {
+    void loadRef.current(false);
+  }, []);
 
   useEffect(() => {
     void load();
@@ -863,7 +871,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
                     key={entry.id}
                     model={names?.model ?? entry.model}
                     nowMs={entry.state === "running" ? nowMs : 0}
-                    onReplayed={() => void load(false)}
+                    onReplayed={handleReplayed}
                     onToggle={toggleExpanded}
                     pool={inspectorPool}
                     provider={names?.provider ?? maskAccountName(maskRequestText(entry.relayName || entry.relayId || ""))}
@@ -882,7 +890,7 @@ export function RequestLogScreen({ initialAgent = "all", initialFocus = {}, onCo
             </button>
           </CxEmpty>
         ) : (
-          <CxEmpty title={t("还没有请求日志")} detail={t("在 Codex 或已接入本地服务的 Agent 里发起一次对话后即可看到。")} />
+          <CxEmpty title={t("还没有请求日志")} detail={t("直连上游、未经过本地服务的请求没有日志。将连接方式切换为「聚合」后，经过本地服务的新请求会显示在这里。")} />
         )}
       </CxCard>
       {sinceMs !== null || more || partial ? (

@@ -13,7 +13,7 @@ import { agentQueueState, DEFAULT_MAX_CONCURRENT_TASKS_LIMIT, normalizeConcurren
 import { groupDisplayName, groupsForAgent, type GatewayResult } from "./gateway-model";
 import { publishGatewayPayload, useGatewayPayload } from "./gateway-store";
 import { intlLocale, t, tf } from "./i18n";
-import { errorText } from "./lib/utils";
+import { errorText, homePath } from "./lib/utils";
 import { usePolling } from "./use-polling";
 import { isWindowVisible } from "./window-visibility";
 import "./AgentCollaborationPage.css";
@@ -552,7 +552,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
         <RefreshCw size={14} className={refreshing ? "agent-collaboration-spin" : ""} />{refreshing ? t("刷新中…") : t("刷新")}
       </button>
     </TopbarActions>
-    <div className="mg-segmented collaboration-mode" role="group" aria-label={t("协作方式")}>
+    <div className="tp-tabs collaboration-mode" role="group" aria-label={t("协作方式")}>
       <button type="button" aria-pressed={!discussion} data-active={!discussion} onClick={() => setDiscussion(false)}>
         {t("委派任务")}{hasUnfinishedTasks ? ` · ${t("执行中")}` : ""}
       </button>
@@ -697,7 +697,7 @@ export function AgentCollaborationPage({ defaultCwd = "" }: { defaultCwd?: strin
           return <div className="cx-collab-agent" data-open={expanded || undefined} key={agent.id}>
             <CxRow
               badges={agent.enabled || available === false ? <CxBadge tone={stateTone} title={stateText}>{available === true && !availability?.recovered ? t("已找到 CLI") : available === false ? t("未找到 CLI") : availability?.recovered ? t("已自动改用当前 CLI") : !savedPath ? t("未保存") : t("待验证")}</CxBadge> : null}
-              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{availability.path.replace(/^\/Users\/[^/]+(?=\/|$)/, "~").replace(/^\/home\/[^/]+(?=\/|$)/, "~").replace(/^[A-Za-z]:\\Users\\[^\\]+(?=\\|$)/, "~")}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
+              detail={!agent.enabled && clientHint ? clientHint : <>{availability?.path ? <code className="cx-set-path" title={availability.path}>{homePath(availability.path)}</code> : stateText}{agent.enabled && summary && !expanded ? <span className="cx-collab-summary"> · {summary}</span> : null}</>}
               muted={!agent.enabled}
               onClick={agent.enabled ? () => setOpenAgentId(expanded ? "" : agent.id) : undefined}
               title={agent.name}

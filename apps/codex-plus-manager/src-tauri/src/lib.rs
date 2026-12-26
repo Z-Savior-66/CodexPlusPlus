@@ -1,3 +1,4 @@
+mod activation_requests;
 mod agent_collaboration_commands;
 mod extension_creator_commands;
 mod deepseek_tools_commands;
@@ -19,6 +20,7 @@ mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
 mod extension_publish_commands;
+mod fingerprint_commands;
 mod gateway_commands;
 mod gateway_extras_commands;
 mod global_dictation;
@@ -64,6 +66,9 @@ static SHUTDOWN_COMPLETE: AtomicBool = AtomicBool::new(false);
 /// 防止启动期或轻量模式重建期间多次触发显示请求时并发拉起多个等待任务（#3909）。
 static SHOW_WHEN_READY_PENDING: AtomicBool = AtomicBool::new(false);
 static SHOW_RESTORE_MAXIMIZED: AtomicBool = AtomicBool::new(false);
+/// 二次启动的显示请求；用户关窗后，此前的请求作废（#3955）。
+static ACTIVATION_REQUESTS: activation_requests::ActivationRequests =
+    activation_requests::ActivationRequests::new();
 /// 整个退出流程的等待上限，包含清理完成后的最终框架退出。
 const SHUTDOWN_WATCHDOG: u64 = 10;
 const TRAY_MENU_SHOW: &str = "tray_show_main";
@@ -557,6 +562,7 @@ pub fn run() {
             commands::save_settings,
             commands::save_imported_settings,
             commands::set_manager_agent_focus,
+            commands::set_active_tool,
             commands::list_tools,
             commands::test_vlm,
             provider_lookup_commands::fetch_provider_models,
@@ -623,6 +629,10 @@ pub fn run() {
             gateway_commands::cancel_gateway_provider_test,
             gateway_commands::probe_gateway_model_reasoning_levels,
             gateway_commands::cancel_gateway_model_reasoning_probe,
+            fingerprint_commands::get_fingerprint_bank_status,
+            fingerprint_commands::refresh_fingerprint_bank,
+            fingerprint_commands::run_gateway_model_fingerprint,
+            fingerprint_commands::cancel_gateway_model_fingerprint,
             gateway_commands::refresh_gateway_reset_credits,
             gateway_commands::consume_gateway_reset_card,
             gateway_commands::abandon_gateway_reset_operation,
@@ -650,6 +660,7 @@ pub fn run() {
             gateway_commands::save_agent_config,
             gateway_commands::read_relay_common_config,
             gateway_commands::load_gateway_usage,
+            gateway_commands::load_codex_session_usage,
             gateway_commands::clear_gateway_usage,
             gateway_commands::load_gateway_balances,
             gateway_commands::probe_gateway_provider_billing,
@@ -786,6 +797,7 @@ pub fn run() {
             commands::inspect_skill_repo,
             commands::delete_skill_repo,
             commands::open_external_url,
+            commands::open_local_project_thread,
             skydive::check_chatgpt_skydive,
             skydive::open_chatgpt_skydive,
             vscode_claude::launch_vscode_claude,
@@ -897,6 +909,11 @@ pub fn run() {
                 if start_shutdown {
                     auto_takeover::stop_supervisor();
                     claude_auto_takeover::stop_supervisor();
+                    cu_pip::stop();
+                    computer_use_commands::stop_preview();
+                    commands::stop_weixin_connect_for_exit();
+                    gateway_commands::stop_model_watch();
+                    global_dictation::stop();
                     let app = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         // 最先释放 Skydive 透明路由租约并恢复系统网络，避免被后续慢任务拖入 10s 强杀。
@@ -1399,6 +1416,7 @@ fn register_main_window_events<R: tauri::Runtime>(window: tauri::WebviewWindow<R
             let _ = close_event_window.show();
             let _ = close_event_window.hide();
             sync_webview_visibility(&close_event_window, false);
+            ACTIVATION_REQUESTS.note_hidden(read_window_activation_request);
             set_manager_activation_policy(&close_event_app, false);
             // 轻量模式：先隐藏，稍后销毁窗口释放 WebView 内存；关掉开关时只隐藏（#2677）。
             lightweight::schedule_release(&close_event_app);
@@ -1420,6 +1438,7 @@ fn manager_hide_to_tray<R: tauri::Runtime>(window: tauri::WebviewWindow<R>) {
     lightweight::remember_geometry(&window);
     let _ = window.hide();
     sync_webview_visibility(&window, false);
+    ACTIVATION_REQUESTS.note_hidden(read_window_activation_request);
     set_manager_activation_policy(&app_handle, false);
     lightweight::schedule_release(app_handle);
 }
@@ -1630,18 +1649,23 @@ fn window_activation_request_path() -> std::path::PathBuf {
     ))
 }
 
+fn read_window_activation_request() -> Vec<u8> {
+    std::fs::read(window_activation_request_path()).unwrap_or_default()
+}
+
 fn start_window_activation_listener(app: tauri::AppHandle) {
-    let path = window_activation_request_path();
-    let mut previous = std::fs::read(&path).unwrap_or_default();
+    ACTIVATION_REQUESTS.ignore_existing(read_window_activation_request);
     std::thread::spawn(move || {
         while !SHUTDOWN_STARTED.load(Ordering::SeqCst) {
             std::thread::sleep(std::time::Duration::from_millis(300));
-            let current = std::fs::read(&path).unwrap_or_default();
-            if !current.is_empty() && current != previous {
-                previous = current;
+            if let Some(pending) = ACTIVATION_REQUESTS.take_new(read_window_activation_request) {
                 let app = app.clone();
                 let handle = app.clone();
                 let _ = handle.run_on_main_thread(move || {
+                    // 排到主线程之前用户又关了窗口：以用户的操作为准。
+                    if !ACTIVATION_REQUESTS.is_current(pending) {
+                        return;
+                    }
                     show_main_window(&app);
                     let _ = app.emit(MANAGER_NAVIGATION_EVENT, ());
                 });
@@ -1675,7 +1699,12 @@ fn install_panic_logger() {
     }));
 }
 
-fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPortGuard> {
+struct SingleInstanceGuard {
+    _port_guard: Option<codex_plus_core::ports::LoopbackPortGuard>,
+    _fallback_lock_file: Option<std::fs::File>,
+}
+
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
     match codex_plus_core::ports::acquire_resilient_loopback_port_guard(
         codex_plus_core::ports::manager_guard_port(),
     ) {
@@ -1689,7 +1718,10 @@ fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPor
                     }),
                 );
             }
-            Some(guard)
+            Some(SingleInstanceGuard {
+                _port_guard: Some(guard),
+                _fallback_lock_file: None,
+            })
         }
         Err(error)
             if matches!(
@@ -1714,14 +1746,65 @@ fn acquire_single_instance_guard() -> Option<codex_plus_core::ports::LoopbackPor
                     "error": error.to_string()
                 }),
             );
-            match std::net::TcpListener::bind(("127.0.0.1", 0)) {
-                Ok(listener) => Some(codex_plus_core::ports::LoopbackPortGuard::listener(
-                    listener,
-                )),
+            // 禁止退化到无互斥约束的随机端口 `127.0.0.1:0`；改用状态目录内的 OS 排他文件锁守住单实例语义。
+            let state_dir = codex_plus_core::paths::default_app_state_dir();
+            if let Err(dir_error) = std::fs::create_dir_all(&state_dir) {
+                let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                    "manager.guard_fallback_failed",
+                    serde_json::json!({
+                        "error": dir_error.to_string()
+                    }),
+                );
+                return None;
+            }
+            let lock_path = state_dir.join("manager-instance.lock");
+            let file = match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&lock_path)
+            {
+                Ok(file) => file,
                 Err(fallback_error) => {
                     let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
                         "manager.guard_fallback_failed",
                         serde_json::json!({
+                            "lock_path": lock_path,
+                            "error": fallback_error.to_string()
+                        }),
+                    );
+                    return None;
+                }
+            };
+            match file.try_lock() {
+                Ok(()) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.guard_file_lock_fallback",
+                        serde_json::json!({
+                            "lock_path": lock_path
+                        }),
+                    );
+                    Some(SingleInstanceGuard {
+                        _port_guard: None,
+                        _fallback_lock_file: Some(file),
+                    })
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.already_running",
+                        serde_json::json!({
+                            "lock_path": lock_path
+                        }),
+                    );
+                    focus_existing_manager_window();
+                    None
+                }
+                Err(std::fs::TryLockError::Error(fallback_error)) => {
+                    let _ = codex_plus_core::diagnostic_log::append_diagnostic_log(
+                        "manager.guard_fallback_failed",
+                        serde_json::json!({
+                            "lock_path": lock_path,
                             "error": fallback_error.to_string()
                         }),
                     );

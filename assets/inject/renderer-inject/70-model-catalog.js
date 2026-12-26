@@ -33,6 +33,7 @@
     settingsKey: previousCodexModelCatalogRuntime?.settingsKey || "",
     // 当前成功快照是在哪套供应商 / 目录指纹下读到的；判断不出归属时为空。
     catalogIdentity: previousCodexModelCatalogRuntime?.catalogIdentity || "",
+    inFlightIdentity: previousCodexModelCatalogRuntime?.inFlightIdentity || "",
     retryAt: previousCodexModelCatalogRuntime?.retryAt || 0,
     failure: previousCodexModelCatalogRuntime?.failure || null,
     modelListRequests: previousCodexModelCatalogRuntime?.modelListRequests || new Map(),
@@ -42,6 +43,7 @@
     patchMcp: patchMcpModelResponseData,
     resetAgentDefault: handleGatewayAgentReset,
     refresh: () => loadCodexModelCatalog(true),
+    installAppServerClientPrototypePatch: () => installCodexAppServerClientPrototypePatch(),
   };
   window.__codexPlusModelCatalogRuntime = codexModelCatalogRuntime;
   let codexModelWhitelistRefreshTimer = 0;
@@ -235,6 +237,7 @@
       if (!Array.isArray(key) || !key.some((part) => typeof part === "string"
           && /^(models|model-list|list-models-for-host|available-models)$/u.test(part))) continue;
       if (!key.some((part) => part === "local" || part?.hostId === "local")) continue;
+      if (key[0] === "models" && key[1] === "list" && key[3] === "team") continue;
       try {
         Promise.resolve(client.invalidateQueries({ queryKey: key, exact: true }))
           .catch(() => {});
@@ -280,6 +283,7 @@
       codexModelCatalogRuntime.settingsKey = codexModelSettingsKey(codexPlusBackendSettings);
       identity = codexModelCatalogIdentity(codexPlusBackendSettings);
     }
+    codexModelCatalogRuntime.inFlightIdentity = identity;
     let failedCatalog = null;
     const request = readCodexAppServerPreparation("/codex-model-catalog", {}, timeoutMs)
       .then(async (result) => {
@@ -314,7 +318,8 @@
         const previousMetadata = previousCatalog.modelMetadata || previousCatalog.model_metadata || {};
         const nextMetadata = nextCatalog.modelMetadata || nextCatalog.model_metadata || {};
         const groupNamesChanged = Object.entries(nextMetadata).some(([model, metadata]) =>
-          model.startsWith("group/") && metadata?.displayName !== previousMetadata[model]?.displayName);
+          codexPlusIsModelGroup(model, metadata?.codex_plus_group_id)
+            && metadata?.displayName !== previousMetadata[model]?.displayName);
         window.__codexPlusModelPickerGroupsRuntime?.catalogChanged?.(previousCatalog, nextCatalog);
         codexModelCatalog = codexModelCatalogRuntime.catalog = nextCatalog;
         codexModelCatalogRuntime.catalogIdentity = identity;
@@ -361,7 +366,10 @@
         return failure;
       })
       .finally(() => {
-        if (codexModelCatalogPromise === request) codexModelCatalogPromise = null;
+        if (codexModelCatalogPromise === request) {
+          codexModelCatalogPromise = null;
+          codexModelCatalogRuntime.inFlightIdentity = "";
+        }
       });
     codexModelCatalogPromise = request;
     return codexModelCatalogPromise;
@@ -378,6 +386,11 @@
     return value && typeof value === "object" ? value : null;
   }
 
+  // 含中文的路由会编码为 cpx-route-*，供应商也可能有这种别名。用目录的组标识区分，兼容旧目录。
+  function codexPlusIsModelGroup(slug, groupId) {
+    return groupId === "codex-plus-gateway-groups" || slug?.startsWith("group/");
+  }
+
   function syncCodexPlusGroupModelQueries() {
     if (!codexPlusModelUnlockEnabled()) return;
     const client = findCodexQueryClient();
@@ -388,7 +401,7 @@
     });
     for (const query of queries) {
       const response = query.state.data;
-      if (!Array.isArray(response?.data)) continue;
+      if (!modelArrayLooksPatchable(response?.data, true)) continue;
       const models = [...response.data];
       const previous = codexPlusModelCollectionSnapshots.get(response.data);
       if (previous) codexPlusModelCollectionSnapshots.set(models, { ...previous });
@@ -397,9 +410,8 @@
       // 与包装路径的结果一致。patchModelArray 只替换元素、不改原生对象，重复执行不再变化。
       let changed = patchModelArray(models, true, "local");
       models.forEach((model, index) => {
-        if (!model.model.startsWith("group/")) return;
         const metadata = codexPlusModelMetadata(model.model);
-        if (!metadata) return;
+        if (!metadata || !codexPlusIsModelGroup(model.model, metadata.codex_plus_group_id)) return;
         const next = { ...model };
         for (const key of ["displayName", "description"]) {
           if (typeof metadata[key] === "string" && metadata[key]) next[key] = metadata[key];
@@ -829,14 +841,15 @@
     let changed = prepareModelCollection(models, allowed, hostId, agentDefault);
     const customModels = codexPlusModelNames();
     if (!customModels.length) return changed;
+    const existing = new Map(models.map((item) => [item.model, item]));
     if (allowed) {
-      const retained = models.filter((item) => allowed.has(item.model));
+      // 翻页客户端会把补齐的首页与后续原生页拼在一起。同一路由保留后页的原生描述符和首次出现的顺序。
+      const retained = [...existing.values()].filter((item) => allowed.has(item.model));
       if (retained.length !== models.length) {
         models.splice(0, models.length, ...retained);
         changed = true;
       }
     }
-    const existing = new Map(models.map((item) => [item.model, item]));
     models.forEach((item, index) => {
       if (customModels.includes(item.model)) {
         const next = { ...item };
@@ -1113,7 +1126,7 @@
   function modelResponseIsComplete(result, params) {
     if (!params || typeof params !== "object") return false;
     if (modelRequestCursor(params) !== null) return false;
-    // Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
+    // 部分 Codex 原生模型菜单只请求首页（cursor=null、limit=100），即使网关目录
     // 超过 100 条带有 nextCursor，也要把本机目录补进这一页，避免后面的
     // 供应商和模型组被整页截掉。分页游标仍由 Codex 自己继续处理。
     return true;
@@ -1346,16 +1359,39 @@
     return snapshot;
   }
 
-  async function codexThreadRuntimeContext(params, useThreadOverride = false) {
-    const catalog = codexModelCatalogSnapshotAfterFailure(
-      await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
+  async function codexThreadRuntimeContext(params, useThreadOverride = false, allowFreshCache = false) {
+    const { threadId, model } = codexThreadModelRequestState("", params);
+    let catalog = null;
+    // turn/start 热路径：目录 10 秒内已刷新且归属指纹未变、目标模型已在运行时目录中，
+    // 直接复用内存快照（或合并同指纹在途请求），避免切模型后发送前再阻塞一次 /codex-model-catalog IPC。
+    if (allowFreshCache && typeof codexPlusBackendSettingsLoaded !== "undefined" && codexPlusBackendSettingsLoaded === true) {
+      const currentIdentity = typeof codexModelCatalogIdentity === "function"
+        ? codexModelCatalogIdentity(codexPlusBackendSettings) : "";
+      if (currentIdentity && typeof codexModelCatalogRuntime === "object" && codexModelCatalogRuntime) {
+        const freshEnough = typeof codexModelCatalogLoadedAt === "number"
+          && codexModelCatalogLoadedAt > 0 && Date.now() - codexModelCatalogLoadedAt < 10000;
+        const snapshot = codexModelCatalog;
+        const requestedModel = model || snapshot?.model || "";
+        if (freshEnough && snapshot?.status === "ok" && snapshot.runtimeContext?.status === "ok"
+            && codexModelCatalogRuntime.catalogIdentity === currentIdentity
+            && requestedModel && Object.hasOwn(snapshot.runtimeContext.models || {}, requestedModel)) {
+          catalog = snapshot;
+        } else if (typeof codexModelCatalogPromise !== "undefined" && codexModelCatalogPromise
+            && codexModelCatalogRuntime.inFlightIdentity === currentIdentity) {
+          catalog = codexModelCatalogSnapshotAfterFailure(await codexModelCatalogPromise);
+        }
+      }
+    }
+    if (!catalog) {
+      catalog = codexModelCatalogSnapshotAfterFailure(
+        await loadCodexModelCatalog(true, codexBridgePreparationReadTimeoutMs));
+    }
     const runtime = catalog.runtimeContext;
     if (!runtime && catalog.status === "failed") {
       throw new Error(catalog.message || "读取上下文配置失败，请稍后重新发送");
     }
     if (!runtime) return null;
     if (runtime.status !== "ok") throw new Error(runtime.message || "读取上下文配置失败，请稍后重新发送");
-    const { threadId, model } = codexThreadModelRequestState("", params);
     return codexThreadContextFromCatalog(runtime, useThreadOverride ? threadId : "", model || catalog.model);
   }
 
@@ -1527,11 +1563,15 @@
     if (contexts.size > 256) contexts.delete(contexts.keys().next().value);
   }
 
-  // 上下文刷新卸载等待上限：无手动覆盖时刷新仅作优化，短等即放行；有覆盖时尽快给出准确提示。
+  // 上下文刷新卸载等待上限：无手动覆盖时刷新仅作优化，快轮询短等即放行；有覆盖时尽快给出准确提示。
   const codexContextUnloadWaitOptions = (hasOverride) => ({
-    timeoutMs: window.__codexPlusContextUnloadTimeoutMs ?? (hasOverride ? 5000 : 3000),
-    pollMs: window.__codexPlusContextUnloadPollMs ?? 300,
+    timeoutMs: window.__codexPlusContextUnloadTimeoutMs ?? (hasOverride ? 5000 : 1200),
+    pollMs: window.__codexPlusContextUnloadPollMs ?? 50,
+    maxPollMs: window.__codexPlusContextUnloadPollMs ?? 200,
   });
+  // 已加载会话一次卸载超时后，说明服务端/桌面端仍持有该会话（如 60s 空闲延迟或其它订阅者），
+  // 同一打开期内再切到别的模型也不必重复触发 unsubscribe + 等待，待自然卸载（notLoaded）后自动清除。
+  const codexContextUnloadBlockedMarker = "__unload_blocked__";
 
   async function refreshCodexThreadModelBeforeTurn(client, originalSendRequest, method, params, options) {
     if (method === "send-cli-request-for-host" && params?.method) {
@@ -1545,7 +1585,7 @@
         || !codexPerModelContextEnabled()) return null;
     const { threadId } = codexThreadModelRequestState(method, params);
     if (!threadId) return null;
-    const context = await codexThreadRuntimeContext(params, true);
+    const context = await codexThreadRuntimeContext(params, true, true);
     if (!context) return null;
     const hasOverride = context.override !== null;
     const contexts = window.__codexPlusThreadContexts ||= new Map();
@@ -1616,9 +1656,11 @@
         return null;
       }
       loadedBeforeRefresh = read.thread.status.type !== "notLoaded";
-      // 同一已加载会话此前在无手动覆盖下刷新失败时，后续发送不再重复卸载等待；
-      // 会话自然卸载（notLoaded）后清掉标记，走下方冷恢复路径立即用上新配置。
-      if (!hasOverride && loadedBeforeRefresh && skipped.get(threadId) === skipKey) {
+      // 同一已加载会话此前在无手动覆盖下刷新失败或卸载被占用时，后续发送（含再切其它模型）
+      // 不再重复卸载等待；会话自然卸载（notLoaded）后清掉标记，走下方冷恢复路径立即用上新配置。
+      const skippedEntry = skipped.get(threadId);
+      if (!hasOverride && loadedBeforeRefresh
+          && (skippedEntry === skipKey || skippedEntry === codexContextUnloadBlockedMarker)) {
         return false;
       }
       if (!loadedBeforeRefresh) {
@@ -1699,6 +1741,7 @@
         // Unsubscribe only drops this connection's subscription. A warm resume ignores config overrides.
         const waitOptions = codexContextUnloadWaitOptions(hasOverride);
         const unloadDeadline = Date.now() + waitOptions.timeoutMs;
+        let pollDelay = waitOptions.pollMs;
         let unloaded = false;
         for (;;) {
           const loaded = await originalSendRequest("thread/loaded/list", {}, recoveryOptions);
@@ -1715,7 +1758,8 @@
             break;
           }
           if (Date.now() >= unloadDeadline) break;
-          await new Promise((resolve) => setTimeout(resolve, waitOptions.pollMs));
+          await new Promise((resolve) => setTimeout(resolve, pollDelay));
+          pollDelay = Math.min(waitOptions.maxPollMs ?? waitOptions.pollMs, pollDelay + 50);
         }
         if (!unloaded) {
           const unloadError = new Error(_ctxL(
@@ -1757,8 +1801,12 @@
       await restoreSubscription();
       if (!hasOverride) {
         // 无手动覆盖时刷新仅作优化：任何步骤失败都放行原生发送，用当前已加载配置继续。
+        // 若卸载超时，按线程级标记免去后续再切模型时重复等待，待线程自然卸载后自动恢复。
         if (loadedBeforeRefresh) {
-          skipped.set(threadId, skipKey);
+          skipped.set(
+            threadId,
+            error?.code === "CONTEXT_UNLOAD_TIMEOUT" ? codexContextUnloadBlockedMarker : skipKey,
+          );
           if (skipped.size > 256) skipped.delete(skipped.keys().next().value);
         }
         sendCodexPlusDiagnostic("thread_model_context_refresh_failed", {
@@ -1815,6 +1863,11 @@
         (nextOptions) => originalSendRequest(method, params, nextOptions), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
+      if (requestMethod === "account/logout"
+          && typeof codexPlusInterceptManagedLogout === "function"
+          && codexPlusInterceptManagedLogout("rpc")) {
+        return {};
+      }
       let providerRefreshFailed = false;
       const managedAggregateTurn = requestMethod === "turn/start"
         && client.hostId === "local" && !!codexManagedSessionConnection();
@@ -2073,6 +2126,11 @@
         (nextOptions) => originalSendRequest.call(client, method, params, nextOptions), client.hostId);
       if (managed) return await managed;
       const requestMethod = appServerModelRequestMethod(String(method || ""), params);
+      if (requestMethod === "account/logout"
+          && typeof codexPlusInterceptManagedLogout === "function"
+          && codexPlusInterceptManagedLogout("rpc")) {
+        return {};
+      }
       let providerRefreshFailed = false;
       const managedAggregateTurn = requestMethod === "turn/start"
         && client.hostId === "local" && !!codexManagedSessionConnection();

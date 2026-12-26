@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::settings::{RelayHeaderKeyValue, RelayProfile, RelayProtocol};
 
@@ -370,7 +371,7 @@ pub struct CatalogEntry {
     pub id: String,
     pub route: Option<Route>,
     pub deprecated: bool,
-    /// 免费模型只对 OpenCode 自己的客户端开放。
+    /// models.dev 将输入、输出成本均标为零，或模型 ID 以 `-free` 结尾。
     pub free: bool,
 }
 
@@ -464,11 +465,11 @@ pub fn guess_route(plan: Plan, model: &str) -> Option<Route> {
 
 /* —————————————— 目录缓存 —————————————— */
 
-type Routes = HashMap<String, Option<Route>>;
+type Routes = HashMap<String, CatalogEntry>;
 
 #[derive(Default)]
 struct Cache {
-    /// 按网关的模型 → 去处；从磁盘上的 models.dev 缓存读出。
+    /// 按网关缓存 models.dev 的模型目录条目。
     go: Option<Routes>,
     zen: Option<Routes>,
     /// 磁盘缓存的修改时间，变了就重读。
@@ -484,13 +485,12 @@ fn route_cache() -> &'static Mutex<Cache> {
 fn routes_of(entries: Vec<CatalogEntry>) -> Routes {
     entries
         .into_iter()
-        .map(|entry| (entry.id, entry.route))
+        .map(|entry| (entry.id.clone(), entry))
         .collect()
 }
 
-/// 从磁盘上的 models.dev 缓存（价格表共用的那份）里查某个模型的去处。
-/// `Some(None)` 表示目录里有这个模型但协议不支持；`None` 表示目录里没有（或还没有缓存）。
-fn cached_route(plan: Plan, model: &str) -> Option<Option<Route>> {
+/// 从磁盘上的 models.dev 缓存（价格表共用的那份）里查某个模型条目。
+fn cached_entry(plan: Plan, model: &str) -> Option<CatalogEntry> {
     let path = crate::model_pricing::cache_path();
     let stamp = std::fs::metadata(&path)
         .and_then(|meta| meta.modified())
@@ -531,34 +531,95 @@ fn cached_route(plan: Plan, model: &str) -> Option<Option<Route>> {
 
 /// 某个模型的去处：先查目录，目录里没有就推断。Err 表示这个模型在网关里走不了。
 pub fn route_for(plan: Plan, model: &str) -> Result<Route, String> {
-    let route = match cached_route(plan, model) {
-        Some(route) => route,
+    let route = match cached_entry(plan, model) {
+        Some(entry) => entry.route,
         None => guess_route(plan, model),
     };
     route.ok_or_else(|| format!("OpenCode 的 {model} 只走 Google Gemini 接口，本地服务暂不支持"))
 }
 
-/// 「从上游获取模型」：网关能用的模型（排除已下线、免费、Gemini）。读不到目录时返回 Err。
+/// 判断是否为 OpenCode Zen 免费模型的「仅限 OpenCode 官方客户端」429 拒绝（#3939）。
+///
+/// 上游对非官方客户端调用 Zen 免费模型固定返回 `429 FreeUsageLimitError`（提示
+/// `Free models work in OpenCode`）；这不是用户的额度耗尽或瞬时限流，不应触发退避重试或误伤付费 Key 冷却。
+pub(crate) fn is_zen_free_client_restriction(status: u16, body: &[u8]) -> bool {
+    if status != 429 {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&body[..body.len().min(16 * 1024)]).to_ascii_lowercase();
+    text.contains("freeusagelimiterror")
+        || text.contains("free models work in opencode")
+        || (text.contains("free usage limit") && text.contains("opencode.ai"))
+}
+
+/// 为 OpenCode Zen 免费模型 429 补充清晰提示，同时保留原始错误信息。
+pub(crate) fn format_zen_free_restriction_body(model: &str, original_body: &[u8]) -> Vec<u8> {
+    let original = serde_json::from_slice::<Value>(original_body)
+        .ok()
+        .and_then(|value| {
+            let error = value.get("error").unwrap_or(&value);
+            error
+                .as_str()
+                .or_else(|| error.get("message").and_then(Value::as_str))
+                .or_else(|| value.get("message").and_then(Value::as_str))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(original_body).trim().to_string());
+    let detail = if original.is_empty() {
+        String::new()
+    } else {
+        format!("（上游返回：{original}）")
+    };
+    let message = format!(
+        "OpenCode Zen 免费模型「{model}」仅限 OpenCode 官方客户端使用，第三方客户端会被上游以 429 FreeUsageLimitError 拒绝；请改用 OpenCode Zen 付费模型或 OpenCode Go 套餐模型。{detail}"
+    );
+    serde_json::to_vec(&json!({
+        "error": {
+            "type": "FreeUsageLimitError",
+            "code": "opencode_zen_free_client_only",
+            "message": message,
+        }
+    }))
+    .unwrap_or_else(|_| original_body.to_vec())
+}
+
+/// 「从上游获取模型」：网关能用的模型（排除已下线、Gemini 与仅限 OpenCode 客户端的 Zen 免费模型）。
+/// 读不到目录时返回 Err。
 pub async fn catalog_models(plan: Plan) -> anyhow::Result<Vec<String>> {
     crate::model_pricing::load_catalog(false).await?;
     let text = std::fs::read_to_string(crate::model_pricing::cache_path())?;
     let root: Value = serde_json::from_str(&text)?;
-    Ok(usable_models(&parse_catalog(&root, plan)))
+    Ok(models_for_plan(&root, plan))
 }
 
 pub fn usable_models(entries: &[CatalogEntry]) -> Vec<String> {
+    usable_models_for_plan(entries, Plan::Go)
+}
+
+fn usable_models_for_plan(entries: &[CatalogEntry], plan: Plan) -> Vec<String> {
     entries
         .iter()
-        .filter(|entry| !entry.deprecated && !entry.free && entry.route.is_some())
+        .filter(|entry| {
+            !entry.deprecated
+                && entry.route.is_some()
+                && (plan != Plan::Zen || !entry.free)
+        })
         .map(|entry| entry.id.clone())
         .collect()
+}
+
+fn models_for_plan(root: &Value, plan: Plan) -> Vec<String> {
+    // OpenCode Zen 免费模型仅开放给 OpenCode 官方客户端（非官方客户端返回 429 FreeUsageLimitError），
+    // 因此 Zen 列表默认排除免费模型，Go 列表也不再混入 Zen 免费模型（#3939）。
+    let mut models = usable_models_for_plan(&parse_catalog(root, plan), plan);
+    models.sort();
+    models.dedup();
+    models
 }
 
 /* —————————————— 会话 id —————————————— */
 
 const BASE62: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-/// 记住多少个对话的会话 id。
-const KEEP_SESSIONS: usize = 1000;
 
 /// OpenCode 生成会话 id 的格式：`ses_` + 12 位十六进制（毫秒时间 × 0x1000 + 计数，按位取反让新的排前面）
 /// + 14 位 base62 随机字符。
@@ -590,7 +651,22 @@ fn new_session_id() -> String {
     format!("ses_{current:012x}{tail}")
 }
 
-/// 同一个对话（`seed`）每一轮用同一个会话 id；没有 seed 时每次新给一个。
+/// 基于会话种子确定性派生 OpenCode `ses_` 格式 ID：同一对话跨重启、跨进程、超千会话始终一致，
+/// 避免内存映射清空或重启后 `x-opencode-session` 漂移导致上游缓存失效（#3933）。
+fn deterministic_session_id(seed: &str) -> String {
+    let digest = Sha256::digest(format!("codexpp:opencode-session:v1:{seed}").as_bytes());
+    let mut hex_part = String::with_capacity(12);
+    for byte in &digest[..6] {
+        hex_part.push_str(&format!("{byte:02x}"));
+    }
+    let tail: String = digest[6..20]
+        .iter()
+        .map(|byte| BASE62[*byte as usize % BASE62.len()] as char)
+        .collect();
+    format!("ses_{hex_part}{tail}")
+}
+
+/// 同一个对话（`seed`）每一轮用同一个确定性会话 id；没有 seed 时每次新给一个。
 pub fn session_id(seed: Option<&str>) -> String {
     let Some(seed) = seed.map(str::trim).filter(|seed| !seed.is_empty()) else {
         return new_session_id();
@@ -598,32 +674,73 @@ pub fn session_id(seed: Option<&str>) -> String {
     if seed.starts_with("ses_") {
         return seed.to_string();
     }
-    static SESSIONS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
-    let mut sessions = SESSIONS
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(id) = sessions.get(seed) {
-        return id.clone();
+    deterministic_session_id(seed)
+}
+
+fn is_explicit_custom_session(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.starts_with("ses_") {
+        return false;
     }
-    if sessions.len() >= KEEP_SESSIONS {
-        sessions.clear();
+    // 未展开的模板占位符（如 `{client_header:x-conversation-id}`）不能当作字面量发给上游。
+    !(trimmed.starts_with('{') && trimmed.ends_with('}'))
+}
+
+fn responses_compatible_base_url(source: &str, plan: Plan, route_base_url: &str) -> String {
+    let trimmed = source.trim().trim_end_matches('#').trim_end_matches('/');
+    let rest = trimmed.split_once("://").map_or(trimmed, |(_, rest)| rest);
+    let path = rest.split_once('/').map_or("", |(_, path)| path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let is_non_openai_endpoint = segments
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case("anthropic") || s.eq_ignore_ascii_case("google"));
+    if !is_non_openai_endpoint
+        && segments
+            .last()
+            .is_some_and(|last| last.eq_ignore_ascii_case("v1") || last.eq_ignore_ascii_case("responses"))
+    {
+        return trimmed.to_string();
     }
-    let id = new_session_id();
-    sessions.insert(seed.to_string(), id.clone());
-    id
+    if !is_non_openai_endpoint
+        && segments.first().is_some_and(|s| s.eq_ignore_ascii_case("zen"))
+        && let Some(default_base) = base_url_of(plan.catalog_id())
+    {
+        return default_base.to_string();
+    }
+    route_base_url.to_string()
 }
 
 /// 发往 OpenCode 网关前：按模型换成它所在的协议和地址，并带上会话头。不是 OpenCode 的地址原样返回。
 pub fn prepare(relay: &mut RelayProfile, model: &str, seed: Option<&str>) -> Result<(), String> {
-    let Some(plan) = plan_of(source_base_url(relay)) else {
+    let source = source_base_url(relay).to_string();
+    let Some(plan) = plan_of(&source) else {
         return Ok(());
     };
+    let configured_protocol = relay.protocol_for_model(model);
     let route = route_for(plan, model)?;
-    relay.protocol = route.protocol;
-    relay.base_url = route.base_url;
+    // 用户为 OpenCode Go / Zen 的 OpenAI 兼容模型配置了 Responses 协议时，
+    // 保留 Responses 与 Responses 兼容入口地址，避免在聚合模式下被强制降级成
+    // Chat Completions 导致上游提示词缓存命中率骤降（#3933）；
+    // Anthropic 专属模型（Claude / MiniMax / 部分 Qwen）仍须切到 AnthropicMessages。
+    if configured_protocol == RelayProtocol::Responses
+        && route.protocol == RelayProtocol::ChatCompletions
+    {
+        relay.protocol = RelayProtocol::Responses;
+        relay.base_url = responses_compatible_base_url(&source, plan, &route.base_url);
+    } else {
+        relay.protocol = route.protocol;
+        relay.base_url = route.base_url;
+    }
     relay.upstream_base_url.clear();
-    let id = session_id(seed);
+    // 清理旧的逐模型协议覆盖，避免 protocol_proxy 按陈旧 model_protocols 改回与新 base_url 冲突的协议（#3933）。
+    relay.model_protocols.clear();
+    let custom_session = relay
+        .custom_headers
+        .iter()
+        .find(|header| header.key.eq_ignore_ascii_case("x-opencode-session"))
+        .map(|header| header.value.trim().to_string())
+        .filter(|value| is_explicit_custom_session(value));
+    let id = custom_session.unwrap_or_else(|| session_id(seed));
     relay.custom_headers.retain(|header| {
         !header.key.eq_ignore_ascii_case("x-opencode-session")
             && !header.key.eq_ignore_ascii_case("x-opencode-session-id")
@@ -772,7 +889,7 @@ mod tests {
         assert_eq!(route("gemini-4-argon"), None);
         assert_eq!(
             usable_models(&entries),
-            vec!["glm-5.3", "gpt-6-luna", "minimax-m3"]
+            vec!["beam-free", "glm-5.3", "gpt-6-luna", "minimax-m3"]
         );
 
         assert_eq!(
@@ -791,14 +908,73 @@ mod tests {
     }
 
     #[test]
-    fn prepare_switches_protocol_and_adds_the_session() {
+    fn zen_free_models_are_filtered_from_zen_and_not_merged_into_go() {
+        let root = json!({
+            "opencode-go": {
+                "npm": "@ai-sdk/openai",
+                "api": "https://opencode.ai/inference/go/openai/v1",
+                "models": {
+                    "go-free": {"id": "go-free", "cost": {"input": 0, "output": 0}},
+                    "shared-free": {"id": "shared-free", "cost": {"input": 0, "output": 0}},
+                    "old-free": {"id": "old-free", "status": "deprecated", "cost": {"input": 0, "output": 0}},
+                    "go-paid": {"id": "go-paid", "cost": {"input": 1, "output": 2}},
+                    "go-gemini": {"id": "go-gemini", "provider": {"npm": "@ai-sdk/google"}}
+                }
+            },
+            "opencode": {
+                "npm": "@ai-sdk/openai",
+                "api": "https://opencode.ai/inference/openai/v1",
+                "models": {
+                    "big-pickle": {"id": "big-pickle", "cost": {"input": 0, "output": 0}},
+                    "zen-free": {"id": "zen-free", "cost": {"input": 0, "output": 0}},
+                    "subq-savant-1.4-free": {"id": "subq-savant-1.4-free", "cost": {"input": 0, "output": 0}},
+                    "zen-paid": {"id": "zen-paid", "cost": {"input": 1, "output": 2}},
+                    "zen-old-free": {"id": "zen-old-free", "status": "deprecated", "cost": {"input": 0, "output": 0}}
+                }
+            }
+        });
+
+        // #3939：Go 仅保留 Go 自身可用模型，不再并入 Zen 免费模型；Zen 过滤仅限官方客户端的免费模型。
+        assert_eq!(
+            models_for_plan(&root, Plan::Go),
+            vec!["go-free", "go-paid", "shared-free"]
+        );
+        assert_eq!(models_for_plan(&root, Plan::Zen), vec!["zen-paid"]);
+    }
+
+    #[test]
+    fn detects_zen_free_client_restriction_errors() {
+        let body = br#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going"}}"#;
+        assert!(is_zen_free_client_restriction(429, body));
+        assert!(!is_zen_free_client_restriction(400, body));
+        assert!(!is_zen_free_client_restriction(
+            429,
+            br#"{"error":{"type":"rate_limit_error","message":"Too many requests"}}"#
+        ));
+        let formatted = format_zen_free_restriction_body("big-pickle", body);
+        let parsed: Value = serde_json::from_slice(&formatted).unwrap();
+        assert_eq!(parsed["error"]["code"], "opencode_zen_free_client_only");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("仅限 OpenCode 官方客户端")
+        );
+    }
+
+    #[test]
+    fn prepare_switches_protocol_clears_stale_model_protocols_and_keeps_explicit_session() {
         let mut relay = RelayProfile {
             base_url: "https://opencode.ai/zen/go/v1".into(),
             protocol: RelayProtocol::ChatCompletions,
+            model_protocols: [("claude-haiku-5-5".into(), RelayProtocol::ChatCompletions)]
+                .into_iter()
+                .collect(),
             ..RelayProfile::default()
         };
         prepare(&mut relay, "claude-haiku-5-5", Some("conv-1")).unwrap();
         assert_eq!(relay.protocol, RelayProtocol::AnthropicMessages);
+        assert!(relay.model_protocols.is_empty());
         assert!(
             relay
                 .base_url
@@ -815,7 +991,11 @@ mod tests {
             session.starts_with("ses_") && session.len() == 4 + 12 + 14,
             "{session}"
         );
-        // 同一个对话下一轮还是同一个会话。
+        // 确定性派生：同一个对话种子始终产出同一个 ses_ ID（跨重启一致）。
+        assert_eq!(session_id(Some("conv-1")), session);
+        assert_eq!(deterministic_session_id("conv-1"), session);
+        assert_ne!(session_id(Some("conv-2")), session);
+
         let mut again = relay.clone();
         prepare(&mut again, "claude-haiku-5-5", Some("conv-1")).unwrap();
         assert_eq!(
@@ -826,8 +1006,44 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(session_id(Some("conv-1")), session);
-        assert_ne!(session_id(Some("conv-2")), session);
+
+        // 显式自定义 x-opencode-session（非模板占位符、非 ses_）在聚合模式下予以保留；
+        // 未展开占位符 `{client_header:...}` 则替换为稳定的 ses_ 会话 ID。
+        let mut explicit = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            custom_headers: vec![RelayHeaderKeyValue {
+                key: "x-opencode-session".into(),
+                value: "my-fixed-session".into(),
+            }],
+            ..RelayProfile::default()
+        };
+        prepare(&mut explicit, "deepseek-v4.1-flash", Some("conv-1")).unwrap();
+        assert_eq!(
+            explicit
+                .custom_headers
+                .iter()
+                .find(|h| h.key == "x-opencode-session")
+                .map(|h| h.value.as_str()),
+            Some("my-fixed-session")
+        );
+
+        let mut placeholder = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            custom_headers: vec![RelayHeaderKeyValue {
+                key: "x-opencode-session".into(),
+                value: "{client_header:x-conversation-id}".into(),
+            }],
+            ..RelayProfile::default()
+        };
+        prepare(&mut placeholder, "deepseek-v4.1-flash", Some("conv-1")).unwrap();
+        assert_eq!(
+            placeholder
+                .custom_headers
+                .iter()
+                .find(|h| h.key == "x-opencode-session")
+                .map(|h| h.value.as_str()),
+            Some(session.as_str())
+        );
 
         let mut other = RelayProfile {
             base_url: "https://api.deepseek.com/v1".into(),
@@ -851,6 +1067,86 @@ mod tests {
         assert_eq!(
             base_url_of("opencode-go"),
             Some("https://opencode.ai/zen/go/v1")
+        );
+    }
+
+    #[test]
+    fn prepare_preserves_responses_for_openai_compatible_models_and_keeps_anthropic_required() {
+        // #3933：用户为 OpenCode Go 配置 Responses 协议时，OpenAI 兼容模型保留 Responses 与兼容地址，
+        // 避免聚合模式强行降级为 ChatCompletions 导致前缀缓存命中率骤降。
+        let mut go_responses = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_responses, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_responses.protocol, RelayProtocol::Responses);
+        assert_eq!(go_responses.base_url, "https://opencode.ai/zen/go/v1");
+        assert!(go_responses.model_protocols.is_empty());
+
+        // 不带 /v1 的 /zen/go 地址归一为 /zen/go/v1。
+        let mut go_short = RelayProfile {
+            base_url: "https://opencode.ai/zen/go".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_short, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_short.protocol, RelayProtocol::Responses);
+        assert_eq!(go_short.base_url, "https://opencode.ai/zen/go/v1");
+
+        // 已是 /inference/go/anthropic/v1 的旧地址不能直接拼 /responses，回退到 OpenAI 兼容入口。
+        let mut go_from_anthropic = RelayProfile {
+            base_url: "https://opencode.ai/inference/go/anthropic/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut go_from_anthropic, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(go_from_anthropic.protocol, RelayProtocol::Responses);
+        assert_eq!(
+            go_from_anthropic.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
+        // 逐模型 model_protocols 指定 Responses 时同样保留 Responses。
+        let mut per_model_responses = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::ChatCompletions,
+            model_protocols: [("deepseek-v4.1-flash".into(), RelayProtocol::Responses)]
+                .into_iter()
+                .collect(),
+            ..RelayProfile::default()
+        };
+        prepare(&mut per_model_responses, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(per_model_responses.protocol, RelayProtocol::Responses);
+        assert_eq!(per_model_responses.base_url, "https://opencode.ai/zen/go/v1");
+
+        // 逐模型显式指定 ChatCompletions 或供应商默认就是 ChatCompletions 时，照常走 ChatCompletions。
+        let mut per_model_chat = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            model_protocols: [("deepseek-v4.1-flash".into(), RelayProtocol::ChatCompletions)]
+                .into_iter()
+                .collect(),
+            ..RelayProfile::default()
+        };
+        prepare(&mut per_model_chat, "deepseek-v4.1-flash", Some("conv-go")).unwrap();
+        assert_eq!(per_model_chat.protocol, RelayProtocol::ChatCompletions);
+        assert_eq!(
+            per_model_chat.base_url,
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+
+        // Anthropic 专属模型（如 Claude）即便供应商配了 Responses，仍必须切到 AnthropicMessages。
+        let mut anthropic_only = RelayProfile {
+            base_url: "https://opencode.ai/zen/go/v1".into(),
+            protocol: RelayProtocol::Responses,
+            ..RelayProfile::default()
+        };
+        prepare(&mut anthropic_only, "claude-haiku-5-5", Some("conv-go")).unwrap();
+        assert_eq!(anthropic_only.protocol, RelayProtocol::AnthropicMessages);
+        assert_eq!(
+            anthropic_only.base_url,
+            "https://opencode.ai/inference/go/anthropic/v1"
         );
     }
 }

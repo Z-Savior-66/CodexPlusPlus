@@ -22,6 +22,7 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { t, tf } from "./i18n";
+import { homePath } from "./lib/utils";
 import { appConfirm } from "./app-dialog";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import {
@@ -486,13 +487,12 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const [previewTab, setPreviewTab] = useState<"full" | "managed">("full");
 
   const lockRef = useRef(false);
+  const notifyRef = useRef(notify);
+  notifyRef.current = notify;
 
-  const emitNotice = useCallback(
-    (message: string) => {
-      notify?.(message);
-    },
-    [notify],
-  );
+  const emitNotice = useCallback((message: string) => {
+    notifyRef.current?.(message);
+  }, []);
 
   const syncPayload = useCallback((result: PromptPresetsResponse) => {
     if (Array.isArray(result.presets)) setPresets(result.presets);
@@ -756,24 +756,22 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       <PageHeader
         icon={<FileText size={20} strokeWidth={1.5} />}
         title={t("提示词")}
-        actions={
-          <PageButton disabled={loading || busy} onClick={() => void loadData()}>
-            <RefreshCw size={14} />
-            {t("刷新")}
+        actions={<>
+          <button aria-label={t("刷新")} className="mg-icon-button" disabled={loading || busy} onClick={() => void loadData()} title={t("刷新")} type="button">
+            <RefreshCw size={15} />
+          </button>
+          <PageButton disabled={busy} onClick={() => openEditor()} primary>
+            <Plus size={14} />
+            {t("新建提示词预设")}
           </PageButton>
-        }
+        </>}
       />
 
       <CxToolbar
         onQuery={setQuery}
         placeholder={t("搜索预设名称、简介或标签")}
         query={query}
-      >
-        <PageButton disabled={busy} onClick={() => openEditor()} primary>
-          <Plus size={15} />
-          {t("新建提示词预设")}
-        </PageButton>
-      </CxToolbar>
+      />
 
       {loadError ? (
         <CxBanner
@@ -848,7 +846,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                   }
                   detail={
                     <span className="cx-prompts-path" title={agent.filePath}>
-                      {agent.filePath}
+                      {homePath(agent.filePath)}
                     </span>
                   }
                   icon={
@@ -1198,7 +1196,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         >
           <div className="cx-prompts-preview-meta">
             <div className="cx-prompts-preview-meta-row">
-              <span className="cx-prompts-preview-path">{previewAgent.filePath}</span>
+              <span className="cx-prompts-preview-path" title={previewAgent.filePath}>{homePath(previewAgent.filePath)}</span>
               <PageButton onClick={() => void handleCopyRaw(previewAgent.filePath, t("文件路径"))}>
                 <Copy size={13} />
                 {t("复制路径")}

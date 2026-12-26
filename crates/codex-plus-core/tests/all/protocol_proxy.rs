@@ -1986,6 +1986,100 @@ async fn native_compaction_history_on_chat_upstream_degrades_to_placeholder() {
     }
 }
 
+#[tokio::test]
+async fn switch_with_native_checkpoint_and_replay_deepseek_tool_result() {
+    let _lock = crate::common::global_state_lock();
+    let home = codex_plus_core::codex_sqlite::default_codex_home_dir();
+    let thread_id = "019c9999-aaaa-7bbb-8ccc-adef11112222";
+    let sessions = home.join("sessions");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let archive = sessions.join(format!("rollout-01-{thread_id}.jsonl.zst"));
+    let page_id = "019c9999-aaaa-7bbb-8ccc-adef33334444";
+    let rollout = sessions.join(format!("rollout-02-{thread_id}_{page_id}.jsonl"));
+    let checkpoint = native_fernet_compaction();
+    let archived_lines = [
+        json!({"type":"session_meta","payload":{"id":thread_id}}),
+        json!({"type":"response_item","payload":{"type":"custom_tool_call_output",
+            "output":"x".repeat(17 * 1024 * 1024)}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"ARCHIVED_CONTEXT_CANARY"}}),
+    ].map(|line| line.to_string()).join("\n");
+    let compressed = zstd::stream::encode_all(archived_lines.as_bytes(), 1).unwrap();
+    std::fs::write(&archive, &compressed).unwrap();
+    let lines = [
+        json!({"type":"session_meta","payload":{"id":thread_id}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"PRE_COMPACTION_CANARY"}}),
+        json!({"type":"compacted","payload":{"replacement_history":[checkpoint.clone()]}}),
+        json!({"type":"response_item","payload":{"type":"message","role":"user",
+            "content":"POST_CHECKPOINT_LOCAL_ONLY"}}),
+    ].map(|line| line.to_string()).join("\n");
+    std::fs::write(&rollout, &lines).unwrap();
+    let current = json!({"type":"message","role":"user","content":"Use the lookup tool."});
+    let tools = json!([{"type":"function","name":"lookup","parameters":{"type":"object"}}]);
+    let request = |items: Vec<Value>| json!({"model":"model","prompt_cache_key":thread_id,
+        "stream":false,"input":items,"tools":tools});
+    let mut input = vec![checkpoint.clone(), current];
+
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(capture_request_with_response(listener, "application/json", json!({
+        "id":"chatcmpl_tool","choices":[{"message":{"role":"assistant",
+            "reasoning_content":"Need the fixture", "tool_calls":[{"type":"function",
+            "id":"call_lookup","function":{"name":"lookup","arguments":"{}"}}]},
+            "finish_reason":"tool_calls"}]
+    }).to_string()));
+    let mut response = open_responses_proxy_request_with_settings(
+        &request(input.clone()).to_string(),
+        remote_compaction_settings(&format!("http://{address}/v1"), RelayProtocol::ChatCompletions),
+    ).await.unwrap();
+    let (_, sent) = server.await.unwrap();
+    let sent = sent.to_string();
+    assert!(sent.contains("PRE_COMPACTION_CANARY"));
+    assert!(sent.contains("ARCHIVED_CONTEXT_CANARY"));
+    assert!(!sent.contains("POST_CHECKPOINT_LOCAL_ONLY"));
+    assert!(!sent.contains("OPAQUE_NATIVE"));
+    let response: Value = serde_json::from_slice(&response.read_body().await.unwrap()).unwrap();
+    let response = chat_completion_to_response(response).unwrap();
+    input.extend(response["output"].as_array().unwrap().iter().cloned());
+    input.push(json!({"type":"function_call_output","call_id":"call_lookup","output":"TOOL_REPLY_CANARY"}));
+
+    for protocol in [RelayProtocol::ChatCompletions, RelayProtocol::Responses] {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(capture_request_with_response(
+            listener, "application/json", json!({
+                "id":"chatcmpl_reply","object":"response","status":"completed",
+                "choices":[{"message":{"role":"assistant","content":"TOOL_REPLY_CANARY"},"finish_reason":"stop"}],
+                "output":[]
+            }).to_string(),
+        ));
+        let back_to_native = protocol == RelayProtocol::Responses;
+        let mut response = open_responses_proxy_request_with_settings(
+            &request(input.clone()).to_string(),
+            remote_compaction_settings(&format!("http://{address}/v1"), protocol),
+        ).await.unwrap();
+        let (_, sent) = server.await.unwrap();
+        assert_eq!(response.status_code, 200);
+        if back_to_native {
+            assert_eq!(sent["input"][0]["encrypted_content"], checkpoint["encrypted_content"]);
+            assert!(!sent.to_string().contains("PRE_COMPACTION_CANARY"));
+        } else {
+            let messages = sent["messages"].as_array().unwrap();
+            let tool = &messages[messages.len() - 1];
+            let assistant = &messages[messages.len() - 2];
+            assert_eq!(assistant["tool_calls"][0]["id"], "call_lookup");
+            assert_eq!(assistant["reasoning_content"], "Need the fixture");
+            assert_eq!(tool["tool_call_id"], "call_lookup");
+            assert_eq!(tool["content"], "TOOL_REPLY_CANARY");
+            assert!(sent.to_string().contains("PRE_COMPACTION_CANARY"));
+            assert!(String::from_utf8(response.read_body().await.unwrap()).unwrap().contains("TOOL_REPLY_CANARY"));
+        }
+    }
+    assert_eq!(std::fs::read_to_string(rollout).unwrap(), lines);
+    assert_eq!(std::fs::read(archive).unwrap(), compressed);
+}
+
 /// #3106：转换函数本身（Chat 与 Anthropic 桥接共用的第一跳）遇到原生加密压缩项不再报错，
 /// 换成占位说明；本地摘要（codexplusplus:summary:v1:）仍展开成原文，工具调用配对不受影响。
 #[test]
@@ -2074,7 +2168,7 @@ fn responses_request_converts_to_chat_completions() {
                 { "role": "system", "content": "You are helpful." },
                 { "role": "user", "content": "hello" }
             ],
-            "max_tokens": 512,
+            "max_completion_tokens": 512,
             "temperature": 0.2,
             "stream": true,
             "stream_options": { "include_usage": true },
@@ -2649,6 +2743,11 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         "input": [
             {
                 "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "leading developer" }]
+            },
+            {
+                "type": "message",
                 "role": "user",
                 "content": [{ "type": "input_text", "text": "hello" }]
             },
@@ -2666,10 +2765,13 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
     }))
     .unwrap();
 
+    // 仅合并开头连续的 system/developer 到 messages[0]；
+    // 对话中段的 developer 原地降级为 user，避免改动首条 system 导致历史前缀缓存失效（#3933），
+    // 同时仍保证全对话只有 messages[0] 是 system（兼容 MiniMax 等严格上游）。
     assert_eq!(converted["messages"][0]["role"], "system");
     assert_eq!(
         converted["messages"][0]["content"],
-        "root system\n\nlate developer"
+        "root system\n\nleading developer"
     );
     let system_count = converted["messages"]
         .as_array()
@@ -2679,7 +2781,219 @@ fn responses_request_collapses_system_messages_to_head_for_strict_chat_upstreams
         .count();
     assert_eq!(system_count, 1);
     assert_eq!(converted["messages"][1]["role"], "user");
-    assert_eq!(converted["messages"][2]["role"], "assistant");
+    assert_eq!(converted["messages"][1]["content"], "hello");
+    assert_eq!(converted["messages"][2]["role"], "user");
+    assert_eq!(converted["messages"][2]["content"], "late developer");
+    assert_eq!(converted["messages"][3]["role"], "assistant");
+    assert_eq!(converted["messages"][3]["content"], "ok");
+}
+
+#[test]
+fn mid_conversation_developer_messages_do_not_mutate_system_prefix_across_turns() {
+    let turn1 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    let turn2 = responses_to_chat_completions(json!({
+        "model": "deepseek-v4.1-flash",
+        "instructions": "stable root prompt",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "initial policy" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 1" }]
+            },
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "output_text", "text": "reply 1" }]
+            },
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{ "type": "input_text", "text": "<permissions>new turn directive</permissions>" }]
+            },
+            {
+                "type": "message",
+                "role": "user",
+                "content": [{ "type": "input_text", "text": "turn 2" }]
+            }
+        ]
+    }))
+    .unwrap();
+
+    assert_eq!(
+        turn1["messages"][0], turn2["messages"][0],
+        "新增中段 developer 消息不得污染 messages[0] 导致历史前缀缓存失效"
+    );
+    let m2 = turn2["messages"].as_array().unwrap();
+    assert!(
+        m2[1..].iter().all(|message| message["role"] != "system"),
+        "首条之后不允许出现 system 角色：{m2:?}"
+    );
+    assert_eq!(m2[3]["role"], "user");
+    assert_eq!(m2[3]["content"], "<permissions>new turn directive</permissions>");
+    assert_eq!(m2[4]["role"], "user");
+    assert_eq!(m2[4]["content"], "turn 2");
+}
+
+#[tokio::test]
+async fn chat_completions_pre_output_http_200_cutoff_fails_over_to_next_candidate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 主候选返回 HTTP 200 text/event-stream 后，仅发 role 空增量便直接断开（无任何正文/推理/工具输出）。
+    let primary_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let primary_hits_clone = primary_hits.clone();
+    let primary_task = tokio::spawn(async move {
+        let (mut socket, _) = primary_listener.accept().await.unwrap();
+        primary_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-drop\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            )
+            .await
+            .unwrap();
+        drop(socket);
+    });
+
+    // 备用候选正常返回 Chat SSE。
+    let backup_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let backup_addr = backup_listener.local_addr().unwrap();
+    let backup_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backup_hits_clone = backup_hits.clone();
+    let backup_task = tokio::spawn(async move {
+        let (mut socket, _) = backup_listener.accept().await.unwrap();
+        backup_hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut req_buf = [0u8; 4096];
+        let _ = socket.read(&mut req_buf).await;
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n\
+data: {\"id\":\"chatcmpl-ok\",\"choices\":[{\"delta\":{\"content\":\"from backup\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n",
+            )
+            .await
+            .unwrap();
+        socket.shutdown().await.unwrap();
+    });
+
+    let primary = RelayProfile {
+        id: "chat-drop-primary".to_string(),
+        name: "Primary".to_string(),
+        base_url: format!("http://{primary_addr}/v1"),
+        api_key: "sk-primary".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let backup = RelayProfile {
+        id: "chat-drop-backup".to_string(),
+        name: "Backup".to_string(),
+        base_url: format!("http://{backup_addr}/v1"),
+        api_key: "sk-backup".to_string(),
+        model: "deepseek-v4.1-flash".to_string(),
+        protocol: RelayProtocol::ChatCompletions,
+        relay_mode: RelayMode::PureApi,
+        model_list: "deepseek-v4.1-flash".to_string(),
+        ..RelayProfile::default()
+    };
+    let aggregate_id = "chat-drop-agg".to_string();
+    let aggregate_relay = RelayProfile {
+        id: aggregate_id.clone(),
+        name: "Aggregate".to_string(),
+        relay_mode: RelayMode::Aggregate,
+        ..RelayProfile::default()
+    };
+    let mut settings = BackendSettings::default();
+    settings.relay_profiles = vec![primary, backup, aggregate_relay];
+    settings.active_relay_id = aggregate_id.clone();
+    settings.active_aggregate_relay_id = aggregate_id.clone();
+    settings.aggregate_relay_profiles = vec![AggregateRelayProfile {
+        id: aggregate_id,
+        name: "Aggregate".to_string(),
+        session_provider: RelaySessionProvider::Custom,
+        model_aggregation_enabled: false,
+        strategy: AggregateRelayStrategy::Failover,
+        members: vec![
+            AggregateRelayMember {
+                relay_id: "chat-drop-primary".to_string(),
+                weight: 1,
+            },
+            AggregateRelayMember {
+                relay_id: "chat-drop-backup".to_string(),
+                weight: 1,
+            },
+        ],
+        routes: Vec::new(),
+        default_relay_id: String::new(),
+        sync_default_member_login: false,
+        auto_review_relay_id: String::new(),
+        memory_relay_id: String::new(),
+        memory_extract_model: String::new(),
+        memory_consolidation_model: String::new(),
+        title_relay_id: String::new(),
+        title_model: String::new(),
+    }];
+
+    let body = serde_json::to_string(&json!({
+        "model": "deepseek-v4.1-flash",
+        "stream": true,
+        "input": [{
+            "type": "message",
+            "role": "user",
+            "content": [{ "type": "input_text", "text": "ping" }]
+        }]
+    }))
+    .unwrap();
+
+    let mut upstream = open_responses_proxy_request_with_settings(&body, settings)
+        .await
+        .expect("主候选首字前断流后应自动切到备用候选");
+
+    primary_task.await.unwrap();
+    backup_task.await.unwrap();
+
+    assert_eq!(primary_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(backup_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(upstream.status_code, 200);
+    let mut combined = std::mem::take(&mut upstream.stream_prefix);
+    combined.extend_from_slice(&upstream.read_body().await.unwrap());
+    let body_text = String::from_utf8_lossy(&combined);
+    assert!(
+        body_text.contains("from backup"),
+        "备用候选应正常交付响应内容：{body_text}"
+    );
 }
 
 #[test]
@@ -10487,6 +10801,8 @@ async fn copilot_claude_desktop_anthropic_request_e2e_over_real_http() {
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,
@@ -10788,6 +11104,8 @@ async fn foreign_compaction_checkpoint_generates_handoff_and_caches_per_scope() 
         model_prices: Default::default(),
         model_windows: Default::default(),
         context_window: None,
+        max_output_tokens: None,
+        model_max_output_tokens: Default::default(),
         proxy: String::new(),
         key_rpm: None,
         key_concurrency: None,

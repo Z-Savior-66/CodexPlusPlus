@@ -8,6 +8,7 @@ import { SortableRows } from "./SortableRows";
 import { onTabListKeyDown } from "./tablist-keys";
 import { skillBatchRegistry } from "./skill-agent-batch";
 import { AgentGlyph } from "./hub-shared";
+import { homePath } from "./lib/utils";
 import { AGENT_COLUMN_KEY, columnShown, columnSource, defaultColumns, orderAgentColumns, readAgentColumns, type AgentColumnSettings, type AgentPage, type ManagementAgent } from "./agent-columns";
 
 export default function AgentColumnDialog({ page, available, connected, settings, onManagementAgentsChange, onSave, onClose }: {
@@ -79,7 +80,7 @@ export default function AgentColumnDialog({ page, available, connected, settings
           {(["mcp", "skills"] as const).map(id => <button type="button" key={id} role="tab" data-active={id === tab}
             aria-selected={id === tab} tabIndex={id === tab ? 0 : -1} onClick={() => setTab(id)}>{id === "mcp" ? "MCP" : "Skills"}</button>)}
         </div>
-        <button type="button" className="mg-button" onClick={() => setDraft({ ...draft, [tab]: defaultColumns })}>
+        <button type="button" className="cx-secondary" onClick={() => setDraft({ ...draft, [tab]: defaultColumns })}>
           <RotateCcw size={14} />{t("恢复默认")}
         </button>
       </div>
@@ -107,7 +108,7 @@ export default function AgentColumnDialog({ page, available, connected, settings
                   <label title={last ? t("至少保留一个显示的 Agent") : undefined}>
                     <AgentGlyph agent={id} />
                     <span className="mg-agent-identity">{agent.name}
-                      <small title={agent[tab]} className={error ? "mg-error" : undefined}>{error || agent[tab] || t("尚未绑定")}</small>
+                      <small title={agent[tab]} className={error ? "mg-error" : undefined}>{error || homePath(agent[tab]) || t("尚未绑定")}</small>
                     </span>
                     <small data-source={source}>{sourceLabels[source]}</small>
                     <input type="checkbox" aria-label={agent.name} checked={checked} disabled={last || saving} onChange={event => check(agent, event.currentTarget.checked)}/>

@@ -4,9 +4,9 @@
 //! 第一版只在能安全换模型的形态生效，其余照原模型路由：
 //! - Codex 的内联压缩（非 OpenAI 供应商时发的普通 `/responses` 摘要请求）：答复是普通文字摘要，
 //!   和哪个模型、哪家无关，任意可路由的压缩模型都行。
-//! - v2 远程压缩（input 里带 `compaction_trigger`）：Responses 原生上游会签发只有它自己读得懂的
-//!   加密压缩项，所以压缩模型只能落到主模型同一家；Chat / Anthropic 上游由 Codex++ 合成本地摘要
-//!   （明文、与模型无关），可以跨家。
+//! - v2 远程压缩（input 里带 `compaction_trigger`）：主模型同一家照常走原生压缩；Chat / Anthropic
+//!   上游由 Codex++ 合成本地摘要（明文、与模型无关），可以跨家；别家的 Responses 上游签发的加密
+//!   压缩项主模型读不了，所以也改成合成明文摘要（#3965）。
 //! - 旧版 `/responses/compact` 端点：答复整个是上游原生 checkpoint，不改。
 //! - 待压缩的历史里已有上游签发的原生压缩项时，只能交给主模型同一家（别家读不了那段密文）。
 //! - WS 续接（带 `previous_response_id`）的请求只有增量，必须回原连接，不改。
@@ -59,8 +59,10 @@ pub fn compaction_kind(request: &Value, request_path: &str) -> Option<Compaction
 pub enum Fallback {
     /// 压缩模型在池里路由不到（供应商关了、模型没了）。
     Unavailable,
-    /// 压缩形态和压缩模型所在的上游不兼容（见模块说明）。
-    Incompatible,
+    /// 历史里已有上游签发的加密压缩项，压缩模型不在签发它的那一家，读不了。
+    Checkpoint,
+    /// WS 续接请求只带增量，必须回原连接、原模型。
+    Continuation,
     /// 压缩模型的上下文窗口装不下待压缩内容。
     Window,
     /// 压缩模型的上游拒绝或出错。
@@ -71,7 +73,8 @@ impl Fallback {
     pub fn label(self) -> &'static str {
         match self {
             Fallback::Unavailable => "unavailable",
-            Fallback::Incompatible => "incompatible",
+            Fallback::Checkpoint => "checkpoint",
+            Fallback::Continuation => "continuation",
             Fallback::Window => "window",
             Fallback::Failed => "failed",
         }
@@ -179,7 +182,7 @@ pub fn decide(
         .is_some_and(|id| !id.trim().is_empty())
         || crate::responses_websocket::pinned_relay().is_some();
     if continuation {
-        return fallback(Fallback::Incompatible);
+        return fallback(Fallback::Continuation);
     }
     let declared = binding
         .declared_models()
@@ -202,24 +205,30 @@ pub fn decide(
         .map(|candidate| candidate.relay.id.as_str())
         .collect();
     let upstream_state = crate::protocol_proxy::input_has_upstream_compaction(request);
-    let compatible = |candidate: &GatewayCandidate| {
-        if main_relays.contains(&candidate.relay.id.as_str()) {
-            return true;
+    let same_provider =
+        |candidate: &GatewayCandidate| main_relays.contains(&candidate.relay.id.as_str());
+    if upstream_state {
+        plan.candidates.retain(|candidate| same_provider(candidate));
+        plan.waiting.retain(|item| same_provider(&item.candidate));
+        if plan.candidates.is_empty() && plan.waiting.is_empty() {
+            return fallback(Fallback::Checkpoint);
         }
-        if upstream_state {
-            return false;
+    }
+    let mut text_compaction = false;
+    if kind == CompactionKind::RemoteV2 {
+        // 别家的 Responses 上游会签发主模型读不了的加密压缩项：有别的候选时不用它，
+        // 只剩它时改要明文摘要（#3965）。
+        let foreign_native = |candidate: &GatewayCandidate| {
+            !same_provider(candidate)
+                && effective_protocol(candidate)
+                    .is_none_or(|protocol| protocol == RelayProtocol::Responses)
+        };
+        text_compaction = plan.candidates.iter().all(foreign_native)
+            && plan.waiting.iter().all(|item| foreign_native(&item.candidate));
+        if !text_compaction {
+            plan.candidates.retain(|candidate| !foreign_native(candidate));
+            plan.waiting.retain(|item| !foreign_native(&item.candidate));
         }
-        match kind {
-            CompactionKind::Inline => true,
-            // Responses 原生上游会签发别家读不了的加密压缩项；Chat / Anthropic 上游合成明文摘要。
-            CompactionKind::RemoteV2 => effective_protocol(candidate)
-                .is_some_and(|protocol| protocol != RelayProtocol::Responses),
-        }
-    };
-    plan.candidates.retain(|candidate| compatible(candidate));
-    plan.waiting.retain(|item| compatible(&item.candidate));
-    if plan.candidates.is_empty() && plan.waiting.is_empty() {
-        return fallback(Fallback::Incompatible);
     }
     // 窗口装不下待压缩内容的候选去掉（没写窗口的当作装得下）。
     let tokens = pipeline::estimate_body_tokens(request);
@@ -239,9 +248,14 @@ pub fn decide(
         }
         body["reasoning"]["effort"] = Value::String(effort.to_string());
     }
+    if text_compaction {
+        // 主模型那家签发的加密推理项，别家解不开也用不上。
+        crate::foreign_reasoning::strip_encrypted_reasoning(&mut body);
+    }
     // 改发专用压缩模型时，即使它也曾作为主模型答过同一会话，也不能移用该轮工具。
     for candidate in plan.candidates.iter_mut().chain(plan.waiting.iter_mut().map(|w| &mut w.candidate)) {
         candidate.relay.local_compaction_prompt_at_end = false;
+        candidate.relay.text_compaction = text_compaction;
     }
     Decision::Use(CompactionRoute { model, plan, body })
 }
@@ -251,6 +265,27 @@ fn effective_protocol(candidate: &GatewayCandidate) -> Option<RelayProtocol> {
     let mut relay = candidate.relay.clone();
     crate::gateway::opencode::prepare(&mut relay, &candidate.upstream_model, None).ok()?;
     Some(relay.protocol)
+}
+
+/// 这些错误属于本机内存压力、协议切换/续接失效、订阅硬拦截或客户端主动取消/断开，
+/// 回退主模型既无意义又会放大压力或违背策略，必须直接向上透传。
+fn should_not_fallback(error: &anyhow::Error) -> bool {
+    for cause in error.chain() {
+        if cause.is::<crate::protocol_proxy::LocalMemoryPressure>()
+            || cause.is::<crate::launcher::proxy_memory::MemoryPressure>()
+            || cause.is::<crate::responses_websocket::RequiresHttp>()
+            || cause.is::<crate::responses_websocket::ContinuationLost>()
+        {
+            return true;
+        }
+        if let Some(blocked) = cause.downcast_ref::<crate::gateway::quota::SubscriptionBlocked>()
+            && blocked.action == crate::gateway::store::SubscriptionLimitAction::Stop
+        {
+            return true;
+        }
+    }
+    let text = crate::protocol_proxy::error_chain(error);
+    text.contains("客户端已断开") || text.contains("请求已在请求日志中手动取消")
 }
 
 /// 按原模型的路由发请求；是压缩请求且配了压缩模型时先改发压缩模型，失败回退原模型重发一次。
@@ -312,6 +347,7 @@ pub async fn open(
                         format!("上游返回 {}", response.status_code)
                     }
                 },
+                Err(error) if should_not_fallback(&error) => return Err(error),
                 Err(error) => crate::protocol_proxy::error_chain(&error),
             };
             log(agent, &route.model, Some(Fallback::Failed), Some(&detail));

@@ -221,6 +221,10 @@ pub struct RelayProfile {
         skip_serializing_if = "is_false"
     )]
     pub local_compaction_prompt_at_end: bool,
+    /// 仅本次转发有效：v2 远程压缩不让上游签发原生加密压缩项，改由 Codex++ 合成明文摘要，
+    /// 供另一家的主模型继续读（#3965）。不写入配置。
+    #[serde(skip)]
+    pub text_compaction: bool,
     /// 只保留用户指定外部目录中的 Lite 声明，不为未知模型猜测能力。
     #[serde(default, skip_serializing_if = "is_false")]
     pub trust_upstream_catalog_lite: bool,
@@ -530,6 +534,7 @@ impl Default for RelayProfile {
             standard_openai_protocol: false,
             web_search_history_compat: false,
             local_compaction_prompt_at_end: false,
+            text_compaction: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
@@ -2323,6 +2328,7 @@ impl BackendSettings {
                 standard_openai_protocol: false,
                 web_search_history_compat: false,
                 local_compaction_prompt_at_end: false,
+                text_compaction: false,
                 trust_upstream_catalog_lite: false,
                 strict_responses_reasoning: false,
                 strip_image_generation_tool: false,
@@ -2407,6 +2413,7 @@ impl BackendSettings {
             standard_openai_protocol: false,
             web_search_history_compat: false,
             local_compaction_prompt_at_end: false,
+            text_compaction: false,
             trust_upstream_catalog_lite: false,
             strict_responses_reasoning: false,
             strip_image_generation_tool: false,
@@ -3485,7 +3492,7 @@ impl SettingsStore {
         write_retention_fields(&mut raw, &settings.session_retention_policies)?;
         raw.remove("revision");
         let bytes = serialize_settings_bounded(&raw)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -3513,7 +3520,8 @@ impl SettingsStore {
         Ok(settings)
     }
 
-    pub(crate) fn usage_history_enabled(&self) -> anyhow::Result<bool> {
+    /// 检查本机历史读取权限及其授权记录，不加载或归一化供应商配置。
+    pub fn usage_history_enabled(&self) -> anyhow::Result<bool> {
         match self.read_contents()? {
             Some(contents) => Ok(self.parse_contents(&contents)?.usage_history_enabled),
             None => Ok(BackendSettings::default().usage_history_enabled),
@@ -3590,13 +3598,13 @@ impl SettingsStore {
         let bytes = self.prepare_save_bytes(settings)?;
         let committed = settings_revision(Some(&bytes));
         prepare(&committed)?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         if let Err(error) = publish(&committed) {
             if self.revision()? != committed {
                 anyhow::bail!("关联产物发布失败：{error}；设置已被外部修改，未覆盖新数据");
             }
             match before {
-                Some(bytes) => atomic_write(&self.path, &bytes)?,
+                Some(bytes) => atomic_write_secret(&self.path, &bytes)?,
                 None => { fs::remove_file(&self.path)?; },
             }
             return Err(error).context("关联产物发布失败，设置已恢复");
@@ -3682,7 +3690,7 @@ impl SettingsStore {
         match snapshot {
             Some(bytes) => {
                 validate_settings_snapshot(bytes)?;
-                atomic_write(&self.path, bytes)
+                atomic_write_secret(&self.path, bytes)
             }
             None => match fs::remove_file(&self.path) {
                 Ok(()) => Ok(()),
@@ -3760,9 +3768,25 @@ impl SettingsStore {
             Value::Bool(candidate.usage_history_enabled),
         );
         validate_profile_updates(&candidate, &self.load_raw_object()?)?;
-        let mut settings = normalize_settings_config_sections(
-            candidate,
-        );
+        if candidate.relay_profiles.is_empty() && existing_profile_count > 0 {
+            anyhow::bail!(
+                "拒绝写入 settings：本次更新会把供应商列表从 {} 条清空为 0 条，已保持原文件不变",
+                existing_profile_count
+            );
+        }
+        let mut settings = normalize_settings_config_sections(candidate);
+        // 保持 sparse patch 语义（不注入未修改的默认键，也不把派生 configContents 回写进顶层），
+        // 同时清理顶层 relayProfiles 中 noAuth=true 残留的明文凭据，避免与 tools.codex 分叉。
+        if let Some(profiles) = raw.get_mut("relayProfiles").and_then(Value::as_array_mut) {
+            for item in profiles.iter_mut() {
+                if let Some(obj) = item.as_object_mut() {
+                    if obj.get("noAuth") == Some(&Value::Bool(true)) {
+                        obj.remove("apiKey");
+                        obj.insert("authContents".to_string(), Value::String(String::new()));
+                    }
+                }
+            }
+        }
         raw.insert(
             "relayCommonConfigContents".to_string(),
             Value::String(settings.relay_common_config_contents.clone()),
@@ -3798,7 +3822,7 @@ impl SettingsStore {
         raw.remove("revision");
         update_weixin_outbound_revision(&mut raw, &original_raw);
         let bytes = serialize_settings_bounded(&Value::Object(raw))?;
-        atomic_write(&self.path, &bytes)?;
+        atomic_write_secret(&self.path, &bytes)?;
         settings.settings_revision = settings_revision(Some(&bytes));
         Ok(settings)
     }
@@ -4794,13 +4818,29 @@ fn settings_revision(bytes: Option<&[u8]>) -> String {
         .unwrap_or_else(|| "missing".to_string())
 }
 
+fn persisted_profile_matches(old: &RelayProfile, candidate: &RelayProfile) -> bool {
+    if old == candidate {
+        return true;
+    }
+    // `base_url` / `api_key` / `model` 标记了 `skip_serializing`，前端回传时可能带上派生值，
+    // 只要最终落盘的持久字段与原存档完全一致，就视为未改动旧快照（#3930）。
+    matches!(
+        (serde_json::to_value(old), serde_json::to_value(candidate)),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
 fn validate_profile_updates(settings: &BackendSettings, raw: &Map<String, Value>) -> anyhow::Result<()> {
     let previous: BackendSettings = serde_json::from_value(Value::Object(raw.clone()))?;
     for profile in &settings.relay_profiles {
         let mut normalized = profile.clone();
         if let Err(error) = crate::relay_config::normalize_relay_profile_for_storage(&mut normalized) {
             // 旧的不支持快照允许原样保留，不能阻断用户修改无关设置。
-            if previous.relay_profiles.iter().any(|old| old.id == profile.id && old == profile) {
+            if previous
+                .relay_profiles
+                .iter()
+                .any(|old| old.id == profile.id && persisted_profile_matches(old, profile))
+            {
                 continue;
             }
             if profile.relay_mode == RelayMode::Official && !profile.official_mix_api_key
@@ -4881,6 +4921,10 @@ pub(crate) const RELAY_PROFILE_KNOWN_FIELDS: &[&str] = &[
     "anthropicImpersonateClaudeCode",
     "anthropicThinkingMode",
     "accounts",
+    "modelProtocols",
+    "directOnly",
+    "gatewayProxy",
+    "accountId",
 ];
 
 fn preserve_unknown_settings_fields(
@@ -5276,6 +5320,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     atomic_write_with(path, |file| file.write_all(bytes))
 }
 
+/// 敏感文件原子写入：在 Unix 上创建临时文件时即强制 `0o600`，且替换前始终收紧为 `0o600`
+/// （绝不继承原文件更宽的 `0o644` 权限）。
+pub fn atomic_write_secret(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, |file| file.write_all(content), false, true)
+}
+
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
 /// 完整字节拼在内存里。大文件（如历史会话的 rollout JSONL）走这条路径。
 pub fn atomic_write_with(
@@ -5288,7 +5338,16 @@ pub fn atomic_write_with(
 pub(crate) fn atomic_write_stream(
     path: &Path,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+    preserve_windows_dacl: bool,
+) -> anyhow::Result<()> {
+    atomic_write_stream_inner(path, write_contents, preserve_windows_dacl, false)
+}
+
+fn atomic_write_stream_inner(
+    path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
     _preserve_windows_dacl: bool,
+    secret: bool,
 ) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
     // 原子替换要落在链接指向的真实文件上；直接 rename 会把链接本身换成普通文件，
@@ -5300,22 +5359,30 @@ pub(crate) fn atomic_write_stream(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(target) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", target.display()));
+    // 保留原文件权限：临时文件默认权限不一定和它一致；敏感文件强制 0o600，绝不放宽。
+    let existing_permissions = if secret {
+        None
+    } else {
+        match fs::metadata(target) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read permissions for {}", target.display()));
+            }
         }
     };
     let temp_path = temp_path_for(target);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    if let Some(permissions) = &existing_permissions {
+    {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        options.mode(permissions.mode() & 0o600);
+        if secret {
+            options.mode(0o600);
+        } else if let Some(permissions) = &existing_permissions {
+            options.mode(permissions.mode() & 0o600);
+        }
     }
     // 创建失败时临时路径不属于本次写入，不能进入下方的失败清理。
     let mut temp_file = options.open(&temp_path)
@@ -5344,8 +5411,21 @@ pub(crate) fn atomic_write_stream(
                 return Err(error);
             }
         }
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
+        #[cfg(unix)]
+        if secret {
+            use std::os::unix::fs::PermissionsExt;
+            temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        } else if let Some(permissions) = existing_permissions {
+            temp_file.set_permissions(permissions)?;
+        }
+        #[cfg(not(unix))]
         if let Some(permissions) = existing_permissions {
             temp_file.set_permissions(permissions)?;
         }
@@ -8228,6 +8308,78 @@ experimental_bearer_token = "sk-existing""#
             .update(json!({ "codexAppSessionDeleteSkipConfirm": false }))
             .unwrap();
         assert!(!store.load().unwrap().codex_app_session_delete_skip_confirm);
+    }
+
+    #[test]
+    fn save_unrelated_setting_preserves_untouched_legacy_gateway_snapshot_with_hydrated_skip_serializing_fields() {
+        // #3930：磁盘上残留未激活的旧网关快照时，前端回传设置了 skip_serializing 字段的同一份快照，
+        // 修改无关设置（如 activeTool）不能被整份拒绝；真正篡改旧快照的持久字段仍必须拦截。
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let store = SettingsStore::new(path.clone());
+        let legacy_config = "model_provider = \"custom\"\n[model_providers.custom]\nname = \"custom\"\nbase_url = \"http://127.0.0.1:57321/gw/codex/v1\"\nwire_api = \"responses\"\n";
+        let raw = json!({
+            "activeTool": "claude",
+            "activeRelayId": "healthy",
+            "relayProfiles": [
+                {
+                    "id": "healthy",
+                    "name": "正常直连",
+                    "upstreamBaseUrl": "https://api.example.com/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "apiKeys": [{ "id": "default", "name": "默认", "apiKey": "sk-healthy" }],
+                    "activeApiKeyId": "default"
+                },
+                {
+                    "id": "relay-legacy-gw",
+                    "name": "系统默认",
+                    "upstreamBaseUrl": "http://127.0.0.1:57321/gw/codex/v1",
+                    "protocol": "responses",
+                    "relayMode": "pureApi",
+                    "configContents": legacy_config,
+                    "authContents": "{\"OPENAI_API_KEY\":\"cpx_stale_token\"}",
+                    "useCommonConfig": true
+                }
+            ]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let mut loaded = store.load().unwrap();
+        assert_eq!(loaded.active_tool, crate::tools::ToolId::Claude);
+        // 模拟前端 normalizeSettings / normalizeRelayProfile 回填 skip_serializing 派生字段。
+        let legacy = loaded
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap();
+        legacy.base_url = "http://127.0.0.1:57321/gw/codex/v1".to_string();
+        legacy.api_key = "cpx_stale_token".to_string();
+        legacy.model = "gpt-5.4".to_string();
+        loaded.active_tool = crate::tools::ToolId::Codex;
+
+        store
+            .save(&loaded)
+            .expect("修改无关设置时应保留未改动持久字段的旧网关快照");
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded.active_tool, crate::tools::ToolId::Codex);
+        assert!(reloaded
+            .relay_profiles
+            .iter()
+            .any(|item| item.id == "relay-legacy-gw"));
+
+        // 若调用方真正修改了旧无效快照的持久字段且仍未修复成合法直连配置，仍应拒绝保存。
+        let mut mutated = reloaded.clone();
+        mutated
+            .relay_profiles
+            .iter_mut()
+            .find(|item| item.id == "relay-legacy-gw")
+            .unwrap()
+            .name = "改名但仍无效".to_string();
+        assert!(
+            store.save(&mutated).is_err(),
+            "真正改动了旧无效快照的持久字段时仍应拒绝保存"
+        );
     }
 
 }

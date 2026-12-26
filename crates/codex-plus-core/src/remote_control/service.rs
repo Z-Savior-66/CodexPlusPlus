@@ -63,6 +63,8 @@ const MAX_PENDING_AUTO_TITLES: usize = 512;
 const AUTO_TITLE_MAX_CHARS: usize = 60;
 const AUTO_TITLE_PROMPT_MAX_CHARS: usize = 2000;
 const AUTO_TITLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 项目目录缓存多久。列一页会话就要对一次项目，不必每页都去问桌面；改名、加项目后最迟这么久跟上。
+const PROJECT_CACHE_TTL: Duration = Duration::from_secs(5);
 /// 手机/网页新建空会话且未显式命名时的临时占位标题（促使 rollout 立刻落盘，发首条消息后替换）。
 pub const DEFAULT_REMOTE_THREAD_TITLE: &str = "远程会话";
 
@@ -122,6 +124,8 @@ pub struct RemoteService {
     thread_images: std::sync::Mutex<HashMap<String, ThreadImages>>,
     /// 未显式传名的新会话，待首条消息落地后生成标题（不触碰旧会话与显式/手动标题）。
     auto_title_pending: std::sync::Mutex<HashMap<String, PendingAutoTitle>>,
+    /// Codex 项目目录和取到它的时间（[`Self::catalog`]）。
+    projects: Mutex<Option<(tokio::time::Instant, Arc<super::projects::Catalog>)>>,
     /// 加加（聊天机器人），第一次用到时建。
     jiajia: std::sync::OnceLock<Arc<Jiajia>>,
 }
@@ -138,6 +142,7 @@ impl RemoteService {
             headless: Mutex::new(None),
             thread_images: std::sync::Mutex::new(HashMap::new()),
             auto_title_pending: std::sync::Mutex::new(HashMap::new()),
+            projects: Mutex::new(None),
             jiajia: std::sync::OnceLock::new(),
         })
     }
@@ -151,6 +156,10 @@ impl RemoteService {
             thread_id.to_string(),
             PendingAutoTitle { expected_title: expected_title.to_string(), has_summary },
         );
+    }
+
+    pub(super) fn notify_changes(&self, ids: impl IntoIterator<Item = String>) {
+        self.changes.notify(ids);
     }
 
     pub(super) fn cancel_auto_title(&self, thread_id: &str) {
@@ -192,7 +201,8 @@ impl RemoteService {
     fn lookup_registered_image(&self, thread_id: &str, raw_path: &str) -> Option<PathBuf> {
         let map = self.thread_images.lock().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(thread_id)?;
-        let resolved = super::uploads::resolve_local_image_path(raw_path, entry.cwd.as_deref())?;
+        let resolved = super::uploads::resolve_local_image_path(raw_path, entry.cwd.as_deref())
+            .or_else(|| super::uploads::resolve_user_attachment_image_path(raw_path, entry.cwd.as_deref()))?;
         entry.allowed.contains(&resolved).then_some(resolved)
     }
 
@@ -384,6 +394,25 @@ impl RemoteService {
         }
     }
 
+    /// Codex 项目目录，给会话列表标上所属项目用。
+    async fn catalog(&self) -> Arc<super::projects::Catalog> {
+        let mut slot = self.projects.lock().await;
+        if let Some((fetched_at, catalog)) = slot.as_ref()
+            && fetched_at.elapsed() < PROJECT_CACHE_TTL
+        {
+            return catalog.clone();
+        }
+        match self.list_projects().await {
+            Ok(list) => {
+                let catalog = Arc::new(super::projects::Catalog::new(list));
+                *slot = Some((tokio::time::Instant::now(), catalog.clone()));
+                catalog
+            }
+            // 读不到不缓存，也不耽误列会话：这时会话照旧按工作目录分组。
+            Err(_) => Arc::new(super::projects::Catalog::default()),
+        }
+    }
+
     pub async fn list_threads(&self, cursor: Option<&str>) -> anyhow::Result<Value> {
         self.find_threads(cursor, "", false).await
     }
@@ -400,6 +429,9 @@ impl RemoteService {
             Some(result) => result,
             None => self.sidecar().await?.call(method, params.clone()).await?,
         };
+        // 会话所属的项目只用来分组和显示名字。桌面端记的归属每次都读：桌面上挪了会话，下一页就能跟上。
+        let catalog = self.catalog().await;
+        let assigned = super::projects::assigned_roots(&self.config.codex_home);
         let row_json = |result: &Value, row: &Value, content_hit: bool| {
             let thread = if content_hit { row.get("thread")? } else { row };
             if thread["ephemeral"] == true { return None; }
@@ -413,6 +445,9 @@ impl RemoteService {
                 "preview":thread["preview"], "cwd":thread["cwd"], "model":thread["model"], "updatedAt":thread["updatedAt"],
                 "status":thread.pointer("/status/type"), "snippet":row.get("snippet"), "archived":archived,
                 "readState":super::operations::receipt(&result["readStates"][id]),
+                "project":catalog
+                    .assigned_to(thread["projectId"].as_str(), thread["cwd"].as_str(), assigned.get(id).map(Vec::as_slice))
+                    .map_or(Value::Null, super::projects::Project::describe),
             }))
         };
         let mut threads = Vec::new();
@@ -963,6 +998,61 @@ mod tests {
         assert_eq!(summarize_first_message_title("", &[img.clone()]).as_deref(), Some("图片 · shot.png"));
         assert_eq!(summarize_first_message_title("", &[img, img2]).as_deref(), Some("图片 · shot.png 等 2 张"));
         assert_eq!(summarize_first_message_title("   ", &[]), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_thread_image_allows_registered_user_attachment_outside_cwd_and_blocks_siblings() {
+        let project = tempfile::tempdir().unwrap();
+        let desktop = tempfile::tempdir().unwrap();
+        let cwd_img = project.path().join("diagram.png");
+        let attached_img = desktop.path().join("user-shot.png");
+        let sibling_img = desktop.path().join("other-private.png");
+        let md_outside_img = desktop.path().join("md-escape.png");
+        for path in [&cwd_img, &attached_img, &sibling_img, &md_outside_img] {
+            std::fs::write(path, b"\x89PNG\r\n\x1a\n").unwrap();
+        }
+
+        let service = RemoteService::new(ServiceConfig {
+            codex_home: project.path().join("codex-home"),
+            app_dir: None,
+            debug_port: Some(0),
+        });
+        let thread_id = "22222222-2222-4222-8222-222222222222";
+        service.register_thread_images(
+            thread_id,
+            &json!({
+                "cwd": project.path().to_string_lossy(),
+                "turns": [{
+                    "items": [
+                        {
+                            "type": "userMessage",
+                            "attachments": [{ "kind": "image", "path": attached_img.to_string_lossy() }]
+                        },
+                        {
+                            "type": "agentMessage",
+                            "text": format!("![in]({})\n![out]({})", cwd_img.display(), md_outside_img.display())
+                        }
+                    ]
+                }]
+            }),
+        );
+
+        assert_eq!(
+            service.resolve_thread_image(thread_id, &attached_img.to_string_lossy()).await.unwrap(),
+            attached_img.canonicalize().unwrap()
+        );
+        assert_eq!(
+            service.resolve_thread_image(thread_id, &cwd_img.to_string_lossy()).await.unwrap(),
+            cwd_img.canonicalize().unwrap()
+        );
+        assert!(
+            service.resolve_thread_image(thread_id, &sibling_img.to_string_lossy()).await.is_err(),
+            "未登记的同目录外部图片必须拒绝"
+        );
+        assert!(
+            service.resolve_thread_image(thread_id, &md_outside_img.to_string_lossy()).await.is_err(),
+            "助手 Markdown 引用的工作区外图片必须拒绝"
+        );
     }
 }
 

@@ -833,7 +833,8 @@ fn bundled_template_matches_slug_case_insensitively() {
     // 命中时保留模板默认窗口，运行时覆盖不受模板 max 限制。
     // 隔离 CODEX_HOME：否则查找链会先命中本机官方 models_cache.json，机器相关。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let entries = collect_catalog_entries("GPT-5.4", &HashMap::new(), &HashMap::new(), "GPT-5.4");
     let catalog: serde_json::Value =
         serde_json::from_str(&build_model_catalog_json(&entries, None)).unwrap();
@@ -1378,14 +1379,15 @@ fn build_catalog_for(model_list: &str) -> serde_json::Value {
 
 #[test]
 fn gpt62_models_without_exact_entry_use_gpt6_family_identity() {
-    // #3180：gpt-6.2-astra / gpt-6.2-sol 没有精确条目，旧逻辑回退 bundled 首条（gpt-5.5），
+    // #3180：未收录的 GPT-6.x 型号（如 gpt-6.9-astra / gpt-6.9-sol）没有精确条目，旧逻辑回退 bundled 首条（gpt-5.5），
     // base_instructions 与 instructions_template 都带着 "based on GPT-5"，模型会自认 GPT-5。
     // 隔离 CODEX_HOME，避免本机 models_cache.json 影响选择。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
-    let catalog = build_catalog_for("gpt-6.2-astra\ngpt-6.2-sol");
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+    let catalog = build_catalog_for("gpt-6.9-astra\ngpt-6.9-sol");
 
-    for slug in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+    for slug in ["gpt-6.9-astra", "gpt-6.9-sol"] {
         let model = catalog_model(&catalog, slug);
         let base = model["base_instructions"].as_str().expect("base_instructions 必须是字符串");
         let template = model["model_messages"]["instructions_template"]
@@ -1414,7 +1416,8 @@ fn unknown_gpt5_models_keep_the_generic_fallback_template() {
     // 家族回退只修跨代（#3180）；未知 gpt-5.x 仍用 bundled 首条（gpt-5.5），
     // 不改借更新的 gpt-5.2 等模板（shell_type、截断策略、自我介绍都会跟着变）。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let catalog = build_catalog_for("gpt-5\ngpt-5.1\ngpt-5-codex\ngpt-5.1-codex-max");
     let fallback = codex_plus_core::model_suffix::fallback_template_info().unwrap().0;
     let fallback_template = builtin_model_metadata(&fallback).unwrap().entry["model_messages"]
@@ -1436,8 +1439,9 @@ fn unknown_gpt5_models_keep_the_generic_fallback_template() {
 #[test]
 fn gpt62_family_template_prefers_same_series_and_closest_known_version() {
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
-    let catalog = build_catalog_for("gpt-6.2-astra\ngpt-6.2-sol\ngpt-6.2-luna\ngpt-6.2-terra");
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
+    let catalog = build_catalog_for("gpt-6.9-astra\ngpt-6.9-sol\ngpt-6.2-luna\ngpt-6.2-terra");
     let template_of = |slug: &str| {
         catalog_model(&catalog, slug)["model_messages"]["instructions_template"]
             .as_str()
@@ -1451,8 +1455,8 @@ fn gpt62_family_template_prefers_same_series_and_closest_known_version() {
             .to_string()
     };
     // 同系列、版本最接近：astra 只有 gpt-6-astra；sol 取 gpt-6.1-sol 而非 gpt-6-sol。
-    assert_eq!(template_of("gpt-6.2-astra"), bundled_template("gpt-6-astra"));
-    assert_eq!(template_of("gpt-6.2-sol"), bundled_template("gpt-6.1-sol"));
+    assert_eq!(template_of("gpt-6.9-astra"), bundled_template("gpt-6-astra"));
+    assert_eq!(template_of("gpt-6.9-sol"), bundled_template("gpt-6.1-sol"));
     assert_eq!(template_of("gpt-6.2-luna"), bundled_template("gpt-6-luna"));
     assert_eq!(template_of("gpt-6.2-terra"), bundled_template("gpt-6.1-terra"));
     assert_ne!(bundled_template("gpt-6.1-sol"), bundled_template("gpt-6-sol"));
@@ -1483,7 +1487,7 @@ fn gpt62_family_template_also_covers_runtime_cache_entries() {
                 "instructions_template": "You are Codex, an agent based on GPT-6 (runtime luna)."
             }
         }, {
-            "slug": "gpt-6.2-sol",
+            "slug": "gpt-6.9-sol",
             "display_name": "runtime sol",
             "context_window": 272000u64,
             "base_instructions": "You are Codex, an agent based on GPT-6 (runtime exact).",
@@ -1495,9 +1499,9 @@ fn gpt62_family_template_also_covers_runtime_cache_entries() {
     std::fs::write(temp.path().join("models_cache.json"), cache.to_string()).unwrap();
     let _guard = CodexHomeEnvGuard::set(temp.path());
 
-    let catalog = build_catalog_for("gpt-6.2-sol\ngpt-6.2-luna");
+    let catalog = build_catalog_for("gpt-6.9-sol\ngpt-6.2-luna");
     // 缓存里有精确条目时仍走精确匹配，不受家族回退影响。
-    let exact = catalog_model(&catalog, "gpt-6.2-sol");
+    let exact = catalog_model(&catalog, "gpt-6.9-sol");
     assert_eq!(exact["base_instructions"], "You are Codex, an agent based on GPT-6 (runtime exact).");
     assert_eq!(exact["display_name"], "runtime sol");
     // gpt-6.2-luna 没有精确条目：同系列且版本更近的缓存条目作为模板，但仍算回退。
@@ -1510,7 +1514,8 @@ fn gpt62_family_template_also_covers_runtime_cache_entries() {
 #[test]
 fn exact_builtin_models_keep_their_own_prompts_after_family_fallback() {
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let catalog = build_catalog_for("gpt-5.4\ngpt-5.5\ngpt-6-astra\ngpt-6.1-sol\ngpt-6-sol");
     for slug in ["gpt-5.4", "gpt-5.5", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol"] {
         let built = catalog_model(&catalog, slug);
@@ -1538,19 +1543,30 @@ fn family_fallback_is_not_reported_as_builtin_metadata() {
     use codex_plus_core::model_suffix::requires_bundled_metadata_catalog;
 
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     // 家族模板只是 clone 底板，不算该 slug 自己的内置元数据。
-    for slug in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.2-sol[1M]"] {
+    for slug in ["gpt-6.9-astra", "gpt-6.9-sol", "gpt-6.9-sol[1M]"] {
         assert!(builtin_model_metadata(slug).is_none(), "{slug}");
         assert!(!requires_bundled_metadata_catalog(slug), "{slug}");
     }
+    // 管理器查询未命中时的回退提示应与生成链一致，返回真实家族模板而非误报 gpt-5.5。
+    assert_eq!(
+        codex_plus_core::model_suffix::fallback_template_info_for("gpt-6.9-sol").map(|(s, _)| s),
+        Some("gpt-6.1-sol".to_string())
+    );
+    assert_eq!(
+        codex_plus_core::model_suffix::fallback_template_info_for("my-custom-model").map(|(s, _)| s),
+        codex_plus_core::model_suffix::fallback_template_info().map(|(s, _)| s)
+    );
 }
 
 #[test]
 fn unrelated_unknown_slugs_still_fall_back_to_first_bundled_template() {
     // 末级回退保持不变：不属于任何 gpt-N 家族的自定义模型继续克隆 bundled 首条，不 panic。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let first_template = builtin_model_metadata("gpt-5.5").unwrap().entry["model_messages"]
         ["instructions_template"]
         .clone();
@@ -1584,14 +1600,15 @@ fn unmatched_relay_slugs_do_not_inherit_official_only_family_fields() {
     // #3193：gpt-6.1-sol-relay 没有精确条目，家族回退整条 clone 了 gpt-6.1-sol，
     // tool_mode=code_mode_only 跟着进了目录；不支持 code mode exec 的中转因此拿不到任何工具。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let catalog = build_catalog_for(
-        "gpt-6.1-sol-relay\ngpt-6.2-sol\ngpt-6.2-astra\ngpt-6.2-luna\ngpt-6.2-nova\ngpt-5.6-sol-relay",
+        "gpt-6.1-sol-relay\ngpt-6.9-sol\ngpt-6.9-astra\ngpt-6.2-luna\ngpt-6.2-nova\ngpt-5.6-sol-relay",
     );
     for slug in [
         "gpt-6.1-sol-relay",
-        "gpt-6.2-sol",
-        "gpt-6.2-astra",
+        "gpt-6.9-sol",
+        "gpt-6.9-astra",
         "gpt-6.2-luna",
         "gpt-6.2-nova",
         "gpt-5.6-sol-relay",
@@ -1600,7 +1617,7 @@ fn unmatched_relay_slugs_do_not_inherit_official_only_family_fields() {
     }
 
     // 只去掉官方专属字段，家族回退本身（#3180）不退化：GPT-6 未知模型仍是 GPT-6 身份文案。
-    for slug in ["gpt-6.1-sol-relay", "gpt-6.2-sol", "gpt-6.2-astra"] {
+    for slug in ["gpt-6.1-sol-relay", "gpt-6.9-sol", "gpt-6.9-astra"] {
         let model = catalog_model(&catalog, slug);
         let base = model["base_instructions"].as_str().unwrap();
         let template = model["model_messages"]["instructions_template"].as_str().unwrap();
@@ -1618,7 +1635,8 @@ fn unmatched_relay_slugs_do_not_inherit_official_only_family_fields() {
 fn exact_official_models_keep_their_official_only_fields() {
     // 精确命中（bundled + 兼容层）的官方模型不受影响：tool_mode / prefer_websockets 照旧。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let slugs = ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-astra", "gpt-5.6-sol", "gpt-5.6-terra"];
     let catalog = build_catalog_for(&slugs.join("\n"));
     for slug in slugs {
@@ -1674,7 +1692,8 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
     // 目录与 UI 元数据应默认包含最新的 persistent（循环思考）档位，
     // 同时不泄漏官方专属字段（tool_mode / prefer_websockets / Fast service_tiers）。
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let empty_home = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(empty_home.path());
 
     let catalog = build_catalog_for("gpt-6.3-astra");
     let model = catalog_model(&catalog, "gpt-6.3-astra");
@@ -1747,7 +1766,8 @@ fn gpt63_astra_exposes_persistent_reasoning_level_without_official_fast_tiers() 
 #[test]
 fn unknown_model_does_not_inherit_image_detail_original_from_fallback_template() {
     let _lock = runtime_cache_env_lock();
-    let _guard = CodexHomeEnvGuard::set(tempfile::tempdir().unwrap().path());
+    let temp = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(temp.path());
     let catalog = build_catalog_for("deepseek/deepseek-v4.1-flash-eco\ngpt-6-astra");
     let unknown = catalog_model(&catalog, "deepseek/deepseek-v4.1-flash-eco");
     assert_eq!(
@@ -1757,4 +1777,99 @@ fn unknown_model_does_not_inherit_image_detail_original_from_fallback_template()
     // 命中内置精确元数据的模型不受影响，仍保持其声明值。
     let known = catalog_model(&catalog, "gpt-6-astra");
     assert_eq!(known["supports_image_detail_original"], true);
+}
+
+#[test]
+fn gpt62_sol_and_astra_match_builtin_metadata_without_leaking_official_fields() {
+    use codex_plus_core::model_suffix::{
+        builtin_model_has_service_tiers, builtin_model_metadata_index,
+        requires_bundled_metadata_catalog,
+    };
+
+    let _lock = runtime_cache_env_lock();
+    let empty_home = tempfile::tempdir().unwrap();
+    let _guard = CodexHomeEnvGuard::set(empty_home.path());
+
+    let index = builtin_model_metadata_index();
+    let expected_levels = vec!["low", "medium", "high", "xhigh", "max", "ultra"];
+
+    for (slug, display_name, expected_window, expected_source) in [
+        ("gpt-6.2-sol", "GPT-6.2-Sol", 500_000u64, "gpt-6.2 Sol 兼容"),
+        ("gpt-6.2-astra", "GPT-6.2-Astra", 272_000u64, "gpt-6-astra 兼容"),
+    ] {
+        assert!(requires_bundled_metadata_catalog(slug), "{slug} 应命中内置元数据");
+        assert!(
+            !builtin_model_has_service_tiers(slug),
+            "{slug} 兼容条目不应自带官方 Fast 档位，保持官方池补齐与中转隔离"
+        );
+        let meta = builtin_model_metadata(slug).unwrap_or_else(|| panic!("{slug} 应命中内置元数据"));
+        assert_eq!(meta.source, expected_source, "{slug} 来源");
+        assert_eq!(meta.entry["display_name"], display_name, "{slug} 展示名");
+        assert_eq!(meta.entry["context_window"], expected_window, "{slug} 窗口");
+        assert!(
+            index.iter().any(|item| item["slug"] == slug),
+            "{slug} 应出现在 builtin_model_metadata_index"
+        );
+
+        let catalog = build_catalog_for(slug);
+        let model = catalog_model(&catalog, slug);
+        let ui = model_ui_metadata(slug).unwrap_or_else(|| panic!("{slug} 应有 UI 元数据"));
+        for (levels, key) in [
+            (&model["supported_reasoning_levels"], "effort"),
+            (&ui["supportedReasoningEfforts"], "reasoningEffort"),
+        ] {
+            let efforts: Vec<_> = levels
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|level| level[key].as_str().unwrap())
+                .collect();
+            assert_eq!(efforts, expected_levels, "{slug} 思考档位");
+        }
+        assert_eq!(model["display_name"], display_name, "{slug}");
+        assert_eq!(model["context_window"], expected_window, "{slug}");
+        assert_eq!(model["supports_parallel_tool_calls"], true, "{slug}");
+        assert_eq!(model["supports_image_detail_original"], true, "{slug}");
+        assert_eq!(model["input_modalities"], serde_json::json!(["text", "image"]), "{slug}");
+        assert_eq!(model["service_tiers"], serde_json::json!([]), "{slug}");
+        assert_eq!(model["additional_speed_tiers"], serde_json::json!([]), "{slug}");
+        assert_no_official_only_fields(model, slug);
+        assert!(
+            model["base_instructions"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("based on GPT-6"),
+            "{slug} 应保留 GPT-6 身份文案"
+        );
+    }
+
+    // 本机已有官方运行时缓存时，完整保留其官方 Fast 档位与官方链路字段。
+    let temp = tempfile::tempdir().unwrap();
+    let cache = serde_json::json!({
+        "models": [{
+            "slug": "gpt-6.2-sol",
+            "display_name": "GPT-6.2-Sol",
+            "context_window": 500000u64,
+            "input_modalities": ["text", "image"],
+            "tool_mode": "code_mode_only",
+            "use_responses_lite": true,
+            "prefer_websockets": true,
+            "service_tiers": [{ "id": "priority", "name": "Fast", "description": "2x speed, increased usage" }],
+            "additional_speed_tiers": ["fast"],
+            "base_instructions": "You are Codex, an agent based on GPT-6 (runtime 6.2-sol).",
+            "model_messages": {
+                "instructions_template": "You are Codex, an agent based on GPT-6 (runtime 6.2-sol)."
+            }
+        }]
+    });
+    std::fs::write(temp.path().join("models_cache.json"), cache.to_string()).unwrap();
+    let _guard_cached = CodexHomeEnvGuard::set(temp.path());
+
+    let cached_catalog = build_catalog_for("gpt-6.2-sol");
+    let cached = catalog_model(&cached_catalog, "gpt-6.2-sol");
+    assert_eq!(cached["service_tiers"][0]["id"], "priority");
+    assert_eq!(cached["additional_speed_tiers"], serde_json::json!(["fast"]));
+    assert_eq!(cached["use_responses_lite"], true);
+    assert_eq!(cached["tool_mode"], "code_mode_only");
+    assert_eq!(cached["prefer_websockets"], true);
 }

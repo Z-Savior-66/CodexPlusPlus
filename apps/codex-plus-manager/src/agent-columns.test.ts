@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import * as columns from "./agent-columns.ts";
+import { homePath } from "./lib/utils.ts";
 import { maskAccountName } from "./gateway-model.ts";
 import * as mcp from "./agent-mcp-model.ts";
 import * as image from "./image-mcp-model.ts";
@@ -56,7 +57,7 @@ function fixture(storage = new Map<string, string>(), scrollBar?: object) {
       },
       lazy: () => "Dialog",
     },
-    "./gateway-model": { maskAccountName },
+    "./gateway-model": { maskAccountName }, "./lib/utils": { homePath },
     "./agent-columns": columns, "./agent-mcp-model": mcp,
     "./image-mcp-model": image, "./deepseek-tools-model": deepseek, "./management-model": { matchesManagementQuery },
     "./skill-agent-batch": { skillAgentLabel, skillBatchRegistry },
@@ -283,6 +284,7 @@ test("滚动某行或共用滚动条时只同步 Agent 列，容器本身不移�
   let scroll: (event: { target: object }) => void;
   const list = {
     scrollLeft: 0,
+    dataset: {} as Record<string, string>,
     querySelectorAll: (selector: string) => { assert.equal(selector, ".cx-agent-toggles"); return rows; },
     addEventListener: (type: string, handler: typeof scroll) => { assert.equal(type, "scroll"); scroll = handler; },
   };
@@ -299,6 +301,10 @@ test("滚动某行或共用滚动条时只同步 Agent 列，容器本身不移�
   scroll!({ target: bar });
   assert.deepEqual(rows.map(item => item.scrollLeft), [19, 19]);
   assert.equal(list.scrollLeft, 0);
+  assert.equal(list.dataset.agentsMore, "true");
+  bar.scrollLeft = 95;
+  scroll!({ target: bar });
+  assert.equal(list.dataset.agentsMore, "false");
 });
 
 test("MCP 重开沿用隐藏偏好，行开关、编辑、删除与 JSON 导入均不触及隐藏的 Codex", async () => {

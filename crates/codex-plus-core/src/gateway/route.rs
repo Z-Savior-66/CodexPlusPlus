@@ -37,6 +37,8 @@ const MAX_GROUP_DEPTH: usize = 4;
 pub const CACHE_STICKY_TTL: Duration = Duration::from_secs(10 * 60);
 /// 「整个会话固定」也不会永远记着：这么久没用的会话忘掉。
 const SESSION_STICKY_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+/// 「整个会话固定（长期保留）」的有效期。
+const LONG_SESSION_STICKY_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// 依次 / 额度优先的组里，前面的成员答不了、换到别的成员回答时只临时固定这么久
 /// （从第一次换过去算起，期间再成功也不续期），之后先回去试排在前面的成员（#2767）。
 pub const FALLBACK_STICKY_TTL: Duration = Duration::from_secs(10 * 60);
@@ -53,6 +55,8 @@ pub struct GatewayCandidate {
     pub upstream_model: String,
     /// 这家这个模型的上下文窗口（共享供应商里写了才有）：请求比它还长时排到最后再试。
     pub window: Option<u64>,
+    /// 这家这个模型的最大输出 tokens（共享供应商里写了才有）：转发给上游时生效。
+    pub max_output_tokens: Option<u64>,
     /// 这家每个 Key 的主动限速上限（没填就是不限）；候选循环发请求前按它占名额。
     pub limits: KeyLimits,
 }
@@ -789,6 +793,23 @@ pub fn official_native_window(
         })
         .collect::<Option<Vec<_>>>()?
         .into_iter()
+        .min()
+}
+
+/// Agent 模型列表里一项的最大输出 tokens：它会发给的各家里写了最大输出的取最小值
+/// （与窗口取最小一致，保证每家都装得下）；都没写返回 None。
+pub fn model_entry_max_output_tokens(
+    gateway: &GatewaySettings,
+    binding: &AgentBinding,
+    model: &str,
+) -> Option<u64> {
+    model_entry_members(gateway, binding, model)
+        .into_iter()
+        .filter_map(|(relay, upstream)| {
+            gateway
+                .provider(&relay.id)
+                .and_then(|provider| provider.max_output_tokens_for(&upstream))
+        })
         .min()
 }
 
@@ -2795,8 +2816,8 @@ fn recall_answer(
     now: Instant,
     ttl: Duration,
 ) -> Option<RecalledAnswer> {
-    if group.sticky == GroupSticky::SessionPersistent {
-        return sticky_store::recall(agent, &group.id, conversation);
+    if is_persistent_sticky(group.sticky) {
+        return sticky_store::recall(agent, &group.id, conversation, ttl);
     }
     let table = sticky_table()
         .lock()
@@ -2968,12 +2989,18 @@ fn member_confirmed_quota_recovered(
     })
 }
 
+/// 固定记录是否写进本机数据库、重启后继续用。
+fn is_persistent_sticky(sticky: GroupSticky) -> bool {
+    matches!(sticky, GroupSticky::SessionPersistent | GroupSticky::SessionPersistentLong)
+}
+
 /// 组的固定方式对应的有效期；不固定返回 None。
 fn sticky_ttl(sticky: GroupSticky) -> Option<Duration> {
     match sticky {
         GroupSticky::Off => None,
         GroupSticky::Cache => Some(CACHE_STICKY_TTL),
         GroupSticky::Session | GroupSticky::SessionPersistent => Some(SESSION_STICKY_TTL),
+        GroupSticky::SessionPersistentLong => Some(LONG_SESSION_STICKY_TTL),
     }
 }
 
@@ -3431,7 +3458,7 @@ fn resolve_plan_with(
         }
     }
     let reset_priority = check_reset_order && sort_subscription_slots(gateway, &mut permitted);
-    if reset_priority {
+    if reset_priority && sticky_ttl != Some(LONG_SESSION_STICKY_TTL) {
         sticky_ttl = Some(SESSION_STICKY_TTL);
     }
     if check_reset_order
@@ -3490,6 +3517,8 @@ fn resolve_plan_with(
     for (relay, upstream_model) in permitted {
         let provider = gateway.provider(&relay.id);
         let window = provider.and_then(|provider| provider.window_for(&upstream_model));
+        let max_output_tokens =
+            provider.and_then(|provider| provider.max_output_tokens_for(&upstream_model));
         // 限速满了的 Key 照样进候选：是否跳过、排队由候选循环在发请求时按实时名额决定。
         let limits = provider
             .filter(|_| !rate_limit_off)
@@ -3517,6 +3546,7 @@ fn resolve_plan_with(
                 key: key.key,
                 upstream_model: upstream_model.clone(),
                 window,
+                max_output_tokens,
                 limits,
             }
         };
@@ -3609,7 +3639,7 @@ fn resolve_plan_with(
         conversation,
         sticky_ttl,
         persistent_sticky: sticky_ttl.is_some() && group.as_ref().is_some_and(|group| {
-            group.sticky == GroupSticky::SessionPersistent && group.mode != GroupMode::Manual
+            is_persistent_sticky(group.sticky) && group.mode != GroupMode::Manual
         }),
         preferred,
         hold_on_switch,
@@ -3672,6 +3702,8 @@ mod tests {
             model_prices: Default::default(),
             model_windows: Default::default(),
             context_window: None,
+            max_output_tokens: None,
+            model_max_output_tokens: Default::default(),
             proxy: String::new(),
             key_rpm: None,
             key_concurrency: None,
@@ -4785,8 +4817,8 @@ mod tests {
         assert_eq!(reloaded.candidates[0].relay.id, "kimi");
         remember_answer(&reloaded, &reloaded.candidates[0]);
         assert_eq!(times().1, start + 60_000);
-        assert!(sticky_store::recall(&ToolId::Codex, "fast", session).is_none());
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", "another").is_none());
+        assert!(sticky_store::recall(&ToolId::Codex, "fast", session, SESSION_STICKY_TTL).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", "another", SESSION_STICKY_TTL).is_none());
         db().execute("UPDATE bindings SET expires=0", []).unwrap();
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         remember_answer(&first, fallback);
@@ -4794,11 +4826,11 @@ mod tests {
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         store.save(&settings).unwrap();
         settings.providers[1].enabled = true;
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session, SESSION_STICKY_TTL).is_none());
         remember_answer(&first, fallback);
         settings.groups[0].sticky = GroupSticky::Session;
         store.save(&settings).unwrap();
-        assert!(sticky_store::recall(&ToolId::Claude, "fast", session).is_none());
+        assert!(sticky_store::recall(&ToolId::Claude, "fast", session, SESSION_STICKY_TTL).is_none());
     }
 
     #[test]
@@ -4831,6 +4863,58 @@ mod tests {
         assert_eq!(plan(&settings).candidates[0].relay.id, "ds");
         sticky_store::forget(&ToolId::Claude, id, "test-auto-3850", "ds", model);
         assert_eq!(plan(&settings).candidates[0].relay.id, "mirror");
+    }
+
+    #[test]
+    fn long_persistent_sticky_is_opt_in_and_expires_after_30_days() {
+        use crate::gateway::store::{GatewayPathTestScope, GatewayStore};
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let store = GatewayStore::default();
+        let mut settings = gateway("deepseek-v4-pro");
+        let model = "deepseek-v4-pro";
+        let session = "long-session-3913";
+        settings.auto_models = true;
+        settings.auto_groups.insert(model.into(), AutoGroupSettings {
+            sticky: GroupSticky::SessionPersistentLong, mode: GroupMode::InOrder,
+            ..Default::default()
+        });
+        let plan = |settings: &GatewaySettings| {
+            preview_plan(settings, &ToolId::Claude, model, Some(session)).unwrap()
+        };
+        let first = plan(&settings);
+        assert_eq!(first.sticky_ttl, Some(LONG_SESSION_STICKY_TTL));
+        assert!(first.persistent_sticky);
+        let group_id = first.group_id.as_deref().unwrap();
+        let chosen = &first.candidates[0];
+        remember_answer(&first, chosen);
+        let db = rusqlite::Connection::open(dir.path().join(sticky_store::FILE)).unwrap();
+        let (updated, expires): (u64, u64) = db.query_row(
+            "SELECT updated,expires FROM bindings", [], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).unwrap();
+        assert_eq!(expires - updated, LONG_SESSION_STICKY_TTL.as_millis() as u64);
+        // Long affinity still uses the original short deadline for temporary fallback.
+        let secondary = &first.candidates[1];
+        remember_answer(&first, secondary);
+        let fallback_ttl: u64 = db.query_row(
+            "SELECT expires-updated FROM bindings", [], |row| row.get(0),
+        ).unwrap();
+        assert_eq!(fallback_ttl, FALLBACK_STICKY_TTL.as_millis() as u64);
+        sticky_store::forget(&ToolId::Claude, group_id, session, &secondary.relay.id, &secondary.upstream_model);
+        remember_answer(&first, chosen);
+        // Simulate inactivity beyond the original 24h period without waiting.
+        db.execute("UPDATE bindings SET updated=?1,expires=?2",
+            [updated - 2 * SESSION_STICKY_TTL.as_millis() as u64,
+             expires - 2 * SESSION_STICKY_TTL.as_millis() as u64]).unwrap();
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_some());
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, SESSION_STICKY_TTL).is_none());
+        db.execute("UPDATE bindings SET expires=0", []).unwrap();
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_none());
+        remember_answer(&first, chosen);
+        settings.auto_groups.get_mut(model).unwrap().sticky = GroupSticky::Off;
+        store.save(&settings).unwrap();
+        assert!(!plan(&settings).persistent_sticky);
+        assert!(sticky_store::recall(&ToolId::Claude, group_id, session, LONG_SESSION_STICKY_TTL).is_none());
     }
 
     #[test]

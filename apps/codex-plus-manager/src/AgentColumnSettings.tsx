@@ -1,4 +1,5 @@
 import { lazy, Suspense, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Columns3, TriangleAlert } from "lucide-react";
 import { t } from "./i18n";
 import { AGENT_COLUMN_KEY, columnShown, orderAgentColumns, readAgentColumns, type AgentPage, type ManagementAgent } from "./agent-columns";
@@ -23,10 +24,11 @@ export function useAgentColumns(page: AgentPage, available: ManagementAgent[], c
     <button type="button" className="cx-secondary mg-agent-settings-button" disabled={busy || !available.length} title={t("管理 Agent")} aria-label={t("管理 Agent")} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       {settings ? <Columns3 size={15} /> : <TriangleAlert size={15} />}<span>{t("管理 Agent")}</span>
     </button>
-    {open && <Suspense fallback={<span role="status">{t("读取中…")}</span>}>
+    {/* 按钮在顶栏里，弹窗挂到外壳上，遮罩才盖得住侧栏。 */}
+    {open && createPortal(<Suspense fallback={<span role="status">{t("读取中…")}</span>}>
       <AgentColumnDialog page={page} available={available} connected={connected} settings={settings}
         onManagementAgentsChange={onManagementAgentsChange} onSave={setSettings} onClose={() => setOpen(false)} />
-    </Suspense>}
+    </Suspense>, document.querySelector(".shell") ?? document.body)}
   </>;
   return { columns, button };
 }
@@ -46,6 +48,8 @@ export function AgentColumnScroll() {
       for (const row of rows) {
         if (row.scrollLeft !== offset) row.scrollLeft = offset;
       }
+      // 样式据此在右边缘淡出，提示还能往右滚；滚到头就不淡了。
+      list.dataset.agentsMore = String(first.scrollLeft + first.clientWidth < first.scrollWidth - 1);
     };
     const sync = (event: Event) => {
       const source = event.target as HTMLElement;

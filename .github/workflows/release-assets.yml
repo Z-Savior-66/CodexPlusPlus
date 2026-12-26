@@ -29,7 +29,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
-  contents: write
+  contents: read
 
 # 同一个 tag 的两轮不要并发上传附件。
 concurrency:
@@ -40,17 +40,20 @@ jobs:
   prepare:
     name: Prepare draft Release
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
     steps:
-      - name: Validate release tag
+      - name: Validate release tag format
         shell: bash
         run: |
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
-            echo "::error::请输入形如 v1.7.1 的版本标签"
+          set -euo pipefail
+          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid RELEASE_TAG format: $RELEASE_TAG"
             exit 1
           fi
 
@@ -97,6 +100,8 @@ jobs:
 
   windows-installer:
     needs: prepare
+    permissions:
+      contents: write
     if: needs.prepare.outputs.is_draft == 'true' && !inputs.reuse_windows_assets
     runs-on: windows-latest
     steps:
