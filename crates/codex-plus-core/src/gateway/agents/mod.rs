@@ -210,9 +210,25 @@ pub fn all() -> &'static [&'static AgentSpec] {
     })
 }
 
+/// 局域网共享（#4011）的内部路由身份：不在 Agent 列表里，也没有配置文件可写。
+static LAN_SHARE: AgentSpec = AgentSpec {
+    id: super::lan_share::AGENT_ID,
+    preferences: Preferences::ReadOnly,
+    name: "局域网共享",
+    binary: "",
+    wire: AgentWire::Chat,
+    detect: |_| false,
+    config_path: |_| PathBuf::new(),
+    write: |_, _, _| anyhow::bail!("局域网共享没有要写的 Agent 配置"),
+    hint: "",
+};
+
 pub fn spec(id: &str) -> Option<&'static AgentSpec> {
     if id == catalog_apps::CLAUDE_DESKTOP_LOCAL.id {
         return Some(&catalog_apps::CLAUDE_DESKTOP_LOCAL);
+    }
+    if id == LAN_SHARE.id {
+        return Some(&LAN_SHARE);
     }
     all().iter().copied().find(|spec| spec.id == id)
 }
@@ -229,7 +245,8 @@ pub fn installed(spec: &AgentSpec, env: &AgentEnv) -> bool {
     if !(spec.detect)(env) {
         return false;
     }
-    if env.has_binary(spec.binary) {
+    // JetBrains Air 的探测认的是 IDE 本身，`~/.jetbrains` 要到第一次加自定义 Agent 才会建。
+    if env.has_binary(spec.binary) || spec.id == "jetbrains-air" {
         return true;
     }
     let config = (spec.config_path)(env);

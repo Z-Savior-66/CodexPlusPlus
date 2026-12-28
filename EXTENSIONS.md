@@ -639,11 +639,16 @@ codexPlus.extension({ inject: ["sessionQuery"], async apply(ctx) {
 | `project(id, { init, apply })` | 把事件日志折叠成状态：`apply(state, event)` 返回新状态 |
 | `observeSession(id, handler, { intervalMs?, fromSeq? })` | 订阅新事件（默认从当前末尾开始，每 2 秒增量读），返回撤销函数；页面与后台可用 |
 
-- 会话：`{ id, title, cwd, model, createdAt, updatedAt, archived, preview, gitBranch }`。
+- 会话：`{ id, title, cwd, model, createdAt, updatedAt, archived, preview, gitBranch }`。原生子代理会话另可用
+  `origin: "subagent"`、`parentId` 关联父会话；`agentNickname`、`agentRole`、`reasoningEffort` 缺少记录时为 `null`。
 - 事件：`{ type, seq, time, data }`。`type` 有 `turn/start`、`user/message`、`assistant/message`（`data.phase`）、
   `assistant/reasoning`（只有摘要）、`tool/call`（`name`、`callId`、`input`）、`tool/result`（`callId`、`output`）、
   `turn/complete`（`durationMs`、`lastMessage`）、`turn/aborted`（`reason`）、`token/usage`（`total`、`last`、`contextWindow`）、
   `session/compacted`。
+  原生日志还可提供 `agent/delegation`、`agent/message`、`agent/status`（`from`、`to`、`status`）；
+  `queued` 只表示已入队，不能据此判定对方已收到。`session/event` 中的协作状态与下方的 `ctx.on("agent/status")` 回合状态不是同一个事件。
+  `tool/item` 提供完成条目的摘要，`item/timing` 只在起止时间齐全时返回，不能把整轮耗时当作模型生成时长。
+  `token/usage.last` 是单次用量，`total` 是累计快照，不要把多次 `total` 相加。
   Codex 注入的环境上下文、开发者消息、加密推理不返回；单条文本超过 2 万字截断。
 - 全程只读：数据库只读打开，rollout 文件只读。
 
@@ -856,6 +861,7 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
 
   已经改成官方拓展包的原内置拓展（`usage-statusline`、`proxy-request-status`）仍可写进 `replaces`：
   你的拓展启用时对应的官方拓展包让位（管理器里显示停用、`replacedBy` 是你的拓展），停用时它回来。
+  其中 `usage-statusline` 已下架，写它仍然合法，只是没有官方拓展包可让位。
 
   在 Codex++ 后台生效的内置拓展（原生 Fast 强制解锁、原生输入预测、模型白名单解锁、强制中文界面、第三方推理折叠、
   纯 API 禁用 Work 视图、原生浏览器请求标识兼容、历史轮次补全、桌宠跟随鼠标）同样能顶替：被顶替时 Codex++ 后台把它们的设置项
@@ -880,9 +886,11 @@ Codex++ 自带的功能全部是内置拓展：管理器「Codex → 内置拓�
   打字特效是纯页面功能，不用任何路由；背景图的图片经白名单路由 `/image-overlay/image` 读，这条路由只读背景图拓展自己配置里的
   那张本机图片、不接受页面传入的路径，同样只在有启用中的拓展声明了它时才干活。原来的打字特效、背景图设置在第一次用到时换算成
   它们的配置，启停照旧。
-  「用量状态栏」（`bundled:usage-statusline`）与「请求状态条」（`bundled:proxy-request-status`）也在 `assets/extensions/` 下：
-  分别经白名单路由 `/thread-usage-live`、`/proxy-status` 取数，挂在 `composer.below`、`composer.above` 插槽里，并提供
-  `codexpp.usage`、`codexpp.proxyStatus` 服务。原来的「用量状态栏」「请求状态条」开关在第一次用到时换算成它们的启停（默认都开）。
+  「请求状态条」（`bundled:proxy-request-status`）也在 `assets/extensions/` 下：经白名单路由 `/proxy-status` 取数，挂在
+  `composer.above` 插槽里，并提供 `codexpp.proxyStatus` 服务。原来的「请求状态条」开关在第一次用到时换算成它的启停（默认开）。
+- `assets/extensions/` 里有两个包不随 Codex++ 下发：「用量状态栏」（`usage-statusline`）已由社区拓展替代而下架，源码和白名单路由
+  `/thread-usage-live`、`/thread-usage-history` 保留给社区拓展参考和使用；「原生图片路由」（`native-image-route`）会接管图片页，
+  可能向第三方发送图片并产生费用，要自己装，步骤见它的 README。
 - `codexPlus.builtins()` 返回 `[{ id, name, active, disabled, replacedBy }]`：`active` 表示内置拓展实例在用（没停用、没被顶替）；
   有设置项的内置拓展，功能本身是否打开还看那个设置项。「多开身份提示」完全用公开接口（`overlay` 插槽）写成，
   可以当作写法参考；「会话标题中间件」是 `ctx.intercept("session/title", (value, next) => …)` 链：会话首轮结束后以
@@ -965,6 +973,14 @@ codexPlus.extension((ctx) => {
 `ctx.webServer.registerUpgrade` 注册的 WebSocket 经 `/ext/dsh-<插件>/<路径>` 可用（Host 必须是本机回环地址，网页只接受同源）。
 支持情况见 `docs/plans/2026-10-30-dsh-plugin-import-design.md`（第 14 节是最新一期）。
 
+配套脚本把 `fetch('api/…')` 和 `fetch('/api/…')` 都交给该插件注册的路由，绝对 URL 仍走浏览器。
+旧插件如需更新配套脚本，在管理器重新分析并同步插件即可。前端可加载 `@deepseek-ai/dsh-client-ui-primitives`
+的部分基础组件，Markdown 和代码以纯文本显示，不提供完整的 dsh 主题或语法高亮。
+
+宿主行声明 `sessionQuery` 并注册连接后，会话插槽的 `useProjection('tokenUsage')` 可读取已记录的
+`uncachedInputTokens`、`cacheReadTokens`、`cacheWriteTokens` 和 `outputTokens`。只读该内置投影，
+不转发其他插件投影；没有可靠用量时返回 `undefined`。这些计数不是计费账单。
+
 ### 拓展间服务
 
 ```js
@@ -983,7 +999,7 @@ codexPlus.extension({ inject: ["metrics"], apply(ctx) { ctx.metrics.record("open
 - 可选依赖：`inject` 用对象写法 `{ metrics: { required: false } }`，缺了照样应用，`ctx.metrics` 为 `undefined`；
   提供方出现、消失或被替换时同样重新应用。也可以不写进 `inject`，用到时 `ctx.get(name)`（不存在为 `undefined`）。
 - `ctx.inject(deps, apply)`：子作用域，只让依赖某服务的那部分挂起 / 重建。
-- 内置服务：`sessionQuery`、`locale`；官方拓展包的数据也是服务：`codexpp.usage`（用量状态栏提供，`cached(threadId?)` 取它算好的速度、缓存命中、上下文占用）、
+- 内置服务：`sessionQuery`、`locale`；官方拓展包的数据也是服务：`codexpp.usage`（用量状态栏拓展提供，已不随包下发，装了提供它的拓展才有；`cached(threadId?)` 取它算好的速度、缓存命中、上下文占用）、
   `codexpp.proxyStatus`（请求状态条提供，`requests()` 最近的代理请求、`fetch()` 立即问一次）。这两个服务随提供它的拓展包启停，
   要自己画界面又不想依赖它们，可以直接调白名单路由 `/thread-usage-live`、`/proxy-status`。`codexPlus.services()` 列出当前已提供的服务与提供方。
 
@@ -1522,7 +1538,7 @@ window.codexPlus.call("/thread-usage-history", { session_id })
 | `/image-overlay/image` | 读背景图拓展自己配置里的那张本机图片（只读） |
 | `/request-log/recent` | 最近已完成的模型请求 `{ entries }`，按开始时间倒序；`limit` 默认 20、最多 100。每条有 `id`、`model` / `upstreamModel`、`relayName`、`durationMs`、`success`、`statusCode`、`usage.inputTokens` / `outputTokens`、`timestampMs` 等（只读，与托盘「实时请求」同源） |
 | `/proxy-status` | 进行中的模型请求 `{ requests }`，每条有 `id`、`model`、`threadId`、`relayName`、`startedAtMs`、`phase`、`firstTokenMs`、`attempts`、`autoRetries`、`retryReasons`、`estimatedOutputTokens`（只读，与官方拓展包「请求状态条」同源） |
-| `/thread-usage-live` | 会话最近的 token 事件 `{ session_id, events }`，参数同 `/thread-usage-history`。只读 rollout 尾部，可以秒级轮询（只读，与官方拓展包「用量状态栏」同源） |
+| `/thread-usage-live` | 会话最近的 token 事件 `{ session_id, events }`，参数同 `/thread-usage-history`。只读 rollout 尾部，可以秒级轮询（只读，与已下架的「用量状态栏」同源） |
 | `/backend/status` | Codex++ 版本与连接状态 `{ status, message, version }`（只读） |
 | `/settings/public` | 设置的公开子集：`codexPlusVersion`、`codexAppVersion`、`enhancementsEnabled`、`relayProfilesEnabled`、`modelCatalogFingerprint`，以及 `activeProfile { id, name, relayMode, protocol, model, contextWindow, autoCompactLimit, aggregate }`。不含地址、Key 与 config / auth 内容（只读） |
 | `/provider-prices/public` | 网关中已配置供应商的配置价 `{ providers: [{ id, name, price, modelPrices }] }`，包含停用的供应商；不含地址、Key 或其他设置（只读） |
