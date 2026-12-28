@@ -53,22 +53,31 @@ export function pickerRows(existing: string[], fetched: string[]): PickerRow[] {
   return rows;
 }
 
-/** 勾选结果 → 新的模型列表（按勾选列表的顺序），以及新增、移除各几个。 */
-export function pickerOutcome(rows: PickerRow[], selected: ReadonlySet<string>): { models: string[]; added: number; removed: number } {
-  return {
-    models: rows.filter((row) => selected.has(row.model)).map((row) => row.model),
-    added: rows.filter((row) => !row.inList && selected.has(row.model)).length,
-    removed: rows.filter((row) => row.inList && !selected.has(row.model)).length,
-  };
+/** 只应用相对拉取时的勾选差异，保留之后的手工增删、顺序和同名窗口变体。 */
+export function pickerOutcome(rows: PickerRow[], selected: ReadonlySet<string>, currentModels?: string[]) {
+  const current = currentModels ?? rows.filter(row => row.inList).map(row => row.model);
+  const removedNames = new Set(rows.filter(row => row.inList && !selected.has(row.model)).map(row => row.model));
+  const models = current.filter(model => !removedNames.has(model));
+  const removed = current.length - models.length;
+  const existing = new Set(models.map(modelSlug));
+  let added = 0;
+  for (const row of rows) {
+    if (row.inList || !selected.has(row.model) || existing.has(modelSlug(row.model))) continue;
+    models.push(row.model);
+    existing.add(modelSlug(row.model));
+    added++;
+  }
+  return { models, added, removed };
 }
 
 /** 勾选面板仍打开且用户改动了勾选（新增或移除）时，返回待合并的最终模型列表；
  * 避免用户勾完新增模型后直接点底部「保存」忘记点「使用选中的 N 个」导致新增丢失（#3524）。 */
 export function pendingPickerModels(
   picker: { rows: PickerRow[]; selected: ReadonlySet<string> } | null,
+  currentModels?: string[],
 ): string[] | null {
   if (!picker) return null;
-  const outcome = pickerOutcome(picker.rows, picker.selected);
+  const outcome = pickerOutcome(picker.rows, picker.selected, currentModels);
   if ((outcome.added === 0 && outcome.removed === 0) || outcome.models.length === 0) return null;
   return outcome.models;
 }
@@ -83,4 +92,14 @@ export function filterModels<T>(items: T[], query: string, name: (item: T) => st
 /** 每把 Key 可见的目录可能不同。多 Key 供应商只提示差异，留给用户逐项确认移除。 */
 export function defaultSyncRemovals(removed: string[], keyCount: number) {
   return new Set(keyCount > 1 ? [] : removed);
+}
+
+/** 重取同一份上游目录时保留勾选和手动取消的选项，只有首次出现的差异才用默认值。 */
+export function refreshSyncSelection(previous: string[], selected: Set<string>, next: string[], defaults = new Set<string>()) {
+  const known = new Set(previous.map(modelSlug));
+  const checked = new Set([...selected].map(modelSlug));
+  return new Set(next.filter((model) => {
+    const slug = modelSlug(model);
+    return known.has(slug) ? checked.has(slug) : defaults.has(model);
+  }));
 }

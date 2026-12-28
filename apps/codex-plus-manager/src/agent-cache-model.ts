@@ -14,10 +14,18 @@ export function selectableCacheGroups(groups: CacheGroup[]) {
   return groups.filter((group) => group.cleanable && group.eligibleFiles > 0);
 }
 
-// 推荐选择排除日志；全部选择也只包含后端允许清理的目录。
+// 日志和会话撤销备份需要用户主动选择。
 export function cacheSelection(groups: CacheGroup[], mode: "recommended" | "all") {
   return selectableCacheGroups(groups)
-    .filter((group) => mode === "all" || group.kind !== "logs")
+    .filter((group) => mode === "all" || (group.kind !== "logs" && group.kind !== "backup"))
+    .map((group) => group.id);
+}
+
+// 目录增减会让扫描快照里的序号重排。只沿用同一应用、类别和路径的勾选。
+export function restoreCacheSelection(groups: CacheGroup[], previous: CacheGroup[]) {
+  return selectableCacheGroups(groups)
+    .filter((group) => previous.some((item) =>
+      item.app === group.app && item.kind === group.kind && item.path === group.path))
     .map((group) => group.id);
 }
 

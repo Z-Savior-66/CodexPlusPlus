@@ -1,12 +1,13 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, ArrowRight, Check, CheckCircle2, ChevronRight, Download, KeyRound, LoaderCircle, PackageOpen, Plus, RefreshCw, Trash2, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { getLanguage, t, tf } from "./i18n";
 import { appConfirm } from "./app-dialog";
+import type { McpSaveOptions } from "./agent-mcp-model";
 import { PluginConfigPanel, installedPluginCount, type NativeInstalledPlugin, type PluginConfigEntry } from "./PluginConfigPanel";
-import { applyPluginInstallation, filterMarketPlugins, isPluginMarketSuccess, mergePluginMarketCatalog, pluginMarketConnector, pluginMarketPage, pluginMarketShelves, PluginMarketRequests, type MarketCatalogs, type MarketConnector, type MarketFilter, type MarketPlugin, type MarketResult, type MarketSource } from "./plugin-market-model";
+import { applyPluginInstallation, filterMarketPlugins, isPluginMarketSuccess, marketPluginConfigKey, mergePluginMarketCatalog, pluginMarketConnector, pluginMarketPage, pluginMarketShelves, PluginMarketRequests, type MarketCatalogs, type MarketConnector, type MarketFilter, type MarketPlugin, type MarketResult, type MarketSource } from "./plugin-market-model";
 import { CxBanner, CxCard, CxEmpty, CxFilters, CxToolbar } from "./cx-layout";
 import "./PluginMarketScreen.css";
 
@@ -56,9 +57,9 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   onOpenExtensions?: () => void;
   /** config.toml 里的 `[plugins.*]` 条目：「已安装」按它列（含 Codex 自带的插件）；不传就只列目录里装了的。 */
   configEntries?: PluginConfigEntry[];
-  onSaveConfig?: (id: string, body: string | null) => Promise<boolean>;
-  /** 安装 / 卸载写了 config.toml 之后：让外面重读这份配置。 */
-  onInstalledChanged?: () => void;
+  onSaveConfig?: (id: string, body: string | null, options?: McpSaveOptions) => Promise<boolean>;
+  /** 操作后同时重读公共设置和 live config.toml。 */
+  onInstalledChanged?: () => Promise<void> | void;
 } = {}) {
   // 只有完整库一个来源；旧公开库已并入它。
   const source: MarketSource = "full";
@@ -78,6 +79,8 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   const [notice, setNotice] = useState<{ message: string; failed: boolean; restart: boolean; connector?: MarketConnector } | null>(null);
   const [detailPlugin, setDetailPlugin] = useState<MarketPlugin | null>(null);
   const pageRef = useRef<HTMLDivElement | null>(null);
+  const overviewScroll = useRef(0);
+  const navigation = useRef<{ focus: string; top: number } | null>(null);
   const detailDialog = useRef<HTMLDialogElement | null>(null);
   const detailTrigger = useRef<HTMLButtonElement | null>(null);
   const catalogRef = useRef(catalogs);
@@ -85,11 +88,10 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   if (!requestRef.current) requestRef.current = new PluginMarketRequests();
   const requests = requestRef.current;
 
-  // 只在市场页面挂载或点击刷新时读取索引，应用启动不下载插件包。
-  const loadCatalog = useCallback(async (nextSource: MarketSource, refresh: boolean) => {
+  // 安装或卸载后重读本地记录。只有手动刷新才强制更新远程索引。
+  const loadCatalog = useCallback(async (nextSource: MarketSource, refresh: boolean, configRefresh?: Promise<string>) => {
     const sequence = requests.beginCatalog();
     if (sequence === null) return;
-    const cached = catalogRef.current[nextSource];
     setError("");
     setNativeError("");
     const loadNative = invoke<NativeInstalledPlugin[]>("list_native_installed_plugins").then((result) => {
@@ -97,12 +99,6 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     }).catch((cause) => {
       if (requests.isCurrentCatalog(sequence)) setNativeError(String(cause));
     });
-    if (cached && !refresh) {
-      await loadNative;
-      requests.finishCatalog(sequence);
-      setLoading(false);
-      return;
-    }
     setLoading(true);
     try {
       const result = await invoke<MarketResult>("refresh_plugin_market", { source: nextSource, refresh });
@@ -119,8 +115,13 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         setError(String(cause));
       }
     } finally {
-      await loadNative;
-      if (requests.finishCatalog(sequence)) setLoading(false);
+      const [, configError] = await Promise.all([loadNative, configRefresh]);
+      if (requests.finishCatalog(sequence)) {
+        if (configError) setError(configError);
+        setLoading(false);
+        setInstalling(null);
+        setUninstalling(null);
+      }
     }
   }, [requests]);
 
@@ -135,7 +136,15 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     void loadCatalog(source, false);
   }, [loadCatalog, source]);
 
-  useEffect(() => { setPage(0); }, [query, filter, shelfSlug]);
+  useLayoutEffect(() => {
+    const destination = navigation.current;
+    const root = pageRef.current;
+    if (!destination || !root) return;
+    navigation.current = null;
+    const screen = root.closest(".screen");
+    if (screen) screen.scrollTop = destination.top;
+    root.querySelector<HTMLElement>(destination.focus)?.focus({ preventScroll: true });
+  }, [shelfSlug, page]);
 
   useEffect(() => {
     if (detailPlugin && detailDialog.current && !detailDialog.current.open) detailDialog.current.showModal();
@@ -150,9 +159,11 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
 
   const market = catalogs[source];
   const plugins = market?.plugins ?? [];
+  const installedCandidates = useMemo(() => [...plugins, ...(market?.additionalInstalled ?? [])], [plugins, market?.additionalInstalled]);
   const language = getLanguage();
   const shelves = useMemo(() => pluginMarketShelves(plugins, market?.sections ?? [], language), [plugins, market?.sections, language]);
-  const filtered = useMemo(() => filterMarketPlugins(plugins, query, filter), [plugins, query, filter]);
+  const filterSource = filter === "installed" ? installedCandidates : plugins;
+  const filtered = useMemo(() => filterMarketPlugins(filterSource, query, filter), [filterSource, query, filter]);
   // 搜索或筛选时平铺结果；点开一组时看这一组的全部；否则按组总览（旧索引没有分组，也平铺）。
   const searching = query.trim() !== "" || filter !== "all";
   const shelf = searching ? undefined : shelves.find((item) => item.slug === shelfSlug);
@@ -160,9 +171,48 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   const listed = searching ? filtered : shelf ? shelf.plugins : plugins;
   const { totalPages, currentPage, visible } = pluginMarketPage(listed, page, PAGE_SIZE);
 
-  const openShelf = (slug: string | null) => {
+  const openShelf = (slug: string) => {
+    overviewScroll.current = pageRef.current?.closest(".screen")?.scrollTop ?? 0;
+    navigation.current = { focus: ".plugin-market-shelf h2 button", top: 0 };
     setShelfSlug(slug);
-    pageRef.current?.scrollIntoView({ block: "start" });
+    setPage(0);
+  };
+  const returnToOverview = (slug: string) => {
+    navigation.current = { focus: `#plugin-market-shelf-${CSS.escape(slug)} button`, top: overviewScroll.current };
+    setShelfSlug(null);
+    setPage(0);
+  };
+  const turnPage = (next: number) => {
+    navigation.current = { focus: ".plugin-market-row-main", top: 0 };
+    setPage(next);
+  };
+  const changeFilter = (nextFilter: MarketFilter, nextQuery = query) => {
+    setFilter(nextFilter);
+    setQuery(nextQuery);
+    setShelfSlug(null);
+    setPage(0);
+  };
+
+  const refreshConfig = async () => {
+    try {
+      await onInstalledChanged?.();
+      return "";
+    } catch (cause) {
+      return cause instanceof Error ? cause.message : String(cause);
+    }
+  };
+
+  const refresh = () => loadCatalog(source, true, refreshConfig());
+
+  const finishChange = async (sequence: number) => {
+    // 切到其他页面后，外层设置依然要接收已经提交的安装或卸载结果。
+    const configRefresh = refreshConfig();
+    if (!requests.finishInstall(sequence)) {
+      await configRefresh;
+      return;
+    }
+    // 卸载可能中途失败，更新也可能留下旧公开库安装。等清单、公共与实时配置都返回后再显示结果。
+    await loadCatalog(source, false, configRefresh);
   };
 
   const install = async (plugin: MarketPlugin) => {
@@ -170,9 +220,11 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     if (sequence === null) return;
     setInstalling(plugin);
     setNotice(null);
-    const installSource = source;
+    const installSource = plugin.source ?? source;
     try {
-      const result = await invoke<InstallResult>("install_plugin_market_item", { source: installSource, id: plugin.id });
+      const result = await invoke<InstallResult>("install_plugin_market_item", {
+        source: installSource, id: plugin.id, configKey: plugin.installed ? marketPluginConfigKey(plugin) : undefined,
+      });
       if (!requests.isCurrentInstall(sequence)) return;
       const succeeded = isPluginMarketSuccess(result.status);
       const installedPlugin = result.plugin;
@@ -190,15 +242,15 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     } catch (cause) {
       if (requests.isCurrentInstall(sequence)) setNotice({ message: String(cause), failed: true, restart: false });
     } finally {
-      if (requests.finishInstall(sequence)) setInstalling(null);
-      onInstalledChanged?.();
+      await finishChange(sequence);
     }
   };
 
   // 卸载与安装共用同一把请求锁：进行中禁止刷新、切源和其他安装/卸载（#2701）。
   const uninstall = async (plugin: MarketPlugin) => {
     if (installing || uninstalling) return;
-    const title = plugin.displayName || plugin.name;
+    const configKey = marketPluginConfigKey(plugin);
+    const title = [plugin.displayName || plugin.name, configKey].filter(Boolean).join(" · ");
     const confirmed = await appConfirm(
       tf("卸载插件“{0}”？将删除它下载到本机的插件文件，并从 Codex 配置中移除该插件；不影响其他插件。", [title]),
       { title: t("卸载插件"), confirmText: t("卸载"), danger: true },
@@ -208,9 +260,9 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     if (sequence === null) return;
     setUninstalling(plugin);
     setNotice(null);
-    const uninstallSource = source;
+    const uninstallSource = plugin.source ?? source;
     try {
-      const result = await invoke<InstallResult>("uninstall_plugin_market_item", { source: uninstallSource, id: plugin.id });
+      const result = await invoke<InstallResult>("uninstall_plugin_market_item", { source: uninstallSource, id: plugin.id, configKey });
       if (!requests.isCurrentInstall(sequence)) return;
       const succeeded = isPluginMarketSuccess(result.status);
       if (succeeded) {
@@ -227,8 +279,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
     } catch (cause) {
       if (requests.isCurrentInstall(sequence)) setNotice({ message: String(cause), failed: true, restart: false });
     } finally {
-      if (requests.finishInstall(sequence)) setUninstalling(null);
-      onInstalledChanged?.();
+      await finishChange(sequence);
     }
   };
   const busy = !!installing || !!uninstalling;
@@ -239,12 +290,12 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   }, [configEntries, nativeInstalled]);
   // 各筛选的数量只随插件列表变，不必每次输入搜索词都把整份列表再过一遍。
   const filterCounts = useMemo(() => market ? {
-    installed: filterMarketPlugins(plugins, "", "installed").length,
+    installed: filterMarketPlugins(installedCandidates, "", "installed").length,
     updates: filterMarketPlugins(plugins, "", "updates").length,
-  } : null, [market, plugins]);
+  } : null, [market, plugins, installedCandidates]);
   const filterItems: Array<{ id: MarketFilter; label: string; count?: number }> = [
     { id: "all", label: t("全部插件") },
-    { id: "installed", label: t("已安装"), count: configList && configEntries ? installedPluginCount(configEntries, plugins, nativeOnly) : filterCounts?.installed },
+    { id: "installed", label: t("已安装"), count: configList && configEntries ? installedPluginCount(configEntries, installedCandidates, nativeOnly) : filterCounts?.installed },
     { id: "updates", label: t("有更新"), count: filterCounts?.updates },
   ];
   // 顶部最多一条提示：进行中的安装 / 卸载 > 加载错误 > 上一次操作的结果。
@@ -261,8 +312,10 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
   const row = (plugin: MarketPlugin) => {
     const title = plugin.displayName || plugin.name;
     const connector = connectorLabel(pluginMarketConnector(plugin));
+    const pending = installing ?? uninstalling;
+    const changing = pending?.id === plugin.id && (pending.source ?? source) === (plugin.source ?? source);
     return (
-      <li className="plugin-market-row" data-installed={plugin.installed || undefined} key={plugin.id}>
+      <li className="plugin-market-row" data-installed={plugin.installed || undefined} key={`${plugin.source ?? source}:${plugin.id}`}>
         <button
           aria-label={tf("查看插件 {0} 的详情", [title])}
           className="plugin-market-row-main"
@@ -278,8 +331,10 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
             <span className="plugin-market-row-description">{plugin.shortDescription || plugin.description || t("暂无插件描述。")}</span>
           </span>
         </button>
-        {installing?.id === plugin.id || uninstalling?.id === plugin.id ? (
+        {changing ? (
           <span aria-label={installing ? t("安装中…") : t("卸载中…")} className="plugin-market-row-action" role="status"><LoaderCircle aria-hidden="true" className="plugin-market-spinner" /></span>
+        ) : plugin.uninstallPending ? (
+          <button className="cx-secondary" disabled={loading || busy} onClick={() => void uninstall(plugin)} type="button">{t("重试卸载")}</button>
         ) : !plugin.installed || plugin.updateAvailable ? (
           <button
             aria-label={plugin.updateAvailable ? tf("更新插件 {0}", [title]) : tf("安装插件 {0}", [title])}
@@ -305,10 +360,10 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <CxFilters
           items={filterItems}
           label={t("筛选插件")}
-          onChange={setFilter}
+          onChange={changeFilter}
           trailing={(
-            <CxToolbar onQuery={setQuery} placeholder={t("搜索插件")} query={query}>
-              <button aria-label={t("刷新索引")} className="cx-icon-button" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} title={t("刷新索引")} type="button">
+            <CxToolbar onQuery={(text) => changeFilter(filter, text)} placeholder={t("搜索插件")} query={query}>
+              <button aria-label={t("刷新索引")} className="cx-icon-button" disabled={loading || busy} onClick={() => void refresh()} title={t("刷新索引")} type="button">
                 <RefreshCw aria-hidden="true" className={loading ? "plugin-market-spinner" : ""} />
               </button>
             </CxToolbar>
@@ -327,18 +382,19 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         ) : null}
       </div>
 
-      {progress ? (
-        <div aria-live="polite" className="plugin-market-feedback" role="status">
-          <CxBanner icon={<LoaderCircle aria-hidden="true" className="plugin-market-spinner" />} title={progress} />
-        </div>
-      ) : error || (filter === "installed" && nativeError) ? (
+      {error || (filter === "installed" && nativeError) ? (
         <div className="plugin-market-feedback plugin-market-error" role="alert">
           <CxBanner icon={<X aria-hidden="true" />} title={error || nativeError} tone="warn">
-            <button className="cx-secondary" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} type="button">{t("重试")}</button>
+            <button className="cx-secondary" disabled={loading || busy} onClick={() => void refresh()} type="button">{t("重试")}</button>
           </CxBanner>
         </div>
-      ) : notice ? (
-        <div aria-live="polite" className={`plugin-market-feedback ${notice.failed ? "plugin-market-error" : ""}`} role={notice.failed ? "alert" : "status"}>
+      ) : null}
+      {progress ? (
+        <div aria-live="polite" className="plugin-market-feedback plugin-market-operation" role="status">
+          <CxBanner icon={<LoaderCircle aria-hidden="true" className="plugin-market-spinner" />} title={progress} />
+        </div>
+      ) : notice && (notice.failed || (!loading && !error)) ? (
+        <div className={`plugin-market-feedback plugin-market-operation ${notice.failed ? "plugin-market-error" : ""}`} role={notice.failed ? "alert" : "status"}>
           <CxBanner
             detail={!notice.restart ? undefined
               : notice.connector === "mcp" ? t("新开聊天后加载。连接器要先登录：打开 Codex 的「设置 → MCP」，找到这个插件的服务后登录。")
@@ -355,7 +411,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
 
       {filter === "installed" && configEntries && onSaveConfig ? (
         <PluginConfigPanel
-          busy={busy}
+          busy={busy || loading}
           entries={configEntries}
           nativePlugins={nativePlugins}
           nativeOnly={nativeOnly}
@@ -363,7 +419,7 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
           onOpenDetails={(plugin, trigger) => { detailTrigger.current = trigger as HTMLButtonElement; setDetailPlugin(plugin); }}
           onSave={onSaveConfig}
           onUpdate={(plugin) => void install(plugin)}
-          plugins={plugins}
+          plugins={installedCandidates}
           query={query}
           updatingId={installing?.id ?? null}
         />
@@ -386,29 +442,31 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
         <section aria-busy={loading} className="plugin-market-shelf">
           {shelf ? (
             <h2>
-              <button aria-label={t("返回全部插件")} className="cx-icon-button" onClick={() => openShelf(null)} type="button"><ArrowLeft aria-hidden="true" /></button>
+              <button aria-label={t("返回全部插件")} className="cx-icon-button" onClick={() => returnToOverview(shelf.slug)} type="button"><ArrowLeft aria-hidden="true" /></button>
               {shelf.title}<span className="plugin-market-shelf-count">{shelf.plugins.length}</span>
             </h2>
           ) : searching ? <h2>{tf("{0} 个结果", [listed.length])}</h2> : null}
           <ul className="plugin-market-rows">{visible.map(row)}</ul>
         </section>
+      ) : market && filter === "updates" && !query.trim() && !error ? (
+        <CxCard><CxEmpty title={t("没有可用的更新。")} /></CxCard>
       ) : !error ? (
         <CxCard>
           <CxEmpty title={market ? t("没有匹配的插件。") : t("尚未加载插件清单。")}>
             {market && searching ? (
-              <button className="cx-secondary" onClick={() => { setQuery(""); setFilter("all"); }} type="button">{t("清除筛选")}</button>
+              <button className="cx-secondary" onClick={() => changeFilter("all", "")} type="button">{t("清除筛选")}</button>
             ) : !market ? (
-              <button className="cx-secondary" disabled={loading || busy} onClick={() => void loadCatalog(source, true)} type="button">{t("刷新索引")}</button>
+              <button className="cx-secondary" disabled={loading || busy} onClick={() => void refresh()} type="button">{t("刷新索引")}</button>
             ) : null}
           </CxEmpty>
         </CxCard>
       ) : null}
 
-      {!overview && listed.length > PAGE_SIZE ? (
+      {!overview && !(filter === "installed" && configList) && listed.length > PAGE_SIZE ? (
         <nav aria-label={t("插件列表分页")} className="plugin-market-pagination">
-          <Button disabled={currentPage === 0} onClick={() => setPage(currentPage - 1)} variant="outline"><ArrowLeft aria-hidden="true" />{t("上一页")}</Button>
+          <Button disabled={currentPage === 0} onClick={() => turnPage(currentPage - 1)} variant="outline"><ArrowLeft aria-hidden="true" />{t("上一页")}</Button>
           <span aria-live="polite">{tf("第 {0} / {1} 页", [currentPage + 1, totalPages])}</span>
-          <Button disabled={currentPage + 1 >= totalPages} onClick={() => setPage(currentPage + 1)} variant="outline">{t("下一页")}<ArrowRight aria-hidden="true" /></Button>
+          <Button disabled={currentPage + 1 >= totalPages} onClick={() => turnPage(currentPage + 1)} variant="outline">{t("下一页")}<ArrowRight aria-hidden="true" /></Button>
         </nav>
       ) : null}
 
@@ -438,13 +496,14 @@ export function PluginMarketScreen({ onOpenExtensions, configEntries, onSaveConf
             <div><dt>{t("技能数")}</dt><dd>{detailPlugin.skills}</dd></div>
             {connectorLabel(pluginMarketConnector(detailPlugin)) ? <div><dt>{t("连接器")}</dt><dd>{connectorLabel(pluginMarketConnector(detailPlugin))}</dd></div> : null}
             <div><dt>{t("内部名称")}</dt><dd>{detailPlugin.name}</dd></div>
+            {detailPlugin.installed && marketPluginConfigKey(detailPlugin) ? <div><dt>{t("配置键")}</dt><dd>{marketPluginConfigKey(detailPlugin)}</dd></div> : null}
             {detailPlugin.installedVersion ? <div><dt>{t("已安装")}</dt><dd>{detailPlugin.installedVersion}</dd></div> : null}
             {detailPlugin.tags.length ? <div><dt>{t("标签")}</dt><dd className="plugin-market-tags">{detailPlugin.tags.map((tag, index) => <Badge key={`${tag}:${index}`} variant="outline">{tag}</Badge>)}</dd></div> : null}
           </dl>
           <div className="plugin-market-detail-actions">
             {detailPlugin.installed ? (
               <button aria-label={tf("卸载插件 {0}", [detailPlugin.displayName || detailPlugin.name])} className="cx-secondary plugin-market-uninstall" disabled={loading || busy} onClick={() => fromDetails(uninstall, detailPlugin)} type="button">
-                <Trash2 aria-hidden="true" />{t("卸载")}
+                <Trash2 aria-hidden="true" />{detailPlugin.uninstallPending ? t("重试卸载") : t("卸载")}
               </button>
             ) : null}
             {detailPlugin.installed && !detailPlugin.updateAvailable ? null : (

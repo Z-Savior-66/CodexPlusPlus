@@ -41,17 +41,24 @@
     statusMenu: false,
     projectMenu: false,
     showAll: false,
-    refocusQuickAdd: false,
+    quickDrafts: new Map(),
+    refocusQuickAdd: null,
     // 鼠标按下期间不重画：失焦保存触发的重画会把正要点的按钮换掉，这一下点击就丢了。
     pointerDown: false,
     renderPending: false,
     lastWrite: null,
+    lastWriteId: null,
+    fieldInputs: new WeakMap(),
+    drafts: new Map(),
     revealId: null,
     picker: null,
     navigation: 0,
     starting: false,
     polling: false,
     pollTimer: null,
+    mount: 0,
+    readVersion: 0,
+    writeVersion: 0,
     onFocus: null,
     onRelease: null,
   };
@@ -153,6 +160,8 @@
     running: { label: "运行中", tone: "running" },
     finished: { label: "已跑完", tone: "done" },
     aborted: { label: "已中断", tone: "warn" },
+    failed: { label: "失败", tone: "warn" },
+    unverified: { label: "无法确认会话", tone: "warn" },
     idle: { label: "未开始", tone: "idle" },
   };
 
@@ -230,17 +239,40 @@
 
     function homeEditor() {
       const editors = document.querySelectorAll('[data-composer-placement="home"] :is([data-codex-composer][contenteditable=true], .ProseMirror[contenteditable=true], textarea:not([disabled]))');
-      return [...editors].find(n => n.getClientRects().length &&
+      const visible = [...editors].filter(n => n.getClientRects().length &&
         !n.closest('[inert],[aria-hidden=true],[data-app-shell-active-page=false],[data-codex-inactive-chat-pane],.codex-plus-task-page'));
+      return visible.length === 1 ? visible[0] : null;
+    }
+    // 导航消息里的 project 只是请求。以当前首页输入框实际绑定的本机项目和工作目录为准。
+    function projectMatches(editor, draft) {
+      if (!draft.project) return true;
+      const root = editor.closest('[data-composer-placement="home"]');
+      if (!root) return false;
+      const owner = matches => typeof codexPlusReactOwnerProps === "function" ? codexPlusReactOwnerProps(root, 24, matches) : null;
+      const props = owner(p => typeof p.cwd === "string" || Array.isArray(p.workspaceRoots));
+      const selected = owner(p => p.projectId || p.projectAssignment?.projectId || p.project?.projectId);
+      const assignment = selected?.projectAssignment || selected?.project;
+      const hosts = [root.dataset.composerHostId, root.dataset.hostId, props?.executionHostId, props?.hostId,
+        selected?.executionHostId, selected?.hostId, assignment?.projectKind, assignment?.type].filter(Boolean);
+      if (!hosts.length || hosts.some(host => host !== "local") || props?.workspaceKind === "projectless") return false;
+      const ids = [root.dataset.composerProjectId, props?.projectId, selected?.projectId, assignment?.projectId].filter(Boolean);
+      if (draft.projectId && (!ids.length || ids.some(id => id !== draft.projectId))) return false;
+      const paths = [root.dataset.composerCwd, props?.cwd, selected?.cwd].filter(Boolean);
+      const roots = Array.isArray(props?.workspaceRoots) ? props.workspaceRoots : [];
+      if (roots.length && !roots.some(path => sameWorkspacePath(path, draft.project))) return false;
+      if (!paths.length && roots.length === 1) paths.push(roots[0]);
+      return paths.length > 0 && paths.every(path => sameWorkspacePath(path, draft.project));
     }
     const state = codexPlusTaskBoardState;
+    const write = state.lastWrite;
+    const version = state.writeVersion;
+    const changed = () => write !== state.lastWrite || version !== state.writeVersion || codexPlusTaskUnsaved(task.id);
     const draft = await codexPlusTaskRequest("prepareDraft", { id: task.id });
-    if (!page.isConnected || state.selectedId !== task.id) return;
+    if (!page.isConnected || state.selectedId !== task.id || changed()) return;
     const before = codexPlusTaskRunsFor(task.id).map(run => run.threadId);
     const navigation = { codexAppMode: "codex", prefillComposerMode: "local", focusComposerNonce: Date.now() };
     if (draft.project) {
       navigation.project = draft.projectId ? { type: "local", projectId: draft.projectId } : null;
-      if (!draft.projectId) showToast("当前窗口未找到唯一匹配的项目，发送前请选择：" + draft.project, { type: "info" });
     }
     const reviewFilter = state.filter === "in_review";
     const route = () => window.dispatchEvent(new MessageEvent("message", {
@@ -250,11 +282,13 @@
     const native = newChatButton();
     if (native) native.click();
     else route();
-    const normalize = text => text.replace(/\s+/g, " ").trim();
+    const normalize = text => text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").trim();
+    const editorText = editor => normalize(editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText);
     let inserted = false;
+    let waitingForProject = false;
     for (let attempt = 0; attempt < 60; attempt++) {
       await new Promise(resolve => setTimeout(resolve, 70));
-      if (document.querySelector(".codex-plus-task-page") && !page.isConnected) return;
+      if (changed() || (document.querySelector(".codex-plus-task-page") && !page.isConnected)) return;
       if (native && draft.project && attempt === 1) route();
       if (attempt < (draft.project ? 4 : 2)) continue;
       const editor = homeEditor();
@@ -265,25 +299,36 @@
         continue;
       }
       if (getComputedStyle(editor).visibility !== "visible") continue;
-      const value = editor instanceof HTMLTextAreaElement ? editor.value : editor.innerText;
-      if (normalize(value) === normalize(draft.prompt)) {
-        editor.focus();
+      waitingForProject = !projectMatches(editor, draft);
+      if (waitingForProject) continue;
+      const value = editorText(editor);
+      if (value && value !== normalize(draft.prompt)) {
+        showToast("新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。", { type: "warn" });
+        return;
+      }
+      // 聚焦会同步切换原生项目或重新挂载编辑器。插入和确认前都再核对一次。
+      editor.focus();
+      if (homeEditor() !== editor || (document.activeElement && document.activeElement !== editor)
+          || !projectMatches(editor, draft) || editorText(editor) !== value || changed()) continue;
+      if (value) {
         if (["in_progress", "in_review"].includes(draft.statusFrom)) {
-          const data = await codexPlusTaskRequest("draftReady", { id: task.id, statusAt: draft.statusAt, before });
+          const data = await codexPlusTaskRequest("draftReady", {
+            id: task.id, statusAt: draft.statusAt, project: draft.project, updatedAt: draft.updatedAt, before,
+          });
           if (reviewFilter && data.tasks.some(t => t.id === task.id && t.status === "in_progress")) {
             try { localStorage.setItem("codex-plus-task-board-filter", "in_progress"); } catch {}
           }
         }
         return;
       }
-      if (normalize(value)) {
-        showToast("新聊天中已有其他草稿，未覆盖。请先保存或清空后重试。", { type: "warn" });
-        return;
-      }
       if (!inserted) {
         codexPlusInsertComposerText(editor, draft.prompt);
         inserted = true;
       }
+    }
+    if (waitingForProject) {
+      showToast("未能确认新聊天的工作目录，请先选择项目再重试：" + draft.project, { type: "warn" });
+      return;
     }
     showToast("未能确认新聊天草稿，任务状态未改动。请展开侧栏后重试。", { type: "warn" });
   }
@@ -438,20 +483,48 @@
     return result;
   }
 
+  // 开页、手动刷新、失败重读和轮询共享顺序。已排队的编辑和已确认的写入都会使旧快照失效。
+  function codexPlusTaskBeginRead() {
+    const state = codexPlusTaskBoardState;
+    const { mount, writeVersion, lastWrite } = state;
+    const version = ++state.readVersion;
+    return () => mount === state.mount && version === state.readVersion
+      && writeVersion === state.writeVersion && lastWrite === state.lastWrite;
+  }
+
   /** 执行一个动作并刷新；失败时显示原因并重读一次，免得本地乐观改动和文件对不上。 */
   async function codexPlusTaskRun(action, args = {}) {
     const state = codexPlusTaskBoardState;
+    const mount = state.mount;
+    const reading = action === "list";
+    const write = reading ? null : ++state.writeVersion;
+    const current = reading ? codexPlusTaskBeginRead() : () => mount === state.mount && write === state.writeVersion;
+    let refresh = false;
     try {
       const data = await codexPlusTaskRequest(action, args);
+      if (!current()) {
+        // 迟到的写回执仍归原调用方；当前页面只采纳重新读取的磁盘状态。
+        if (!reading && state.pollTimer) void codexPlusTaskPoll();
+        return reading ? null : data;
+      }
+      if (!reading) state.readVersion++;
       state.data = data;
       state.error = "";
+      refresh = true;
       return data;
     } catch (error) {
+      if (!current()) return null;
       state.error = error?.message || String(error);
-      try { state.data = await codexPlusTaskRequest("list"); } catch {}
+      const valid = codexPlusTaskBeginRead();
+      try {
+        const data = await codexPlusTaskRequest("list");
+        if (valid()) state.data = data;
+      } catch {}
+      refresh = valid();
       return null;
     } finally {
-      renderCodexPlusTaskBoard();
+      // 编辑和新建还要推进各自草稿的保存基线，完成后统一重画。
+      if (refresh && action !== "update" && action !== "create") renderCodexPlusTaskBoard();
     }
   }
 
@@ -533,22 +606,24 @@
       ? `<div class="codex-plus-task-empty">${codexPlusTaskIcons.search}<strong>没有匹配的任务</strong><span>换个关键词试试，编号写 T-12 或 12 都行。</span></div>`
       : `<div class="codex-plus-task-empty">${codexPlusTaskIcons.note}<strong>「${escapeHtml(entry.label)}」里没有任务</strong><span>${escapeHtml(entry.hint)}</span></div>`;
     const scrollTop = main.scrollTop;
-    // 快速新建框正在打字时（定时重读触发重画），保住已经打的字和光标。
+    const previous = main.querySelector("[data-codex-task-quick-add]");
+    if (previous && !previous.disabled) codexPlusTaskRememberQuickAdd(previous);
     const active = document.activeElement;
-    const typing = active instanceof HTMLInputElement && main.contains(active) && active.matches("[data-codex-task-quick-add]")
-      ? { value: active.value, start: active.selectionStart, end: active.selectionEnd }
+    const typing = active && active === previous && active.dataset.codexTaskQuickFilter === state.filter
+      ? { start: active.selectionStart, end: active.selectionEnd }
       : null;
     main.innerHTML = `${quickAdd}${total ? body + more : empty}`;
     main.scrollTop = scrollTop;
     const input = main.querySelector("[data-codex-task-quick-add]");
-    if (state.refocusQuickAdd) {
-      input?.focus();
-      state.refocusQuickAdd = false;
-    } else if (typing && input) {
-      input.value = typing.value;
-      input.focus();
-      input.setSelectionRange(typing.start, typing.end);
+    if (input) {
+      const draft = state.quickDrafts.get(state.filter);
+      input.dataset.codexTaskQuickFilter = state.filter;
+      input.value = draft?.value || "";
+      input.disabled = !!draft?.pending;
+      if (typing || state.refocusQuickAdd === state.filter) input.focus();
+      if (typing) input.setSelectionRange(typing.start, typing.end);
     }
+    state.refocusQuickAdd = null;
   }
 
   function renderCodexPlusTaskDetail() {
@@ -572,7 +647,7 @@
         <button type="button" class="codex-plus-task-icon-button" data-codex-task-action="closeDetail" title="取消选中（Esc）" aria-label="取消选中（Esc）">${codexPlusTaskIcons.close}</button>
       </header>
       <div class="codex-plus-task-detail-body">
-        <textarea class="codex-plus-task-title-input" data-codex-task-field="title" rows="1" aria-label="标题" placeholder="标题">${escapeHtml(task.title)}</textarea>
+        <textarea class="codex-plus-task-title-input" data-codex-task-field="title" rows="1" aria-label="标题" placeholder="标题"></textarea>
         <div class="codex-plus-task-props">
           <span class="codex-plus-task-prop-label">状态</span>
           <div class="codex-plus-task-prop-value">
@@ -595,8 +670,18 @@
         ${codexPlusTaskStartSection(task, runs)}
         ${codexPlusTaskRunList(runs, task)}
         <div class="codex-plus-task-section-head"><label for="codex-plus-task-body">描述</label>${checklist.total ? `<span title="正文里的 - [ ] 清单">清单 ${checklist.done}/${checklist.total}</span>` : ""}</div>
-        <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。">${escapeHtml(task.body)}</textarea>
+        <textarea id="codex-plus-task-body" class="codex-plus-task-body-input" data-codex-task-field="body" placeholder="要做什么、为什么、做到什么程度算完。支持 Markdown，- [ ] 写清单。"></textarea>
       </div>`;
+    // 输入框显示的原文可能早于轮询得到的 task。基线跟着输入框走，失败草稿跟着任务走。
+    for (const input of aside.querySelectorAll("[data-codex-task-field]")) {
+      const field = input.dataset.codexTaskField;
+      const key = `${task.id}:${field}`;
+      const draft = state.drafts.get(key) || {
+        key, id: task.id, field, base: task[field], value: task[field], dirty: false, revision: 0, pending: 0, error: "",
+      };
+      input.value = draft.value;
+      state.fieldInputs.set(input, draft);
+    }
   }
 
   /** 详情里的状态菜单：每项一个状态，带说明；当前状态高亮。 */
@@ -696,9 +781,29 @@
   function renderCodexPlusTaskBanner() {
     const banner = document.querySelector("[data-codex-task-banner]");
     if (!banner) return;
-    const error = codexPlusTaskBoardState.error;
-    banner.hidden = !error;
-    banner.textContent = error;
+    const state = codexPlusTaskBoardState;
+    const failed = [...state.drafts.values()].find(draft => draft.id === state.selectedId && draft.error);
+    const oversized = state.data?.oversizedFiles || [];
+    banner.hidden = !failed && !state.error && !oversized.length;
+    banner.textContent = failed?.error || state.error;
+    const actionButton = (action, label) => {
+      const button = markCodexPlusExtensionNode(document.createElement("button"), "builtin-task-board");
+      button.type = "button";
+      button.className = "codex-plus-task-plain-button";
+      button.dataset.codexTaskAction = action;
+      button.textContent = label;
+      return button;
+    };
+    if (failed) {
+      const retry = actionButton("retryEdit", "处理草稿");
+      retry.dataset.draft = failed.key;
+      banner.append(" ", retry);
+    }
+    if (oversized.length) {
+      const copy = actionButton("copyOversizedPaths", "复制文件路径");
+      copy.title = oversized.join("\n");
+      banner.append(` ${oversized.length} 个任务文件超过 1 MiB，请在编辑器中缩短后刷新。 `, copy);
+    }
   }
 
   /** 详情里有输入框正在编辑时不重画详情，免得打断输入；失焦保存后会再画。 */
@@ -723,51 +828,149 @@
   // ---------- 操作 ----------
 
   /** 先在本地改掉再写文件：拖任务改状态时不用等写完才挪过去。 */
-  function codexPlusTaskUpdate(id, patch) {
+  function codexPlusTaskUpdate(id, patch, draft = null) {
+    const state = codexPlusTaskBoardState;
     const task = codexPlusTasks().find((item) => item.id === id);
     if (!task) return;
-    Object.assign(task, patch);
-    if (patch.status) task.statusAt = Date.now();
-    renderCodexPlusTaskBoard();
-    // 记下最近一次写入：「在 Codex 中开始」要等它写完，新对话里才是刚改的标题和正文。
-    codexPlusTaskBoardState.lastWrite = codexPlusTaskRun("update", { id, patch });
+    const revision = draft?.revision;
+    if (draft) {
+      draft.pending++;
+    } else {
+      Object.assign(task, patch);
+      if (patch.status) task.statusAt = Date.now();
+      renderCodexPlusTaskBoard();
+    }
+    // 串行提交，后一笔在前一笔成功后才取基线。失败的草稿不会被其它字段的响应清掉。
+    state.lastWriteId = id;
+    const write = Promise.resolve(state.lastWrite).then(async () => {
+      if (draft) patch[draft.field === "title" ? "expectedTitle" : "expectedBody"] = draft.base;
+      const data = await codexPlusTaskRun("update", { id, patch });
+      if (draft) {
+        draft.pending--;
+        const saved = data?.tasks?.find(item => item.id === id);
+        if (saved) {
+          draft.base = data.savedFields?.[draft.field] ?? patch[draft.field];
+          draft.error = "";
+          if (revision === draft.revision) {
+            draft.value = draft.base;
+            state.drafts.delete(draft.key);
+          }
+        } else {
+          draft.error = state.error || "任务保存失败，已保留草稿";
+        }
+      }
+      if (state.lastWrite === write) state.lastWriteId = null;
+      renderCodexPlusTaskBoard();
+      return Boolean(data);
+    });
+    state.lastWrite = write;
+  }
+
+  function codexPlusTaskRememberQuickAdd(input) {
+    const state = codexPlusTaskBoardState;
+    const filter = input.dataset.codexTaskQuickFilter;
+    if (!filter || input.disabled) return;
+    if (input.value) state.quickDrafts.set(filter, { value: input.value });
+    else state.quickDrafts.delete(filter);
   }
 
   async function codexPlusTaskCreate(input, openAfter) {
+    const state = codexPlusTaskBoardState;
     const title = input.value.trim();
     const status = input.getAttribute("data-codex-task-quick-add");
-    if (!title || input.disabled) return;
+    const filter = input.dataset.codexTaskQuickFilter;
+    if (!title || input.disabled || filter !== state.filter) return;
+    const { mount, selectedId } = state;
+    const submitted = { value: input.value, pending: true };
+    state.quickDrafts.set(filter, submitted);
     input.disabled = true;
     const data = await codexPlusTaskRun("create", { task: { title, status } });
-    if (!data) {
-      // 失败时保留写好的字（重画换掉了输入框，这里补回去）。
-      const again = document.querySelector("[data-codex-task-quick-add]");
-      if (again) again.value = title;
-      return;
+    const ownDraft = state.quickDrafts.get(filter) === submitted;
+    if (ownDraft) {
+      if (data) state.quickDrafts.delete(filter);
+      else submitted.pending = false;
     }
-    if (openAfter) {
+    const active = document.activeElement;
+    const refocus = ownDraft && mount === state.mount && filter === state.filter && selectedId === state.selectedId
+      && (!active || active === document.body || active.dataset?.codexTaskQuickFilter === filter);
+    if (data && openAfter && refocus) {
       codexPlusTaskSelect(data.created);
       document.querySelector('[data-codex-task-field="body"]')?.focus();
     } else {
-      codexPlusTaskBoardState.refocusQuickAdd = true;
-      codexPlusTaskBoardState.revealId = data.created;
+      if (refocus) {
+        state.refocusQuickAdd = filter;
+        if (data) state.revealId = data.created;
+      }
       renderCodexPlusTaskBoard();
     }
   }
 
+  function codexPlusTaskUnsaved(id) {
+    return [...codexPlusTaskBoardState.drafts.values()].some(draft => draft.id === id);
+  }
+
+  function codexPlusTaskEditField(input) {
+    const state = codexPlusTaskBoardState;
+    const draft = state.fieldInputs.get(input);
+    if (!draft) return;
+    draft.value = input.value;
+    draft.dirty = true;
+    draft.revision++;
+    state.drafts.set(draft.key, draft);
+  }
+
   function codexPlusTaskCommitField(input) {
-    const id = codexPlusTaskBoardState.selectedId;
-    const task = codexPlusTasks().find((item) => item.id === id);
-    const field = input.getAttribute("data-codex-task-field");
-    if (!task || !field) return;
-    const value = input.value;
-    if (field === "title") {
-      const title = value.trim();
-      if (!title) { input.value = task.title; return; }
-      if (title !== task.title) codexPlusTaskUpdate(id, { title });
-    } else if (field === "body") {
-      if (value.trimEnd() !== task.body) codexPlusTaskUpdate(id, { body: value });
+    const state = codexPlusTaskBoardState;
+    const draft = state.fieldInputs.get(input);
+    if (!draft) return;
+    const { id, field } = draft;
+    const task = codexPlusTasks().find(item => item.id === id);
+    if (!task) return;
+    if (!draft.dirty) {
+      if (!state.drafts.has(draft.key)) input.value = draft.value = draft.base = task[field];
+      return;
     }
+    draft.dirty = false;
+    const value = field === "title" ? draft.value.trim() : draft.value.trimEnd();
+    if (!draft.pending && (value === draft.base || (field === "title" && !value))) {
+      state.drafts.delete(draft.key);
+      input.value = draft.value = draft.base = task[field];
+      if (draft.error) {
+        state.error = draft.error = "";
+        renderCodexPlusTaskBanner();
+      }
+      return;
+    }
+    codexPlusTaskUpdate(id, { [field]: value }, draft);
+  }
+
+  async function codexPlusTaskRetryEdit(key) {
+    const state = codexPlusTaskBoardState;
+    const draft = state.drafts.get(key);
+    if (!draft?.error || draft.pending || draft.dirty) return;
+    const task = codexPlusTasks().find(item => item.id === draft.id);
+    if (!task) return;
+    const disk = task[draft.field];
+    if (draft.base !== disk) {
+      const revision = draft.revision;
+      const answer = await codexPlusAsk({
+        title: `T-${task.id} 的${draft.field === "title" ? "标题" : "正文"}已在其他窗口修改`,
+        message: "输入框中保留了你的草稿。可以复制草稿后取消，或选择要保留的版本。",
+        input: { multiline: true, default: draft.value },
+        options: [{ value: "file", label: "使用文件内容" }, { value: "save", label: "保存我的修改" }],
+      });
+      if (!answer || revision !== draft.revision || state.drafts.get(key) !== draft || state.selectedId !== draft.id) return;
+      if (answer.value === "file") {
+        state.drafts.delete(key);
+        state.error = "";
+        renderCodexPlusTaskBoard();
+        return;
+      }
+      draft.base = disk;
+      draft.value = answer.text;
+      draft.revision++;
+    }
+    codexPlusTaskUpdate(draft.id, { [draft.field]: draft.value }, draft);
   }
 
   function codexPlusTaskSelect(id) {
@@ -844,6 +1047,17 @@
     const button = target?.closest("[data-codex-task-action]");
     if (!button) return;
     switch (button.getAttribute("data-codex-task-action")) {
+      case "retryEdit":
+        await codexPlusTaskRetryEdit(button.dataset.draft);
+        return;
+      case "copyOversizedPaths":
+        try {
+          await navigator.clipboard.writeText(button.title);
+          showToast("已复制文件路径");
+        } catch {
+          showToast(button.title, { type: "warn" });
+        }
+        return;
       case "reload":
         await codexPlusTaskRun("list");
         return;
@@ -908,8 +1122,15 @@
         state.starting = true;
         button.disabled = true;
         try {
-          await state.lastWrite;
-          if (page.isConnected && task.id === state.selectedId) await codexPlusTaskStartHere(task, page);
+          const pending = state.lastWrite;
+          const pendingId = state.lastWriteId;
+          const saved = await pending;
+          if (!page.isConnected || task.id !== state.selectedId || pending !== state.lastWrite) return;
+          if ((pendingId === task.id && !saved) || codexPlusTaskUnsaved(task.id)) {
+            showToast(state.error || "请先处理未保存的任务修改", { type: "warn" });
+            return;
+          }
+          await codexPlusTaskStartHere(task, page);
         } catch (error) {
           showToast(error.message || "创建任务草稿失败", { type: "warn" });
         } finally {
@@ -926,7 +1147,10 @@
           message: "任务文件会被删掉，编号不会再用。不想做了可以改成「已取消」，记录会保留。",
           options: [{ value: "delete", label: "删除" }],
         });
-        if (answer && await codexPlusTaskRun("delete", { id: task.id })) codexPlusTaskSelect(null);
+        if (answer && await codexPlusTaskRun("delete", { id: task.id })) {
+          for (const [key, draft] of state.drafts) if (draft.id === task.id) state.drafts.delete(key);
+          codexPlusTaskSelect(null);
+        }
         return;
       }
       default:
@@ -954,6 +1178,7 @@
         void codexPlusTaskCreate(quickAdd, event.metaKey || event.ctrlKey);
       } else if (event.key === "Escape") {
         quickAdd.value = "";
+        codexPlusTaskRememberQuickAdd(quickAdd);
         quickAdd.blur();
         codexPlusTaskParkFocus("[data-codex-task-shell]");
       }
@@ -1070,23 +1295,25 @@
     const state = codexPlusTaskBoardState;
     if (state.polling || !document.querySelector("[data-codex-task-main]") || document.hidden) return;
     const previous = state.data;
-    const timer = state.pollTimer;
-    const stale = () => state.data !== previous || state.pollTimer !== timer;
-    state.polling = true;
+    const current = codexPlusTaskBeginRead();
+    const stale = () => state.data !== previous || !current();
+    state.polling = current;
     try {
       if (previous?.tasks?.every(task => ["done", "cancelled", "blocked"].includes(task.status))) {
         const files = await codexPlusTaskRequest("taskFiles");
-        if (stale() || JSON.stringify(files.tasks) === JSON.stringify(previous.tasks)) return;
+        if (stale() || (JSON.stringify(files.tasks) === JSON.stringify(previous.tasks)
+          && JSON.stringify(files.oversizedFiles) === JSON.stringify(previous.oversizedFiles))) return;
       }
       const data = await codexPlusTaskRequest("list");
-      if (stale() || JSON.stringify([data.tasks, data.runs]) === JSON.stringify([previous?.tasks, previous?.runs])) return;
+      if (stale() || (JSON.stringify([data.tasks, data.runs]) === JSON.stringify([previous?.tasks, previous?.runs])
+        && JSON.stringify(data.oversizedFiles) === JSON.stringify(previous?.oversizedFiles))) return;
       state.data = data;
       state.error = "";
       renderCodexPlusTaskBoard();
     } catch {
       // 定时读取失败时保留当前面板，下次刷新再试。
     } finally {
-      state.polling = false;
+      if (state.polling === current) state.polling = false;
     }
   }
 
@@ -1095,6 +1322,7 @@
     closeCodexPlusPage();
     document.querySelectorAll('.codex-plus-modal-overlay, [data-codex-plus-dialog="true"]').forEach((node) => node.remove());
     const state = codexPlusTaskBoardState;
+    state.mount++;
     try {
       const saved = localStorage.getItem("codex-plus-task-board-filter");
       state.filter = saved && (saved === "open" || codexPlusTaskStatuses.some((entry) => entry.id === saved)) ? saved : "open";
@@ -1129,7 +1357,10 @@
       if (event.target instanceof Element && event.target.matches("[data-codex-task-field]")) codexPlusTaskCommitField(event.target);
     });
     overlay.addEventListener("input", (event) => {
-      if (!(event.target instanceof Element) || !event.target.matches("[data-codex-task-search]")) return;
+      if (!(event.target instanceof Element)) return;
+      if (event.target.matches("[data-codex-task-quick-add]")) return codexPlusTaskRememberQuickAdd(event.target);
+      if (event.target.matches("[data-codex-task-field]")) return codexPlusTaskEditField(event.target);
+      if (!event.target.matches("[data-codex-task-search]")) return;
       state.query = event.target.value;
       state.showAll = false;
       renderCodexPlusTaskMain();
@@ -1164,6 +1395,8 @@
     window.__codexPlusExtensionPageCleanup = () => {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
+      state.mount++;
+      state.polling = false;
       state.picker?.close();
       window.removeEventListener("focus", state.onFocus);
       state.onFocus = null;
@@ -1176,7 +1409,7 @@
       const editing = document.activeElement;
       if (editing instanceof Element && editing.matches("[data-codex-task-field]")) codexPlusTaskCommitField(editing);
     };
-    Object.assign(state, { error: "", statusMenu: false, projectMenu: false, showAll: false, refocusQuickAdd: false, pointerDown: false, renderPending: false });
+    Object.assign(state, { error: "", statusMenu: false, projectMenu: false, showAll: false, refocusQuickAdd: null, pointerDown: false, renderPending: false });
     renderCodexPlusTaskBoard();
     void codexPlusTaskRun("list");
   }

@@ -185,7 +185,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
     <td valign="top"><strong>🤝 子 Agent 协作</strong><br>在 Codex 对话里委派 DeepSeek、Claude Code、Google Antigravity，可排队并发。</td>
   </tr>
   <tr>
-    <td valign="top"><strong>💬 会话管理</strong><br>Codex、Claude Code、Grok 的会话放在一起；删除撤销、导出、批量移动、<a href="docs/turn-rewind.md">轮次回退</a>。</td>
+    <td valign="top"><strong>💬 会话管理</strong><br>集中查看 Codex、Claude Code、OpenCode 和 Grok 会话。OpenCode 会话只读，可复制恢复命令。Codex 支持删除撤销、导出、批量移动和<a href="docs/turn-rewind.md">轮次回退</a>。</td>
     <td valign="top"><strong>🧵 Codex 多开</strong><br>每个供应商一个隔离实例。</td>
   </tr>
   <tr>
@@ -206,7 +206,7 @@ Codex++ 是 AI 编程 Agent 的统一管理应用，构建于万物皆拓展的�
   </tr>
   <tr>
     <td valign="top"><strong>🪪 Codex 登录身份 · 新</strong><br>ChatGPT 账号或纯 API；纯 API 下打开「解锁更多入口」，用 API Key 也能进 ChatGPT 专属入口。</td>
-    <td valign="top"><strong>⬇️ 后台更新</strong><br>发现新版本先在后台下好安装包，侧栏提示，点「安装」才安装。</td>
+    <td valign="top"><strong>⬇️ 后台更新</strong><br>安装版可在后台下载更新，点「安装」后生效。Windows 便携版会提示前往发布页查看可用的更新方式。</td>
   </tr>
 </table>
 
@@ -382,11 +382,13 @@ Codex++ 自带的 Codex 增强（插件市场解锁、模型白名单、原生 F
 
 ## 快速上手
 
-**1. 下载安装包**：前往 [GitHub Releases](https://github.com/BigPizzaV3/CodexPlusPlus/releases)。
+**1. 下载安装包**：前往 [本分支的 GitHub Releases](https://github.com/Z-Savior-66/CodexPlusPlus/releases)。
 
 | 你的设备 | 安装包 |
 | --- | --- |
 | Windows · x64 | `CodexPlusPlus-*-windows-x64-setup.exe` |
+
+本分支只发布 Windows x64 安装程序。使用旧版 Windows 便携包时，更新提示会打开对应的发布页。
 
 首次打开会有两步的启动引导：连接模型、启动 Codex。也可以跳过，按下面自己来。
 
@@ -438,6 +440,15 @@ another-model[128000]
 API Key 只保存在本机，界面里只显示打码后的样子；提交反馈前请隐藏密钥与认证信息。
 
 ## 常见问题
+
+<details>
+  <summary><strong>在供应商里登录多个 ChatGPT 账号，会被限制使用吗？</strong></summary>
+
+仅凭本机保存的账号数量，无法判断 OpenAI 是否会限制某个账号。只使用你本人获准使用的账号，遵守所在组织的规定，避免共享登录凭据或通过轮换账号绕过服务限额。
+
+如果希望某个订阅达到自设上限后就停止，在该供应商的「ChatGPT 订阅额度」中将「达到上限后」设为「停止请求」。自动组遇到这个上限时也会停止查找后续成员。收到账号警告时，请按 OpenAI 通知中的说明核查或申诉。[账号使用政策](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [使用条款](https://openai.com/policies/terms-of-use/) · [账号警告和申诉](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
+
+</details>
 
 <details>
   <summary><strong>怎样在侧栏查看订阅余量、整理本机项目？</strong></summary>

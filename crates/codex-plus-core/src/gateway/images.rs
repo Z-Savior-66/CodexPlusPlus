@@ -128,7 +128,7 @@ pub struct ImageOption {
 
 /// ChatGPT 订阅账号那一项显示的模型名：后端的模型目录里没有生图模型，这是 Codex CLI 生图时用的名字。
 /// 后端自己选模型，写什么都一样。
-const CHATGPT_IMAGE_LABEL: &str = "gpt-image-2";
+pub(super) const CHATGPT_IMAGE_LABEL: &str = "gpt-image-2";
 
 /// 一家供应商能画图的模型：ChatGPT 账号是内置的一项，其余按名字从模型列表里挑。
 pub fn provider_image_models(relay: &RelayProfile) -> Vec<String> {
@@ -199,8 +199,12 @@ pub fn targets(
                 model: (!option.vendor_picks).then(|| option.model.clone()),
             })
     };
-    let all = options(gateway);
+    let mut all = options(gateway);
     if wanted.is_empty() {
+        if let Some(binding) = gateway.binding(agent) {
+            let pool = super::route::binding_pool_relays(gateway, binding);
+            all.retain(|option| pool.iter().any(|relay| relay.id == option.provider_id));
+        }
         // ChatGPT 账号在前；其余每家只试一次（同一家换个模型多半也是同样的错）。
         let mut targets: Vec<ImageTarget> = all
             .iter()
@@ -235,21 +239,9 @@ pub fn targets(
     {
         return Ok(target(option).into_iter().collect());
     }
-    // 不在列表里的（名字认不出是生图模型，或那家已关闭 / 删除）：供应商还在且打开着就照样发。
-    let (provider_id, model) = wanted.split_once('/').unwrap_or(("", wanted));
-    match gateway
-        .providers
-        .iter()
-        .find(|provider| provider.enabled && provider.relay.id == provider_id)
-    {
-        Some(provider) => Ok(vec![ImageTarget {
-            relay: provider.relay.clone(),
-            model: (!is_chatgpt_account(&provider.relay)).then(|| model.to_string()),
-        }]),
-        None => Err(format!(
-            "生图模型 {wanted} 所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
-        )),
-    }
+    Err(format!(
+        "生图模型 {wanted} 已不可用或所在的供应商已删除或关闭：在「工具与提示词 → MCP → 生图工具」里换一个"
+    ))
 }
 
 /// 请求里写的模型名：JSON 的 `model` 字段，或 multipart 里 `model` 那一段的值。
@@ -258,10 +250,8 @@ pub fn requested_model(body: &[u8], content_type: &str) -> Option<String> {
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        let at = find(body, b"name=\"model\"", 0)?;
-        let start = find(body, b"\r\n\r\n", at)? + 4;
-        let end = find(body, b"\r\n--", start)?;
-        return std::str::from_utf8(&body[start..end])
+        let model = multipart_model_range(body, content_type)?;
+        return std::str::from_utf8(&body[model])
             .ok()
             .map(str::trim)
             .filter(|model| !model.is_empty())
@@ -572,6 +562,7 @@ pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
         || text.contains("unknown parameter")
         || text.contains("unrecognized")
         || text.contains("extra inputs are not permitted")
+        || text.contains("\"extra_forbidden\"")
         || text.contains("not allowed");
     if !param_rejected {
         return false;
@@ -580,15 +571,50 @@ pub fn looks_like_unsupported_param_error(status: u16, body: &[u8]) -> bool {
     !text.contains("insufficient") && !text.contains("quota") && !text.contains("balance")
 }
 
-/// 从 JSON 生图请求体中剥离非通用扩展字段，只保留最小通用字段集；若未发生删减返回 `None`。
+/// 生成请求保留通用字段，带源图或遮罩的编辑请求只剥离已知的可选参数。
 pub fn strip_optional_json_fields(body: &[u8], content_type: &str) -> Option<Vec<u8>> {
-    strip_optional_fields_for_target(body, content_type, None)
+    strip_optional_fields_for_target(body, content_type, None, None)
+}
+
+/// 只从报错指向的字段或消息里找参数，不把上游回显的请求内容当作拒收依据。
+fn rejected_edit_parameter(body: &[u8]) -> String {
+    use serde_json::Value;
+    let Ok(value) = serde_json::from_slice::<Value>(body) else {
+        return String::from_utf8_lossy(body).to_ascii_lowercase();
+    };
+    if let Some(param) = value
+        .pointer("/error/param")
+        .or_else(|| value.get("param"))
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+    {
+        return param.to_ascii_lowercase();
+    }
+    if let Some(details) = value["detail"].as_array() {
+        return details
+            .iter()
+            .filter(|entry| entry["type"] == "extra_forbidden")
+            .filter_map(|entry| entry["loc"].as_array()?.last()?.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase();
+    }
+    value
+        .pointer("/error/message")
+        .and_then(Value::as_str)
+        .or_else(|| value["message"].as_str())
+        .or_else(|| value["error"].as_str())
+        .or_else(|| value["detail"].as_str())
+        .or_else(|| value.as_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 pub(super) fn strip_optional_fields_for_target(
     body: &[u8],
     content_type: &str,
     relay: Option<&RelayProfile>,
+    edit_error: Option<&[u8]>,
 ) -> Option<Vec<u8>> {
     if content_type
         .to_ascii_lowercase()
@@ -599,22 +625,53 @@ pub(super) fn strip_optional_fields_for_target(
     let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
     let map = value.as_object_mut()?;
     let before = map.len();
-    let grok = relay.is_some_and(|relay| is_grok_image_target(relay, map.get("model").and_then(|v| v.as_str())));
-    map.retain(|key, _| UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()) || (grok && key == "resolution"));
+    if edit_error.is_some()
+        || ["image", "images", "mask"]
+            .iter()
+            .any(|key| map.contains_key(*key))
+    {
+        // 编辑请求的图片、遮罩及供应商自定义引用必须一起保留，只退掉被点名的可选参数。
+        let error = edit_error.map(rejected_edit_parameter);
+        for &field in OPENAI_GPT_IMAGE_ONLY_FIELDS
+            .iter()
+            .chain(&["style", "input_fidelity"])
+        {
+            if error.as_ref().is_none_or(|text| {
+                text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .any(|word| word == field)
+            }) {
+                map.remove(field);
+            }
+        }
+    } else {
+        let grok = relay.is_some_and(|relay| {
+            is_grok_image_target(relay, map.get("model").and_then(|v| v.as_str()))
+        });
+        map.retain(|key, _| {
+            UNIVERSAL_IMAGE_FIELDS.contains(&key.as_str()) || (grok && key == "resolution")
+        });
+    }
     if map.len() == before {
         return None;
     }
     serde_json::to_vec(&value).ok()
 }
 
-/// 请求里的模型名换成选中的生图模型。JSON（generations）改 `model` 字段；multipart（edits）
+/// 请求里的模型名换成选中的生图模型。JSON 改 `model` 字段；multipart（edits）
 /// 改 `model` 那一段的值，没有这一段就不动（上游按自己的默认模型画）。
 pub fn rewrite_model(body: &[u8], content_type: &str, model: &str) -> Vec<u8> {
     if content_type
         .to_ascii_lowercase()
         .starts_with("multipart/form-data")
     {
-        return rewrite_multipart_model(body, model).unwrap_or_else(|| body.to_vec());
+        let Some(range) = multipart_model_range(body, content_type) else {
+            return body.to_vec();
+        };
+        let mut out = Vec::with_capacity(body.len() + model.len());
+        out.extend_from_slice(&body[..range.start]);
+        out.extend_from_slice(model.as_bytes());
+        out.extend_from_slice(&body[range.end..]);
+        return out;
     }
     match serde_json::from_slice::<serde_json::Value>(body) {
         Ok(mut value) if value.is_object() => {
@@ -625,25 +682,101 @@ pub fn rewrite_model(body: &[u8], content_type: &str, model: &str) -> Vec<u8> {
     }
 }
 
-fn rewrite_multipart_model(body: &[u8], model: &str) -> Option<Vec<u8>> {
-    let marker = b"name=\"model\"";
-    let at = find(body, marker, 0)?;
-    // 段头和值之间是一个空行；值一直到下一个 `\r\n--` 边界。
-    let start = find(body, b"\r\n\r\n", at)? + 4;
-    let end = find(body, b"\r\n--", start)?;
-    let mut out = Vec::with_capacity(body.len() + model.len());
-    out.extend_from_slice(&body[..start]);
-    out.extend_from_slice(model.as_bytes());
-    out.extend_from_slice(&body[end..]);
-    Some(out)
+fn multipart_model_range(body: &[u8], content_type: &str) -> Option<std::ops::Range<usize>> {
+    let mut boundaries = multipart_parameters(content_type)
+        .filter_map(|(key, value)| key.eq_ignore_ascii_case("boundary").then_some(value));
+    let boundary = boundaries.next()?;
+    if boundaries.next().is_some()
+        || !(1..=70).contains(&boundary.len())
+        || boundary.contains(['\r', '\n', '"'])
+    {
+        return None;
+    }
+    let marker = format!("\r\n--{boundary}");
+    let mut offset = body
+        .starts_with(&marker.as_bytes()[2..])
+        .then_some(marker.len() - 2)?;
+    while body[offset..].starts_with(b"\r\n") {
+        let start = offset + 2;
+        // 只认完整边界行。上传内容里可能出现同名字段或边界前缀。
+        let end = body[start..]
+            .windows(marker.len())
+            .enumerate()
+            .find_map(|(index, bytes)| {
+                if bytes != marker.as_bytes() {
+                    return None;
+                }
+                let tail = &body[start + index + marker.len()..];
+                (tail.starts_with(b"\r\n") || tail == b"--" || tail.starts_with(b"--\r\n"))
+                    .then_some(start + index)
+            })?;
+        let part = &body[start..end];
+        let headers_end = part.windows(4).position(|bytes| bytes == b"\r\n\r\n")?;
+        let headers = std::str::from_utf8(&part[..headers_end]).ok()?;
+        let mut dispositions = headers.lines().filter_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-disposition")
+                .then_some(value)
+        });
+        if let Some(disposition) = dispositions.next()
+            && dispositions.next().is_none()
+            && is_model_disposition(disposition)
+        {
+            return Some(start + headers_end + 4..end);
+        }
+        offset = end + marker.len();
+    }
+    None
 }
 
-fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|window| window == needle)
-        .map(|index| index + from)
+/// 参数分隔符只能出现在引号外，避免把文件名或扩展参数里的一段文字当成独立字段。
+fn multipart_parameters(header: &str) -> impl Iterator<Item = (&str, &str)> {
+    let mut quoted = false;
+    let mut escaped = false;
+    header
+        .split(move |ch| {
+            if escaped {
+                escaped = false;
+            } else if quoted && ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = !quoted;
+            } else if ch == ';' && !quoted {
+                return true;
+            }
+            false
+        })
+        .skip(1)
+        .filter_map(|param| {
+            let (name, value) = param.split_once('=')?;
+            let value = value.trim();
+            let unquoted = value
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(value);
+            Some((name.trim(), unquoted))
+        })
+}
+
+fn is_model_disposition(disposition: &str) -> bool {
+    if !disposition
+        .split(';')
+        .next()
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("form-data"))
+    {
+        return false;
+    }
+    let mut name = None;
+    for (key, value) in multipart_parameters(disposition) {
+        if key.eq_ignore_ascii_case("filename") || key.eq_ignore_ascii_case("filename*") {
+            return false;
+        }
+        if key.eq_ignore_ascii_case("name") && name.replace(value).is_some() {
+            return false;
+        }
+    }
+    name == Some("model")
 }
 
 /// 单次生图响应最多内联下载的图片张数上限，避免超大 `data[]` 触发放大攻击。
@@ -789,32 +922,50 @@ pub async fn inline_image_urls(body: Vec<u8>, client: &reqwest::Client) -> Vec<u
     serde_json::to_vec(&value).unwrap_or(body)
 }
 
+/// 有些上游用 2xx 返回错误或空结果。保留原始错误体，不把这类结果当成成功的图片。
+fn image_response_error(value: &serde_json::Value) -> Option<String> {
+    if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+        let message = error.get("message").and_then(serde_json::Value::as_str)
+            .or_else(|| error.as_str())
+            .unwrap_or("上游返回生图错误");
+        return Some(message.chars().take(460).collect());
+    }
+    if value.get("data").and_then(serde_json::Value::as_array).is_some_and(Vec::is_empty) {
+        return Some("上游没有返回图片（data 为空）".into());
+    }
+    None
+}
+
 /// OpenAI Images API 兼容补齐（#3907）：Codex 内置 `image_gen` 解码器要求顶层整数 `created`（Unix 秒），
 /// 而 Grok Imagine 等上游的 2xx JSON 响应只返回 `data` / `usage`、缺少 `created` 或为 `null`。
 /// 仅对包含数组 `data` 的 JSON 对象生效；已有非 null `created` 或非 JSON 内容原样返回。
-pub fn ensure_openai_image_created(body: Vec<u8>) -> Vec<u8> {
+pub fn ensure_openai_image_created(mut body: Vec<u8>) -> Vec<u8> {
+    normalize_image_response(&mut body);
+    body
+}
+
+/// 生图正文可能含数十 MiB 的 base64。用一次解析完成业务判错和 created 兼容处理。
+pub(crate) fn normalize_image_response(body: &mut Vec<u8>) -> Option<String> {
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    ensure_openai_image_created_at(body, now_secs)
+    normalize_image_response_at(body, now_secs)
 }
 
-fn ensure_openai_image_created_at(body: Vec<u8>, now_secs: u64) -> Vec<u8> {
-    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) else {
-        return body;
-    };
-    let Some(map) = value.as_object_mut() else {
-        return body;
-    };
-    if !map.get("data").is_some_and(serde_json::Value::is_array) {
-        return body;
+fn normalize_image_response_at(body: &mut Vec<u8>, now_secs: u64) -> Option<String> {
+    let mut value = serde_json::from_slice::<serde_json::Value>(body).ok()?;
+    if let Some(message) = image_response_error(&value) {
+        return Some(message);
     }
-    if !matches!(map.get("created"), None | Some(serde_json::Value::Null)) {
-        return body;
+    let map = value.as_object_mut()?;
+    if map.get("data").is_some_and(serde_json::Value::is_array)
+        && matches!(map.get("created"), None | Some(serde_json::Value::Null))
+    {
+        map.insert("created".to_string(), serde_json::Value::from(now_secs));
+        *body = serde_json::to_vec(&value).ok()?;
     }
-    map.insert("created".to_string(), serde_json::Value::from(now_secs));
-    serde_json::to_vec(&value).unwrap_or(body)
+    None
 }
 
 async fn read_capped_base64(mut response: reqwest::Response, max_bytes: usize) -> Option<String> {
@@ -1000,11 +1151,45 @@ mod tests {
                 .unwrap_err()
                 .contains("已删除或关闭")
         );
-        // 名字认不出，但供应商在：照样发给它。
+        // 旧绑定不得把未声明的模型发给同名重建的纯文本供应商。
         pick(&mut gateway, "ds/my-painter");
-        let picked = targets(&gateway, &codex, None).unwrap();
-        assert_eq!(picked[0].relay.id, "ds");
-        assert_eq!(picked[0].model.as_deref(), Some("my-painter"));
+        assert!(targets(&gateway, &codex, None).is_err());
+        pick(&mut gateway, "ds/gpt-image-1");
+        assert!(targets(&gateway, &codex, None).is_err());
+    }
+
+    #[test]
+    fn auto_respects_agent_pool_and_removed_explicit_choices_stay_disabled() {
+        let mut gateway = GatewaySettings {
+            providers: vec![provider("x", "gpt-image-1"), provider("y", "gpt-image-1")],
+            ..Default::default()
+        };
+        gateway.bindings.entry("grok".to_string()).or_default().pool_exclude.push("x".into());
+        let picked = targets(&gateway, &ToolId::Grok, None).unwrap();
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].relay.id, "y");
+        assert_eq!(targets(&gateway, &ToolId::Codex, None).unwrap()[0].relay.id, "x");
+        gateway.image_models.insert("grok".into(), "x/gpt-image-1".into());
+        gateway.image_models.insert("claude".into(), "y/gpt-image-1".into());
+        assert_eq!(targets(&gateway, &ToolId::Grok, None).unwrap()[0].relay.id, "x");
+        assert!(crate::gateway::apply::forget_provider_in(&mut gateway, "x"));
+        gateway.providers.push(provider("x", "gpt-image-1"));
+        assert_eq!(gateway.image_model_for(&ToolId::Grok), IMAGE_OFF);
+        assert!(targets(&gateway, &ToolId::Grok, None).is_err());
+        assert_eq!(gateway.image_model_for(&ToolId::Claude), "y/gpt-image-1");
+    }
+
+    #[test]
+    fn image_error_and_empty_results_never_get_a_created_timestamp() {
+        for value in [
+            serde_json::json!({"error":{"message":"mock busy"},"data":[{}]}),
+            serde_json::json!({"data":[]}),
+        ] {
+            let body = serde_json::to_vec(&value).unwrap();
+            let mut answer = body.clone();
+            assert!(normalize_image_response_at(&mut answer, 123).is_some());
+            assert_eq!(answer, body);
+        }
     }
 
     #[test]
@@ -1284,11 +1469,15 @@ mod tests {
         assert!(auto.get("size").is_none() && auto.get("aspect_ratio").is_none());
         assert_eq!(prepare(&relay, "gpt-image-2", input.clone(), &defaults)["size"], "1536x1024");
         let extra = br#"{"model":"grok-imagine-image-2.0","prompt":"cat","resolution":"2k","style":"vivid"}"#;
-        let retry = strip_optional_fields_for_target(extra, "application/json", Some(&relay)).unwrap();
+        let retry = strip_optional_fields_for_target(extra, "application/json", Some(&relay), None)
+            .unwrap();
         let stripped: Value = serde_json::from_slice(&retry).unwrap();
         assert_eq!(stripped["resolution"], "2k");
         assert!(stripped.get("style").is_none());
-        assert!(strip_optional_fields_for_target(&retry, "application/json", Some(&relay)).is_none());
+        assert!(
+            strip_optional_fields_for_target(&retry, "application/json", Some(&relay), None)
+                .is_none()
+        );
         relay.auth_contents.clear();
         relay.base_url = "https://api.x.ai/v1/".into();
         let api = prepare(&relay, model, json!({"size":"2048x1024"}), &defaults);
@@ -1320,6 +1509,92 @@ mod tests {
         let body = br#"{"prompt":"cat"}"#;
         let out = prepare_request_body(body, "application/json", &third_party, Some("seedream-4"));
         assert!(serde_json::from_slice::<serde_json::Value>(&out).unwrap().get("size").is_none());
+    }
+
+    #[test]
+    fn image_edits_keep_inputs_and_only_retry_rejected_options() {
+        use serde_json::{Value, json};
+        for input in [
+            json!({"image":"source"}),
+            json!({"images":[{"file_id":"source"}]}),
+        ] {
+            let mut edit = json!({
+                "model":"img","prompt":"change","mask":{"file_id":"mask"},
+                "quality":"high","background":"auto","vendor_ref":"asset"
+            });
+            edit.as_object_mut()
+                .unwrap()
+                .extend(input.as_object().unwrap().clone());
+            let body = serde_json::to_vec(&edit).unwrap();
+            let retry = strip_optional_fields_for_target(
+                &body, "application/json", None,
+                Some(br#"{"error":{"param":"quality","message":"Unknown parameter; background supported"}}"#),
+            ).unwrap();
+            edit.as_object_mut().unwrap().remove("quality");
+            assert_eq!(serde_json::from_slice::<Value>(&retry).unwrap(), edit);
+            let rejected = br#"{"detail":[{"type":"extra_forbidden","loc":["body","quality"],"input":"background"}]}"#;
+            assert!(looks_like_unsupported_param_error(422, rejected));
+            let retry =
+                strip_optional_fields_for_target(&body, "application/json", None, Some(rejected))
+                    .unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&retry).unwrap(), edit);
+            let echo =
+                br#"{"error":{"message":"Unknown parameter: mask"},"request":{"quality":"high"}}"#;
+            assert!(
+                strip_optional_fields_for_target(&body, "application/json", None, Some(echo))
+                    .is_none()
+            );
+            assert!(
+                strip_optional_fields_for_target(
+                    &body,
+                    "application/json",
+                    None,
+                    Some(b"mask is not supported")
+                )
+                .is_none()
+            );
+            let generic = strip_optional_json_fields(&body, "application/json").unwrap();
+            edit.as_object_mut().unwrap().remove("background");
+            assert_eq!(serde_json::from_slice::<Value>(&generic).unwrap(), edit);
+        }
+    }
+
+    #[test]
+    fn multipart_model_ignores_file_name_and_binary_payload() {
+        let content_type = "multipart/form-data; boundary=\"sample\"";
+        let file = b"--sample\r\nContent-Disposition: form-data; name=\"image\"; filename=\"model\"\r\n\r\n\xffBYTES\r\n--sample-x\r\nname=\"model\"\r\n\r\npayload";
+        let model = b"\r\n--sample\r\ncontent-disposition: form-data; NAME = \"model\"\r\n\r\n";
+        let end = b"\r\n--sample--\r\n";
+        let input = [file.as_slice(), model, b"old", end].concat();
+        assert_eq!(
+            requested_model(&input, content_type).as_deref(),
+            Some("old")
+        );
+        assert_eq!(
+            rewrite_model(&input, content_type, "new-model"),
+            [file.as_slice(), model, b"new-model", end].concat()
+        );
+        let file_only = [file.as_slice(), end].concat();
+        assert_eq!(requested_model(&file_only, content_type), None);
+        assert_eq!(rewrite_model(&file_only, content_type, "new"), file_only);
+        assert_eq!(
+            requested_model(&input, "multipart/form-data; boundary=wrong"),
+            None
+        );
+        for disposition in [
+            r#"form-data; name="image"; name="model""#,
+            r#"form-data; name="model"; filename*=utf-8''data.png"#,
+            r#"form-data; comment="text; name=model; end""#,
+        ] {
+            let body = format!(
+                "--sample\r\nContent-Disposition: {disposition}\r\n\r\nBYTES\r\n--sample--"
+            );
+            assert_eq!(requested_model(body.as_bytes(), content_type), None);
+            assert_eq!(
+                rewrite_model(body.as_bytes(), content_type, "new"),
+                body.as_bytes()
+            );
+        }
     }
 
     #[test]
@@ -1429,6 +1704,10 @@ mod tests {
 
     #[test]
     fn ensure_openai_image_created_backfills_missing_or_null_only_for_image_payloads() {
+        fn ensure_openai_image_created_at(mut body: Vec<u8>, now_secs: u64) -> Vec<u8> {
+            normalize_image_response_at(&mut body, now_secs);
+            body
+        }
         let missing = br#"{"data":[{"b64_json":"QUJD"}],"usage":{"total_tokens":7}}"#.to_vec();
         let normalized = ensure_openai_image_created_at(missing, 1_760_000_000);
         let value: serde_json::Value = serde_json::from_slice(&normalized).unwrap();

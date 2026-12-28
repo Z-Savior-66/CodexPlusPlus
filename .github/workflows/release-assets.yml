@@ -2,8 +2,8 @@ name: Release assets
 
 # 发版入口是推送 v* tag（本地用 `node scripts/release.mjs <版本号>`）：
 #   prepare  校验版本号文件与 tag 一致，从 CHANGELOG.md 截取说明，建草稿 Release
-#   构建     只构建并上传 Windows x64 安装程序
-#   收尾     校验安装程序，更新旧版客户端需要的 latest.json 后公开发布
+#   构建     只暂存 Windows x64 安装程序
+#   收尾     校验并同步安装程序和 latest.json，完成后才公开发布
 # 草稿可从默认分支手动补跑；已有安装程序时可直接复用。
 
 on:
@@ -44,6 +44,7 @@ jobs:
       contents: write
     outputs:
       is_draft: ${{ steps.release.outputs.is_draft }}
+      commit: ${{ steps.verify.outputs.commit }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
@@ -52,7 +53,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+          # 取出 tag 代码前先校验，规则与 scripts/release-meta.mjs 的 VERSION_PATTERN 一致。
+          number='(0|[1-9][0-9]*)'
+          identifier="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          tag_pattern="^v$number\.$number\.$number(-$identifier(\.$identifier)*)?$"
+          if [[ ! "$RELEASE_TAG" =~ $tag_pattern ]]; then
             echo "::error::Invalid RELEASE_TAG format: $RELEASE_TAG"
             exit 1
           fi
@@ -63,9 +68,29 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Verify version files match tag
-        # 只拦推 tag 的新发版；补跑旧 tag 时那一版可能还没有这些文件或校验脚本。
-        if: github.event_name == 'push'
-        run: node scripts/release-meta.mjs check "$RELEASE_TAG"
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f scripts/release-meta.mjs ]]; then
+            node scripts/release-meta.mjs check "$RELEASE_TAG"
+          fi
+          # 补跑旧 tag 时也核对 Cargo 实际继承的版本及已有前端清单。
+          cargo metadata --offline --locked --no-deps --format-version 1 > "$RUNNER_TEMP/release-packages.json"
+          node - "$RUNNER_TEMP/release-packages.json" <<'NODE'
+          const fs = require("node:fs");
+          const version = process.env.RELEASE_TAG.slice(1);
+          const { packages } = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+          const apps = packages.filter(({ name }) => ["codex-plus-core", "codex-plus-manager"].includes(name));
+          if (!apps.length) throw new Error("无法确认 Cargo 应用版本");
+          for (const file of ["apps/codex-plus-manager/package.json", "apps/codex-plus-manager/src-tauri/tauri.conf.json"]) {
+            if (fs.existsSync(file)) apps.push({ name: file, version: JSON.parse(fs.readFileSync(file, "utf8")).version });
+          }
+          for (const app of apps) {
+            if (app.version !== version) throw new Error(`${app.name} 的版本 ${app.version} 与标签 ${version} 不一致`);
+          }
+          NODE
+          echo "commit=$(git rev-parse --verify HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Prepare draft Release
         id: release
@@ -86,7 +111,7 @@ jobs:
           fi
           # 推标签时以 CHANGELOG 为准；补跑已有草稿时保留手工编辑的说明。
           if [[ "$state" == missing || "$GITHUB_EVENT_NAME" == push ]]; then
-            if ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
+            if [[ ! -f scripts/release-meta.mjs ]] || ! node scripts/release-meta.mjs notes "$RELEASE_TAG" > notes.md; then
               echo "::warning::CHANGELOG.md 里没有 ${RELEASE_TAG#v} 这一节，改用 GitHub 自动生成的说明"
               gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > notes.md
             fi
@@ -100,15 +125,13 @@ jobs:
 
   windows-installer:
     needs: prepare
-    permissions:
-      contents: write
     if: needs.prepare.outputs.is_draft == 'true' && !inputs.reuse_windows_assets
     runs-on: windows-latest
     steps:
       - name: Checkout release tag
         uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ env.RELEASE_TAG }}
+          ref: ${{ needs.prepare.outputs.commit }}
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -172,6 +195,9 @@ jobs:
       - name: Stage Windows app files
         shell: pwsh
         run: |
+          $expected = $env:RELEASE_TAG.Substring(1)
+          $compiled = (Get-Item -LiteralPath "target/release/codex-plus-plus.exe").VersionInfo.ProductVersion
+          if ($compiled -cne $expected) { throw "Windows 应用版本 $compiled 与标签 $expected 不一致" }
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
@@ -203,14 +229,13 @@ jobs:
             Pop-Location
           }
 
-      - name: Upload Windows x64 installer
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          version="${RELEASE_TAG#v}"
-          gh release upload "$RELEASE_TAG" "dist/windows/CodexPlusPlus-$version-windows-x64-setup.exe" \
-            --clobber --repo "$GITHUB_REPOSITORY"
+      - name: Stage Windows x64 installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-asset-windows-x64
+          path: dist/windows/*-windows-x64-setup.exe
+          if-no-files-found: error
+          overwrite: true
 
   publish:
     name: Verify installer and publish
@@ -227,69 +252,39 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - name: Verify installer and generate compatibility metadata
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          installer="CodexPlusPlus-$version-windows-x64-setup.exe"
-          gh release view "$TAG" --json assets,body,isDraft > release.json
-          mkdir -p release-assets
-          gh release download "$TAG" --pattern "$installer" --dir release-assets --repo "$GH_REPO"
-          sha256=$(sha256sum "release-assets/$installer" | cut -d ' ' -f1)
-          INSTALLER="$installer" SHA256="$sha256" node <<'NODE'
-          const fs = require("fs");
-          const release = JSON.parse(fs.readFileSync("release.json", "utf8"));
-          const { GH_REPO: repo, TAG: tag, INSTALLER: installer, SHA256: sha256 } = process.env;
-          if (!release.isDraft) {
-            throw new Error("只能更新发行草稿的附件");
-          }
-          const packages = release.assets.filter((asset) => asset.name !== "latest.json");
-          if (packages.length !== 1 || packages[0].name !== installer || packages[0].size <= 0) {
-            throw new Error("发行草稿必须只包含一个有效的 Windows x64 安装程序");
-          }
-          const platformNote = "> 本版仅提供 Windows x64 安装程序。";
-          const originalBody = release.body || "";
-          const body = originalBody.startsWith(platformNote)
-            ? originalBody
-            : [platformNote, originalBody].filter(Boolean).join("\n\n");
-          const baseUrl = `https://github.com/${repo}/releases`;
-          const payload = {
-            version: tag,
-            prerelease: tag.includes("-"),
-            url: `${baseUrl}/tag/${tag}`,
-            body,
-            assets: [{
-              name: installer,
-              url: `${baseUrl}/download/${tag}/${encodeURIComponent(installer)}`,
-              sha256: sha256.toLowerCase(),
-            }]
-          };
-          fs.writeFileSync("release-notes.md", body, "utf8");
-          fs.writeFileSync("latest.json", `${JSON.stringify(payload, null, 2)}\n`);
-          NODE
-          gh release upload "$TAG" latest.json --clobber --repo "$GH_REPO"
-          gh release edit "$TAG" --notes-file release-notes.md
+      - name: Checkout release tooling
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          sparse-checkout: scripts
+          persist-credentials: false
 
-      - name: Verify the release has no extra packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${TAG#v}"
-          installer="CodexPlusPlus-$version-windows-x64-setup.exe"
-          gh release view "$TAG" --json assets > release-assets.json
-          INSTALLER="$installer" node <<'NODE'
-          const fs = require("fs");
-          const release = JSON.parse(fs.readFileSync("release-assets.json", "utf8"));
-          const { INSTALLER: installer } = process.env;
-          const names = release.assets.map((asset) => asset.name).sort();
-          const expected = [installer, "latest.json"].sort();
-          if (JSON.stringify(names) !== JSON.stringify(expected)) {
-            throw new Error("Release 必须只包含 Windows x64 安装程序和更新索引");
-          }
-          NODE
+      - name: Collect staged Windows installer
+        if: '!inputs.reuse_windows_assets'
+        uses: actions/download-artifact@v4
+        with:
+          name: release-asset-windows-x64
+          path: staged
+
+      - name: Generate latest.json and synchronize release assets
+        id: synchronize
+        env:
+          RELEASE_PLATFORM: windows-x64
+          REUSE_WINDOWS_ASSETS: ${{ inputs.reuse_windows_assets }}
+        run: node scripts/release-assets.mjs
+
+      - name: Keep original assets for recovery
+        if: failure() && steps.synchronize.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-backup-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-assets/original
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Update draft release notes
+        run: gh release edit "$RELEASE_TAG" --notes-file "$RUNNER_TEMP/release-assets/next/release-notes.md"
 
       - name: Publish Release
         if: github.event_name == 'push' || inputs.publish
@@ -297,7 +292,7 @@ jobs:
         run: |
           set -euo pipefail
           # 补发的旧版本和预发布版不能替换应用检查更新使用的 Latest。
-          version="${TAG#v}"
+          version="${RELEASE_TAG#v}"
           latest=false
           prerelease=false
           if [[ "$version" == *-* ]]; then
@@ -309,8 +304,8 @@ jobs:
             if [[ "$version" == "$newest" ]]; then
               latest=true
             else
-              echo "::notice::已有更新的 v$newest，$TAG 发布但不标 Latest"
+              echo "::notice::已有更新的 v$newest，$RELEASE_TAG 发布但不标 Latest"
             fi
           fi
-          gh release edit "$TAG" --tag "$TAG" --draft=false --prerelease="$prerelease" \
-            --latest="$latest" --verify-tag --notes-file release-notes.md
+          gh release edit "$RELEASE_TAG" --tag "$RELEASE_TAG" --draft=false --prerelease="$prerelease" \
+            --latest="$latest" --verify-tag

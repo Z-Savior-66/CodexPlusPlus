@@ -5,8 +5,9 @@
  */
 import { useEffect, useState } from "react";
 import { t } from "./i18n";
+import { onTabListKeyDown } from "./tablist-keys";
 import {
-  providerInput,
+  providerEditArgs,
   withUnlistedMaxOutputTokens,
   type GatewayPayload,
   type ProviderDraft,
@@ -20,8 +21,8 @@ import { defaultPoolDialogKind, poolProviderTabs, type PoolProviderTabKind, type
 import { ProviderFormDialog } from "./ProviderFormDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { ProviderTestDialog } from "./ProviderTestDialog";
-import { ProviderWindowsDialog, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
-import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
+import { ProviderWindowsDialog, providerWindowSnapshot, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
+import { ProviderModelsDialog, type ModelEditContext } from "./ProviderModelsDialog";
 import { ProviderReasoningDialog, type ReasoningSyncPick } from "./ProviderReasoningDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessField } from "./ProviderExtrasDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
@@ -95,13 +96,14 @@ export function PoolProviderEditHost({
   const tabs = dialog.kind === "test" ? [] : poolProviderTabs(entry, tabScope);
   const renderTabs = onOpen && tabs.length > 1
     ? (runIfClean: (action: () => void) => void) => (
-      <nav aria-label={t("供应商设置分区")} className="pf-tabs" role="tablist">
+      <nav aria-label={t("供应商设置分区")} className="pf-tabs" onKeyDown={onTabListKeyDown} role="tablist">
         {tabs.map((tab) => {
           const active = dialog.kind === tab.kind;
           return (
             <button
               aria-selected={active}
               data-active={active}
+              data-autofocus={active && tabSwitched ? true : undefined}
               key={tab.kind}
               onClick={() => {
                 if (active) return;
@@ -113,6 +115,7 @@ export function PoolProviderEditHost({
                 });
               }}
               role="tab"
+              tabIndex={active ? 0 : -1}
               type="button"
             >
               {t(tab.label)}
@@ -123,8 +126,8 @@ export function PoolProviderEditHost({
     )
     : undefined;
 
-  const saveEdit = async (draft: ProviderDraft) => {
-    if (await run(`edit:${entry.id}`, "update_gateway_provider", { id: entry.id, input: providerInput(draft) }, t("保存供应商"))) {
+  const saveEdit = async (draft: ProviderDraft, original?: ProviderDraft) => {
+    if (await run(`edit:${entry.id}`, "update_gateway_provider", providerEditArgs(entry.id, draft, original), t("保存供应商"))) {
       closeAll();
     }
   };
@@ -143,6 +146,7 @@ export function PoolProviderEditHost({
         "save_gateway_provider_windows",
         {
           id: entry.id,
+          original: providerWindowSnapshot(entry),
           windows,
           fallback,
           autoCompact: withUnlistedAutoCompact(entry, formWindows, autoCompact),
@@ -155,9 +159,8 @@ export function PoolProviderEditHost({
     }
   };
 
-  const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
-    if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
-    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) {
+  const saveModels = async (models: string[], defaultModel: string, edit: ModelEditContext) => {
+    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel, edit }, t("保存模型列表"))) {
       closeAll();
     }
   };
@@ -169,14 +172,14 @@ export function PoolProviderEditHost({
     synced: WindowSyncPick[],
     maxOutputTokens: { models: Record<string, number>; fallback: number | null },
   ) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
-    if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", {
+      id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens, synced, original: providerWindowSnapshot(entry),
+    }, t("保存上下文窗口")))) return;
     closeAll();
   };
 
-  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[]) => {
-    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata }, t("保存思考等级")))) return;
-    if (synced.length) await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks: synced }, t("从上游同步思考等级"), true);
+  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[], original: string) => {
+    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata, synced, original }, t("保存思考等级")))) return;
     closeAll();
   };
 
@@ -217,7 +220,7 @@ export function PoolProviderEditHost({
             : undefined}
           form={{ mode: "edit", entry }}
           keyList={entry.keys?.length ? (
-            <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
+            <ProviderKeyList busy={busy} entry={entry} healthKeys={payload?.health.keys} onTest={(keyId) => setInlineTestKey(keyId)} run={run} />
           ) : undefined}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
@@ -229,7 +232,7 @@ export function PoolProviderEditHost({
               onOpen!({ kind: "windows", id: entry.id, scope: tabScope });
             }
             : (models) => setFormWindows(models)}
-          onSubmit={(draft) => void saveEdit(draft)}
+          onSubmit={(draft, original) => void saveEdit(draft, original)}
           onRefreshQuota={entry.account === "chatgpt" ? () => {
             void run(`quota:${entry.id}`, "refresh_gateway_quota", { id: entry.id }, t("刷新额度"));
           } : undefined}
@@ -255,11 +258,12 @@ export function PoolProviderEditHost({
       ) : null}
       {dialog.kind === "models" ? (
         <ProviderModelsDialog
+          key={entry.id}
           busy={busy !== null}
           entry={entry}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
-          onSave={(models, defaultModel, sync) => void saveModels(models, defaultModel, sync)}
+          onSave={saveModels}
           renderTabs={renderTabs}
           syncOnOpen={dialog.syncOnOpen}
         />
@@ -282,7 +286,7 @@ export function PoolProviderEditHost({
           entry={entry}
           noEnterAnimation={tabSwitched}
           onCancel={closeAll}
-          onSave={(modelMetadata, synced) => void saveReasoning(modelMetadata, synced)}
+          onSave={saveReasoning}
           renderTabs={renderTabs}
           syncOnOpen={dialog.syncOnOpen}
           upstreamSync={metaSyncable}

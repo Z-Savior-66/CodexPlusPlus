@@ -159,7 +159,14 @@ fn user_part(block: &Value) -> Option<Value> {
             "text": block.get("text").and_then(Value::as_str).unwrap_or_default()
         })),
         Some("image") => {
-            let url = image_url(block.get("source")?)?;
+            let source = block.get("source")?;
+            if source["type"] == "file" {
+                let file_id = source["file_id"]
+                    .as_str()
+                    .filter(|id| !id.trim().is_empty())?;
+                return Some(json!({ "type": "input_image", "file_id": file_id }));
+            }
+            let url = image_url(source).filter(|url| !url.trim().is_empty())?;
             Some(json!({ "type": "input_image", "image_url": url }))
         }
         Some("document") => {
@@ -179,7 +186,19 @@ fn user_part(block: &Value) -> Option<Value> {
                 }
                 Some("text") => Some(json!({
                     "type": "input_text",
-                    "text": source.get("data").and_then(Value::as_str).unwrap_or_default()
+                    "text": source.get("data")?.as_str()?
+                })),
+                Some("url") => Some(json!({
+                    "type": "input_file",
+                    "file_url": source.get("url")?.as_str().filter(|url| !url.trim().is_empty())?
+                })),
+                Some("file") => Some(json!({
+                    "type": "input_file",
+                    "file_id": source["file_id"].as_str().filter(|id| !id.trim().is_empty())?
+                })),
+                Some("content") => Some(json!({
+                    "type": "input_text",
+                    "text": source.get("content")?.as_str()?
                 })),
                 _ => None,
             }
@@ -188,8 +207,28 @@ fn user_part(block: &Value) -> Option<Value> {
     }
 }
 
+/// Responses 没有内嵌内容文档，按原顺序展开文字和图片，交给实际候选的图片策略处理。
+fn append_user_parts(block: &Value, parts: &mut Vec<Value>) -> anyhow::Result<()> {
+    if block["type"] == "document"
+        && block["source"]["type"] == "content"
+        && let Some(content) = block["source"]["content"].as_array()
+    {
+        for child in content {
+            if !matches!(child["type"].as_str(), Some("text" | "image" | "document")) {
+                anyhow::bail!("无法转换 Anthropic 文档中的内容");
+            }
+            append_user_parts(child, parts)?;
+        }
+    } else if let Some(part) = user_part(block) {
+        parts.push(part);
+    } else if matches!(block["type"].as_str(), Some("document" | "image")) {
+        anyhow::bail!("无法转换 Anthropic 文档或图片，请检查 source 类型及内容");
+    }
+    Ok(())
+}
+
 /// tool_result 的内容 → function_call_output 的 output（纯文本时给字符串，带图时给部件数组）。
-fn tool_result_output(block: &Value) -> Value {
+fn tool_result_output(block: &Value) -> anyhow::Result<Value> {
     let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
     let prefix = |text: String| {
         if is_error && !text.trim_start().to_ascii_lowercase().starts_with("error") {
@@ -198,10 +237,13 @@ fn tool_result_output(block: &Value) -> Value {
             text
         }
     };
-    match block.get("content") {
+    Ok(match block.get("content") {
         Some(Value::String(text)) => Value::String(prefix(text.clone())),
         Some(Value::Array(parts)) => {
-            let converted = parts.iter().filter_map(user_part).collect::<Vec<_>>();
+            let mut converted = Vec::new();
+            for part in parts {
+                append_user_parts(part, &mut converted)?;
+            }
             if converted
                 .iter()
                 .all(|part| part.get("type").and_then(Value::as_str) == Some("input_text"))
@@ -213,14 +255,23 @@ fn tool_result_output(block: &Value) -> Value {
                     .join("\n");
                 Value::String(prefix(text))
             } else {
+                if is_error {
+                    if let Some(Value::String(text)) =
+                        converted.first_mut().and_then(|part| part.get_mut("text"))
+                    {
+                        *text = prefix(std::mem::take(text));
+                    } else {
+                        converted.insert(0, json!({"type":"input_text","text":"Error:"}));
+                    }
+                }
                 Value::Array(converted)
             }
         }
         _ => Value::String(prefix(String::new())),
-    }
+    })
 }
 
-fn convert_user_message(content: &Value, input: &mut Vec<Value>) {
+fn convert_user_message(content: &Value, input: &mut Vec<Value>) -> anyhow::Result<()> {
     let blocks = match content {
         Value::String(text) => {
             input.push(json!({
@@ -228,10 +279,10 @@ fn convert_user_message(content: &Value, input: &mut Vec<Value>) {
                 "role": "user",
                 "content": [{ "type": "input_text", "text": text }]
             }));
-            return;
+            return Ok(());
         }
         Value::Array(blocks) => blocks,
-        _ => return,
+        _ => return Ok(()),
     };
     // tool_result 是对上一轮工具调用的回答，必须紧跟在调用之后，排在本轮其它内容前面。
     let mut parts = Vec::new();
@@ -240,15 +291,16 @@ fn convert_user_message(content: &Value, input: &mut Vec<Value>) {
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": block.get("tool_use_id").and_then(Value::as_str).unwrap_or_default(),
-                "output": tool_result_output(block)
+                "output": tool_result_output(block)?
             }));
-        } else if let Some(part) = user_part(block) {
-            parts.push(part);
+        } else {
+            append_user_parts(block, &mut parts)?;
         }
     }
     if !parts.is_empty() {
         input.push(json!({ "type": "message", "role": "user", "content": parts }));
     }
+    Ok(())
 }
 
 fn flush_assistant_text(parts: &mut Vec<Value>, input: &mut Vec<Value>) {
@@ -371,15 +423,27 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn convert_tool_choice(choice: &Value) -> Option<Value> {
+fn convert_tool_choice(choice: &Value, declarations: &[Value]) -> Option<Value> {
     match choice.get("type").and_then(Value::as_str)? {
         "auto" => Some(json!("auto")),
         "any" => Some(json!("required")),
         "none" => Some(json!("none")),
-        "tool" => Some(json!({
-            "type": "function",
-            "name": choice.get("name").and_then(Value::as_str).unwrap_or_default()
-        })),
+        "tool" => {
+            let name = choice
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if declarations.iter().any(|tool| {
+                tool["type"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("web_search"))
+                    && tool["name"].as_str().unwrap_or("web_search") == name
+            }) {
+                Some(json!({"type":"web_search"}))
+            } else {
+                Some(json!({"type":"function", "name":name}))
+            }
+        }
         _ => None,
     }
 }
@@ -410,16 +474,18 @@ pub fn anthropic_to_responses(request: &Value) -> anyhow::Result<Value> {
         let content = message.get("content").unwrap_or(&Value::Null);
         match message.get("role").and_then(Value::as_str) {
             Some("assistant") => convert_assistant_message(content, &mut input),
-            _ => convert_user_message(content, &mut input),
+            _ => convert_user_message(content, &mut input)?,
         }
     }
     body.insert("input".to_string(), Value::Array(input));
 
-    if let Some(tools) = object.get("tools").and_then(Value::as_array) {
-        let tools = convert_tools(tools);
+    if request["tool_choice"]["type"] == "none" {
+        body.insert("tool_choice".to_string(), json!("none"));
+    } else if let Some(declarations) = object.get("tools").and_then(Value::as_array) {
+        let tools = convert_tools(declarations);
         if !tools.is_empty() {
             body.insert("tools".to_string(), Value::Array(tools));
-            if let Some(choice) = object.get("tool_choice").and_then(convert_tool_choice) {
+            if let Some(choice) = object.get("tool_choice").and_then(|choice| convert_tool_choice(choice, declarations)) {
                 body.insert("tool_choice".to_string(), choice);
             }
             if object
@@ -630,11 +696,40 @@ mod tests {
                 "tools": [{ "name": "Read", "input_schema": { "type": "object" } }],
                 "tool_choice": choice
             });
-            assert_eq!(
-                anthropic_to_responses(&request).unwrap()["tool_choice"],
-                expected
-            );
+            let converted = anthropic_to_responses(&request).unwrap();
+            assert_eq!(converted["tool_choice"], expected);
+            if expected == "none" {
+                assert!(converted.get("tools").is_none());
+            }
         }
+    }
+
+    #[test]
+    fn document_urls_and_inline_text_survive_user_and_tool_content() {
+        let docs = json!([
+            {"type":"document","source":{"type":"url","url":"https://example.test/report.pdf"}},
+            {"type":"document","source":{"type":"content","content":"inline"}},
+            {"type":"text","text":"read both"}
+        ]);
+        let request = json!({"messages":[{"role":"user","content":docs},
+            {"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":docs}]}]});
+        let body = anthropic_to_responses(&request).unwrap();
+        let parts = &body["input"][0]["content"];
+        assert_eq!(
+            parts[0],
+            json!({"type":"input_file","file_url":"https://example.test/report.pdf"})
+        );
+        assert_eq!(parts[1], json!({"type":"input_text","text":"inline"}));
+        assert_eq!(parts[2]["text"], "read both");
+        assert_eq!(body["input"][1]["output"], *parts);
+        let invalid = json!({"messages":[{"role":"user","content":[
+            {"type":"document","source":{"type":"url"}}
+        ]}]});
+        assert!(anthropic_to_responses(&invalid).is_err());
+        let unknown = json!({"messages":[{"role":"user","content":[
+            {"type":"document","source":{"type":"content","content":[{"type":"unknown"}]}}
+        ]}]});
+        assert!(anthropic_to_responses(&unknown).is_err());
     }
 
     #[test]
@@ -661,6 +756,38 @@ mod tests {
         assert_eq!(
             input[2]["content"][0]["image_url"],
             "https://example.test/a.png"
+        );
+    }
+
+    #[test]
+    fn failed_multimodal_tool_results_keep_error_and_image() {
+        let image =
+            json!({"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}});
+        for content in [
+            json!([image]),
+            json!([{"type":"text","text":"missing"},image]),
+        ] {
+            let output = tool_result_output(&json!({"is_error":true,"content":content})).unwrap();
+            assert!(output[0]["text"].as_str().unwrap().starts_with("Error:"));
+            assert_eq!(output[1]["type"], "input_image");
+        }
+    }
+
+    #[test]
+    fn forced_server_search_is_distinct_from_a_client_function() {
+        let mut request = json!({
+            "messages":[], "tools":[{"type":"web_search_20250305","name":"web_search"},{"name":"read"}],
+            "tool_choice":{"type":"tool","name":"web_search"}
+        });
+        let body = anthropic_to_responses(&request).unwrap();
+        assert_eq!(body["tool_choice"], json!({"type":"web_search"}));
+        let error = crate::protocol_proxy::responses_to_chat_completions(body).unwrap_err();
+        assert!(error.is::<crate::protocol_proxy::UnsupportedNativeWebSearch>());
+        request["tools"][0] = json!({"name":"web_search","input_schema":{"type":"object"}});
+        let body = anthropic_to_responses(&request).unwrap();
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type":"function","name":"web_search"})
         );
     }
 

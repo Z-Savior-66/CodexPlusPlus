@@ -4,6 +4,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import { pageVisibleForTool } from "./page-groups.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
+import { rebaseSettingsReceipt } from "./settings-rebase.ts";
 
 const text = readAppSource();
 const app = ts.createSourceFile("App.tsx", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -27,6 +28,9 @@ const transpile = (source: string) =>
 function runSwitchToolHarness(options: {
   initialTool: string;
   initialRoute: string;
+  dirtyPage?: string;
+  confirmDiscard?: () => boolean;
+  pendingEdits?: Record<string, unknown>;
   callImpl: (command: string, args?: Record<string, unknown>) => Promise<unknown>;
 }) {
   let activeTool = options.initialTool;
@@ -36,11 +40,14 @@ function runSwitchToolHarness(options: {
     revision: "rev-1",
     relayProfiles: [{ id: "relay-legacy-gw", name: "系统默认" }],
   };
+  const settings = { settings: settingsForm };
+  settingsForm = { ...settingsForm, ...options.pendingEdits };
   const calls: Array<{ command: string; args: Record<string, unknown> | undefined }> = [];
   const navigations: Array<{ target: string; opts?: unknown }> = [];
   const notices: Array<{ title: string; detail: unknown; tone?: string }> = [];
   const resultNotices: Array<{ title: string; result: unknown }> = [];
   let refreshed = 0;
+  const navigationSequence = { current: 0 };
 
   const switchToolSource = declaration("switchTool").getText(app);
   const code = transpile(`
@@ -51,6 +58,11 @@ function runSwitchToolHarness(options: {
   const context = vm.createContext({
     activeTool,
     route,
+    navigationSequence,
+    latestToolSwitch: { current: 0 },
+    dirtyPage: { current: options.dirtyPage ?? null },
+    confirmDiscard: options.confirmDiscard,
+    settings,
     settingsForm,
     toolEntries: [
       { id: "codex", name: "Codex", switchable: true },
@@ -69,8 +81,12 @@ function runSwitchToolHarness(options: {
     normalizeSettings: (value: unknown) => value,
     setActiveTool: (next: string) => { activeTool = next; },
     setRoute: (next: string) => { route = next; },
-    setSettingsForm: (next: Record<string, unknown>) => { settingsForm = next; },
-    setSettings: () => {},
+    setSettingsForm: (next: Record<string, unknown> | ((current: Record<string, unknown>) => Record<string, unknown>)) => {
+      settingsForm = typeof next === "function" ? next(settingsForm) : next;
+    },
+    acceptSavedSettings: (result: { settings: typeof settingsForm }, before: typeof settingsForm) => {
+      settingsForm = rebaseSettingsReceipt(settingsForm, before, result.settings);
+    },
     navigate: async (target: string, opts?: unknown) => {
       navigations.push({ target, opts });
       route = target;
@@ -102,9 +118,43 @@ function runSwitchToolHarness(options: {
   vm.runInContext(code, context);
   return {
     switchTool: context.__switchTool as (toolId: string, destination?: string) => Promise<void>,
+    openPage: (next: string) => { navigationSequence.current++; route = next; },
+    edit: (edits: Record<string, unknown>) => { settingsForm = { ...settingsForm, ...edits }; },
     state: () => ({ activeTool, route, settingsForm, calls, navigations, notices, resultNotices, refreshed }),
   };
 }
+
+test("切 Agent 回执到达前进入会话页，成功和失败都保留新页面及编辑", async () => {
+  for (const status of ["ok", "failed"]) {
+    const harness = runSwitchToolHarness({
+      initialTool: "claude-desktop", initialRoute: "claude",
+      callImpl: async () => ({ status, settings: { activeTool: "codex", revision: "rev-2" } }),
+    });
+    const switching = harness.switchTool("codex", "relay");
+    harness.openPage("sessions");
+    harness.edit({ preference: "changed" });
+    await switching;
+    const state = harness.state();
+    assert.equal(state.route, "sessions");
+    assert.deepEqual(state.navigations, []);
+    assert.equal(state.activeTool, status === "ok" ? "codex" : "claude-desktop");
+    assert.equal(state.settingsForm.preference, "changed");
+  }
+});
+
+test("从提示词草稿跳到其他 Agent，取消放弃时不写入工具选择也不切页", async () => {
+  const harness = runSwitchToolHarness({
+    initialTool: "codex", initialRoute: "prompts", dirtyPage: "prompts",
+    confirmDiscard: () => false,
+    callImpl: async () => ({ status: "ok" }),
+  });
+  await harness.switchTool("claude-desktop", "claude");
+  const state = harness.state();
+  assert.equal(state.activeTool, "codex");
+  assert.equal(state.route, "prompts");
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(state.navigations, []);
+});
 
 test("switchTool 使用独立 set_active_tool 命令，避免携带无关旧供应商快照导致切 Agent 被拒 (#3930)", async () => {
   const harness = runSwitchToolHarness({
@@ -124,6 +174,23 @@ test("switchTool 使用独立 set_active_tool 命令，避免携带无关旧供�
   assert.deepEqual({ ...state.calls[0].args }, { toolId: "codex" });
   assert.equal(state.activeTool, "codex");
   assert.equal(state.route, "relay");
+});
+
+test("工具切换返回时保留等待期间的编辑，跟随服务器更新的供应商", async () => {
+  const harness = runSwitchToolHarness({
+    initialTool: "claude-desktop", initialRoute: "claude",
+    pendingEdits: { pending: true },
+    callImpl: async () => ({
+      status: "ok",
+      settings: { activeTool: "codex", revision: "rev-2", relayProfiles: [{ id: "updated" }] },
+    }),
+  });
+  const saving = harness.switchTool("codex", "relay");
+  harness.edit({ preference: "changed" });
+  await saving;
+  assert.deepEqual(harness.state().settingsForm, {
+    activeTool: "codex", revision: "rev-2", relayProfiles: [{ id: "updated" }], pending: true, preference: "changed",
+  });
 });
 
 test("switchTool 后端返回 status=failed 时同时回滚 activeTool 与 route，不继续导航并提示失败原因 (#3930)", async () => {

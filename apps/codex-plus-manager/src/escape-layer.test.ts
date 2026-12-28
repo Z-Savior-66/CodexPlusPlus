@@ -4,7 +4,7 @@ import { beforeEach, describe, it } from "node:test";
 import { escapeLayerCount, handleEscapeKey, pushEscapeLayer, resetEscapeLayers } from "./escape-layer.ts";
 
 /** 模拟一次按键：记下有没有被吞掉。 */
-function press(key: string, extra: { isComposing?: boolean } = {}) {
+function press(key: string, extra: { isComposing?: boolean; keyCode?: number } = {}) {
   const event = {
     key,
     ...extra,
@@ -67,6 +67,7 @@ describe("Esc 栈：一次 Esc 只关最上面那层", () => {
     });
     assert.equal(press("Enter").handled, false);
     assert.equal(press("Escape", { isComposing: true }).handled, false);
+    assert.equal(press("Escape", { keyCode: 229 }).handled, false);
     assert.equal(closed, 0);
   });
 
@@ -111,7 +112,7 @@ describe("网关的弹窗、弹层都走 Esc 栈", () => {
     for (const name of ["ProviderModelsDialog.tsx", "ProviderWindowsDialog.tsx", "ProviderFormDialog.tsx"]) {
       assert.match(read(name), /useModalShell<HTMLFormElement>\(\{ onClose: onCancel, dirty, labelledBy: titleId \}\)/, name);
     }
-    assert.match(read("ProviderReasoningDialog.tsx"), /useModalShell<HTMLFormElement>\(\{\s*onClose: onCancel,\s*dirty: metadata !== \(entry\.modelMetadata \?\? ""\),/);
+    assert.match(read("ProviderReasoningDialog.tsx"), /useModalShell<HTMLFormElement>\(\{\s*onClose: onCancel,\s*dirty: metadata !== original,/);
     assert.match(read("ProviderTestDialog.tsx"), /useModalShell<HTMLFormElement>\(\{ onClose: close, labelledBy: titleId \}\)/);
     const form = read("ProviderFormDialog.tsx");
     assert.match(form, /useEscapeLayer\(true, \(\) => setPicker\(null\)\)/);

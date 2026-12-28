@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { matchesManagementQuery, normalizeProjectPath, sameLocalSessionFilter, sessionArchiveFilter, sessionGroups, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, type ListSourceGroupSessionsRequest, type LocalSessionFilter, type ManagedSession, type SessionSourceGroupSummary } from "./management-model.ts";
 import { relativeTime } from "./gateway-model.ts";
+import { sessionResumeCommand } from "./management-model.ts";
 import { homePath } from "./lib/utils.ts";
 import { EN_BACKEND, EN_PLAIN, EN_TEMPLATE } from "./i18n-en.ts";
+import { TW_TEMPLATE } from "./i18n-zh-tw.ts";
 import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 type Tree = { type: string; props: Record<string, any>; children: unknown[] };
@@ -22,6 +27,7 @@ const componentCode = (name: string) => {
 const code = componentCode("ProjectSessionPage.tsx");
 const ruleDrawerCode = componentCode("SessionSourceRulesDrawer.tsx");
 const retentionDrawerCode = componentCode("SessionRetentionDrawer.tsx");
+const relocationDrawerCode = componentCode("SessionRelocateDrawer.tsx");
 const sourceGroupsCode = componentCode("SessionSourceGroups.tsx");
 const sourceManagementCode = componentCode("SessionSourceManagement.tsx");
 const isSuccessStatus = (status: string) => status === "ok" || status === "accepted";
@@ -46,7 +52,7 @@ function button(tree: Tree, label: string | RegExp): Tree {
   return found;
 }
 
-function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules" | "retention" | "history" | "management"; pageEffects?: boolean; translate?: (text: string) => string; copy?: (text: string) => Promise<void>; invoke?: (command: string, args?: unknown) => Promise<unknown> } = {}) {
+function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules" | "retention" | "history" | "management" | "relocation"; pageEffects?: boolean; translate?: (text: string) => string; copy?: (text: string) => Promise<void>; invoke?: (command: string, args?: unknown) => Promise<unknown> } = {}) {
   const slots: any[] = [];
   const effects: Array<() => unknown> = [];
   let cursor = 0;
@@ -54,7 +60,7 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules
     ? type({ ...props, children: children.length === 1 ? children[0] : children })
     : { type, props: props ?? {}, children };
   const context = vm.createContext({
-    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, relativeTime, homePath,
+    jsx, fragment: "fragment", matchesManagementQuery, sessionGroups, sessionArchiveFilter, sessionResumeCommand, relativeTime, homePath,
     sameLocalSessionFilter, sessionSourceGroups, sessionSourceRulePreview, sessionSourceRuleSeed, sessionSourceSuggestions, validateSessionSourceRules, isSuccessStatus,
     t: options.translate ?? ((value: string) => value),
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),
@@ -102,9 +108,11 @@ function fixture(overrides: Record<string, any> = {}, options: { drawer?: "rules
   context.SessionSourceRulesDrawer = "SessionSourceRulesDrawer";
   context.SessionRetentionDrawer = "SessionRetentionDrawer";
   context.SessionRetentionHistory = "SessionRetentionHistory";
-  const component = options.drawer === "management" ? "SessionSourceManagement" : options.drawer === "rules" ? "SessionSourceRulesDrawer"
+  const component = options.drawer === "relocation" ? "SessionRelocateDrawer"
+    : options.drawer === "management" ? "SessionSourceManagement" : options.drawer === "rules" ? "SessionSourceRulesDrawer"
     : options.drawer === "retention" ? "SessionRetentionDrawer" : options.drawer === "history" ? "SessionRetentionHistory" : "ProjectSessionPage";
-  vm.runInContext(options.drawer === "management" ? sourceManagementCode : options.drawer === "rules" ? ruleDrawerCode : options.drawer ? retentionDrawerCode : code, context);
+  vm.runInContext(options.drawer === "relocation" ? relocationDrawerCode
+    : options.drawer === "management" ? sourceManagementCode : options.drawer === "rules" ? ruleDrawerCode : options.drawer ? retentionDrawerCode : code, context);
   const onDraftState = () => {};
   let props = {
     sessions: { sessions: [session("first", "/projects/alpha"), session("second", "/projects/beta")], totalCount: 4, hasMore: true, offset: 0, limit: 2 },
@@ -130,7 +138,108 @@ function session(id: string, cwd: string): ManagedSession {
   return { id, title: id, cwd, modelProvider: "custom", archived: false, updatedAtMs: 1, rolloutPath: "", dbPath: "" };
 }
 
+test("恢复命令按字面量进入含变量和单引号的目录，失败时不执行 Agent", { skip: process.platform === "win32" }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "session-resume-")));
+  const project = join(root, "plan$Q1 a'b `pwd`");
+  mkdirSync(project);
+  try {
+    for (const agent of ["codex", "claude", "grok"] as const) {
+      const script = `${agent}() { pwd; }\n${sessionResumeCommand(agent, "test-id", project, false)}`;
+      assert.equal(execFileSync("/bin/sh", ["-c", script], { cwd: root, env: {}, encoding: "utf8" }).trim(), project);
+      const missing = sessionResumeCommand(agent, "test-id", join(root, "absent"), false);
+      assert.throws(() => execFileSync("/bin/sh", ["-c", `${agent}() { pwd; }\n${missing}`], { cwd: root, env: {}, stdio: "pipe" }));
+    }
+  } finally {
+    rmdirSync(project);
+    rmdirSync(root);
+  }
+});
+
+test("PowerShell 恢复命令保留通配符、变量和目录中的单引号", () => {
+  assert.equal(sessionResumeCommand("codex", "test-id", "D:\\[a]'$Q1", true),
+    "if (Set-Location -LiteralPath 'D:\\[a]''$Q1' -PassThru) { codex resume test-id }");
+});
+
 const flushActions = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("重新定位已完成会话移动后，保留原映射重新检查并只补写项目目录", async () => {
+  const request = { kind: "remap", from: "/old/project", to: "/new/project" };
+  const notices: unknown[] = [];
+  let moved = false;
+  const f = fixture({ request, onDone: (message: string, ok: boolean) => notices.push([message, ok]) }, {
+    drawer: "relocation",
+    invoke: async (command, args) => {
+      const snapshotSha256 = moved ? "roots-only" : "with-session";
+      if (command === "preview_session_relocation") {
+        assert.deepEqual(structuredClone(args), { request });
+        return {
+          status: "ok", targetExists: true, codexRunning: false, skipped: [], snapshotSha256,
+          projectRoots: [{ oldPath: request.from, newPath: request.to }],
+          items: moved ? [] : [{ threadId: "one", oldCwd: request.from, newCwd: request.to }],
+        };
+      }
+      assert.equal(command, "apply_session_relocation");
+      assert.deepEqual(structuredClone(args), { request, snapshotSha256 });
+      if (moved) return { status: "ok", message: "目录已更新" };
+      moved = true;
+      return { status: "failed", message: "项目根更新失败" };
+    },
+  });
+  f.render();
+  await flushActions();
+  button(f.render().props.footer, "确认移动 1 个会话").props.onClick();
+  await flushActions();
+  const partial = f.render();
+  assert.match(text(partial), /项目根更新失败/);
+  assert.equal(button(partial.props.footer, "确认移动 0 个会话").props.disabled, true);
+  button(partial.props.footer, "重新检查").props.onClick();
+  f.render();
+  await flushActions();
+  const retry = button(f.render().props.footer, "仅更新项目目录");
+  assert.equal(retry.props.disabled, false);
+  retry.props.onClick();
+  await flushActions();
+  assert.deepEqual(notices, [["项目根更新失败", false], ["目录已更新", true]]);
+});
+
+test("relocation confirms only the displayed snapshot and can retry hints or the backup alone", async () => {
+  const request = { kind: "remap", from: "/old", to: "/new" };
+  const applied: unknown[] = [];
+  let checks = 0;
+  const f = fixture({ request, onDone: () => {} }, {
+    drawer: "relocation",
+    invoke: async (command, args) => {
+      if (command === "preview_session_relocation") {
+        checks += 1;
+        return {
+          status: "ok", items: [], projectRoots: [], skipped: [], targetExists: true, codexRunning: false,
+          globalHints: checks === 1 ? 2 : 0, backupPending: checks === 2, snapshotSha256: `plan-${checks}`,
+        };
+      }
+      assert.equal(command, "apply_session_relocation");
+      applied.push(JSON.parse(JSON.stringify(args)));
+      return { status: "failed", message: "请重新检查" };
+    },
+  });
+  f.render();
+  for (const message of ["将更新 2 处项目路径提示。", "将补写 Codex 全局状态备份。"]) {
+    await flushActions();
+    let tree = f.render();
+    assert.ok(text(tree).includes(message));
+    const repair = button(tree.props.footer, "修复项目记录");
+    assert.equal(repair.props.disabled, false);
+    repair.props.onClick();
+    await flushActions();
+    tree = f.render();
+    assert.ok(text(tree).includes("请重新检查"));
+    assert.equal(button(tree.props.footer, "确认移动 0 个会话").props.disabled, true);
+    button(tree.props.footer, "重新检查").props.onClick();
+    f.render();
+  }
+  await flushActions();
+  assert.equal(button(f.render().props.footer, "确认移动 0 个会话").props.disabled, true);
+  assert.deepEqual(applied, [{ request, snapshotSha256: "plan-1" }, { request, snapshotSha256: "plan-2" }]);
+});
 const bulkButtons = (tree: Tree) => nodes(tree).filter((node) => node.type === "button" && /全选当前列表|取消全部选择|归档已选|删除已选/.test(text(node)));
 
 test("session management exposes bulk actions only during selection and finishing clears the selection", () => {
@@ -153,6 +262,61 @@ test("session management exposes bulk actions only during selection and finishin
   assert.equal(bulkButtons(tree).length, 0);
   button(tree, "选择多个…").props.onClick();
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
+});
+
+test("独立库会话可查看，单删、当前列表和整项目选择只操作受管会话", async () => {
+  const independent = { ...session("copy", "/project"), dbPath: "/fixture/extra.db", readOnly: true };
+  const sessions = [independent, session("owned", "/project")];
+  const deleted: string[] = [];
+  const f = fixture({
+    sessions: { sessions, totalCount: 2, hasMore: false, offset: 0, limit: 50 },
+    onListProjectSessions: async () => sessions,
+    onDelete: async (row: ManagedSession) => { deleted.push(row.id); return true; },
+    onDeleteMany: async (rows: ManagedSession[]) => { deleted.push(...rows.map((row) => row.id)); return true; },
+  });
+  const tree = f.render();
+  const remove = nodes(tree).find((node) => node.props["aria-label"] === "删除会话：copy");
+  assert.equal(remove?.props.disabled, true);
+  remove!.props.onClick();
+  button(tree, "选择多个…").props.onClick();
+  for (const action of ["全选当前列表", "全选项目"]) {
+    button(f.render(), action).props.onClick();
+    await flushActions();
+    button(f.render(), "删除已选 (1)").props.onClick();
+    await flushActions();
+  }
+  assert.deepEqual(deleted, ["owned", "owned"]);
+});
+
+test("只有一页时保留会话总数，隐藏无法使用的翻页按钮", () => {
+  const tree = fixture({ sessions: { sessions: [session("only", "/projects")], totalCount: 1, hasMore: false, offset: 0, limit: 50 } }).render();
+  const footer = nodes(tree).find((node) => node.props.className === "cx-session-pagination");
+  assert.equal(text(footer), "共 1 个会话");
+  assert.ok(!nodes(footer).some((node) => node.type === "button"));
+});
+
+test("会话翻页只在新页加载成功后回到首组，普通刷新保留位置", async () => {
+  const screen = { scrollTop: 980 };
+  let focused = 0;
+  const f = fixture({}, { pageEffects: true });
+  const first = f.render();
+  first.props.ref.current = {
+    closest: () => screen,
+    querySelector: () => ({ focus: () => focused++ }),
+  };
+  button(first, "下一页").props.onClick();
+  assert.equal(button(f.render(), "下一页").props.disabled, true);
+  assert.equal(screen.scrollTop, 980);
+  await flushActions();
+  const next = f.render({ sessions: { sessions: [session("third", "/projects/beta")], totalCount: 3, hasMore: false, offset: 2, limit: 2 } });
+  assert.equal(screen.scrollTop, 0);
+  assert.equal(focused, 1);
+  screen.scrollTop = 340;
+  button(next, "刷新").props.onClick();
+  await flushActions();
+  f.render();
+  assert.equal(screen.scrollTop, 340);
+  assert.equal(focused, 1);
 });
 
 test("search and pagination retain selected sessions, and cancelled deletion keeps them available", async () => {
@@ -224,8 +388,11 @@ test("moving selected sessions and relocating a project open the preview drawer 
   relocate(tree).props.onClick(); await flushActions();
   tree = f.render();
   assert.deepEqual(request(tree), { kind: "remap", from: "/projects/alpha", to: "/moved/alpha" });
+  drawer(tree)!.props.onDone("项目根更新失败", false); await flushActions();
+  tree = f.render({ sessions: { sessions: [session("first", "/moved/alpha")], totalCount: 1, hasMore: false, offset: 0, limit: 2 } });
+  assert.deepEqual(request(tree), { kind: "remap", from: "/projects/alpha", to: "/moved/alpha" });
   drawer(tree)!.props.onClose();
-  assert.equal(drawer(f.render()), undefined);
+  assert.equal(drawer(f.render({ sessions: { sessions: [session("first", "/projects/alpha"), session("second", "/projects/beta")], totalCount: 2, hasMore: false, offset: 0, limit: 2 } })), undefined);
 
   // 批量移动：选中的会话 id 连同目标目录交给预览；成功后清空选择并通知外层刷新。
   button(f.render(), "选择多个…").props.onClick();
@@ -237,13 +404,13 @@ test("moving selected sessions and relocating a project open the preview drawer 
   assert.deepEqual(request(tree), { kind: "move", threadIds: ["first", "second"], to: "/moved/alpha" });
   drawer(tree)!.props.onDone("没改成", false); await flushActions();
   tree = f.render();
-  assert.equal(drawer(tree), undefined);
+  assert.deepEqual(request(tree), { kind: "move", threadIds: ["first", "second"], to: "/moved/alpha" });
   assert.equal(button(tree, "删除已选 (2)").props.disabled, false, "失败时保留选择");
-  button(tree, "移动已选…").props.onClick(); await flushActions();
   drawer(f.render())!.props.onDone("已移动", true); await flushActions();
+  assert.equal(drawer(f.render()), undefined);
   assert.equal(button(f.render(), "删除已选 (0)").props.disabled, true);
-  assert.deepEqual(notices, [["没改成", false], ["已移动", true]]);
-  assert.equal(titles.length, 4);
+  assert.deepEqual(notices, [["项目根更新失败", false], ["没改成", false], ["已移动", true]]);
+  assert.equal(titles.length, 3);
 
   // 按时间查看时没有项目目录，不显示重新定位。
   button(f.render(), "按时间").props.onClick();
@@ -345,6 +512,12 @@ test("loading, empty and no-match states are distinct; deleting the open session
   const emptyTitle = (tree: Tree) => nodes(tree).find((node) => node.type === "CxEmpty")?.props.title;
   const loadingLabel = (tree: Tree) => nodes(tree).find((node) => node.type === "CxLoading")?.props.label;
   assert.equal(loadingLabel(fixture({ sessions: null }).render()), "正在读取会话…");
+  const pending = fixture({ sessions: { sessions: [session("first", "/a")], query: "", archived: false, totalCount: 1, hasMore: false, offset: 0, limit: 2 } });
+  nodes(pending.render()).find((node) => node.type === "CxToolbar")!.props.onQuery("second");
+  assert.equal(loadingLabel(pending.render()), "正在读取会话…");
+  button(pending.render(), "已归档").props.onClick();
+  assert.equal(loadingLabel(pending.render()), "正在读取会话…");
+  assert.equal(nodes(pending.render()).some((node) => node.type === "CxRow"), false);
   const empty = fixture({ sessions: { sessions: [], totalCount: 0, hasMore: false, offset: 0, limit: 2 } });
   assert.equal(emptyTitle(empty.render()), "还没有会话");
   const toolbar = nodes(empty.render()).find((node) => node.type === "CxToolbar")!;
@@ -396,12 +569,12 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
-function manualDeleteFixture(result: object, confirmation: boolean | Promise<boolean> = true, refreshFails = false) {
+function manualDeleteFixture(result: object | null, confirmation: boolean | Promise<boolean> = true, refreshFails = false, undoResults: object[] = []) {
   const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions"];
+  const handlers = ["requestDeleteLocalSession", "undoDeleteLocalSessions", "undoDeleteAction", "deleteLocalSession", "deleteLocalSessions", "archiveLocalSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => handlers.includes(decl.name.getText(app))));
-  const helpers = [parseTsx("app-support.ts"), parseTsx("AgentSessions.tsx")].flatMap((file) => file.statements.filter(
+  const helpers = [parseTsx("app-support.ts"), parseTsx("session-list-cache.ts")].flatMap((file) => file.statements.filter(
     (node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && ["sessionDeleteSucceeded", "truncateSessionDeletePreview"].includes(node.name?.text ?? ""),
   ).map((node) => node.getText(file).replace(/^export /, "")));
   const calls: { command: string; args: unknown }[] = [];
@@ -416,26 +589,32 @@ function manualDeleteFixture(result: object, confirmation: boolean | Promise<boo
     tf: (value: string, args: unknown[]) => value.replace(/\{(\d+)\}/g, (_, index: string) => String(args[Number(index)])),
     localSessions: null,
     isSuccessStatus: (status: string) => status === "ok",
-    refreshLocalSessions: async () => {
+    refreshChangedSessions: async () => {
       if (!refreshFails) return;
       const error = { title: "会话管理", message: "refresh failed", status: "failed" };
       notices.push(error);
       return error;
     },
-    run: (work: () => unknown) => work(),
+    run: async (work: () => Promise<unknown>) => work().catch(() => null),
+    stringifyError: String,
     call: async (command: string, args: unknown) => {
       calls.push({ command, args: clone(args) });
-      return command === "undo_delete_local_sessions" ? { status: "undone", message: "restored" } : result;
+      const response = command === "undo_delete_local_sessions"
+        ? undoResults.shift() ?? { status: "undone", message: "restored" }
+        : result;
+      if (response instanceof Error) throw response;
+      return response;
     },
     showNotice: (title: string, message: string, status: string, action?: (typeof notices)[number]["action"]) => {
       notices.push({ title, message, status, action });
     },
   });
   const api = vm.runInContext(transpile([
-    ...helpers, ...statements.map((node) => node.getText(app)), "({ deleteLocalSession, deleteLocalSessions })",
+    ...helpers, ...statements.map((node) => node.getText(app)), "({ deleteLocalSession, deleteLocalSessions, archiveLocalSessions })",
   ].join("\n")), context) as {
     deleteLocalSession: (row: ManagedSession) => Promise<boolean>;
-    deleteLocalSessions: (rows: ManagedSession[]) => Promise<boolean>;
+    deleteLocalSessions: (rows: ManagedSession[]) => Promise<boolean | string[]>;
+    archiveLocalSessions: (rows: ManagedSession[], archived: boolean) => Promise<boolean | string[]>;
   };
   return { ...api, calls, notices, confirmations };
 }
@@ -460,6 +639,55 @@ for (const mode of ["single", "batch"] as const) {
     assert.equal(deletion.confirmations[0].danger, true);
     assert.deepEqual(deletion.calls, []);
     assert.deepEqual(deletion.notices, []);
+  });
+}
+
+for (const operation of ["delete", "archive"] as const) {
+  for (const [outcome, result, retained] of [
+    ["rejected", new Error("ipc"), 2],
+    ["no response", null, 2],
+    ["all failed", { status: "failed", succeeded: 0, failed: 2 }, 2],
+    ["partial", { status: "ok", succeeded: 1, failed: 1, succeededIds: ["first"],
+      results: [{ sessionId: "first", deleted: true }, { sessionId: "off-page", deleted: false }] }, 1],
+    ["success", { status: "ok", succeeded: 2, failed: 0 }, 0],
+  ] as const) {
+    test("batch " + operation + " preserves cross-page failures on " + outcome, async () => {
+      const api = manualDeleteFixture(result);
+      const page = fixture({
+        onListProjectSessions: async (cwd: string) => [session("first", cwd), session("off-page", cwd)],
+        onDeleteMany: api.deleteLocalSessions,
+        onArchiveMany: api.archiveLocalSessions,
+      });
+      button(page.render(), "选择多个…").props.onClick();
+      const group = nodes(page.render()).find((node) => node.props.className === "cx-session-group-head" && text(node).includes("/projects/alpha"))!;
+      button(group, "全选项目").props.onClick();
+      await flushActions();
+      button(page.render(), operation === "delete" ? "删除已选 (2)" : "归档已选").props.onClick();
+      await flushActions();
+      const buttonAfter = button(page.render(), "删除已选 (" + retained + ")");
+      assert.equal(buttonAfter.props.disabled, retained === 0);
+      if (retained === 1) {
+        buttonAfter.props.onClick();
+        await flushActions();
+        const args = api.calls.at(-1)?.args as { request: { sessions: { sessionId: string }[] } };
+        assert.deepEqual(args.request.sessions.map((row) => row.sessionId), ["off-page"]);
+      }
+    });
+  }
+}
+
+for (const refreshFails of [false, true]) {
+  test(`manual undo offers the same token after a business error and rejected IPC (refreshFails=${refreshFails})`, async () => {
+    const api = manualDeleteFixture({ status: "partial", undo_token: "retry", message: "partial" },
+      true, refreshFails, [{ status: "failed", message: "busy" }, new Error("ipc")]);
+    await api.deleteLocalSession(firstSourceRow);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      api.notices.at(-1)!.action!.run();
+      await flushActions();
+      assert.deepEqual(api.calls.at(-1)?.args, { token: "retry" });
+    }
+    assert.equal(api.notices.at(-1)?.action, undefined);
+    assert.equal(api.notices.at(-1)?.status, refreshFails ? "failed" : "ok");
   });
 }
 
@@ -655,11 +883,18 @@ test("source filtering combines search and archive; empty group offers both ways
   assert.deepEqual(requests.slice(-2), [[0, { query: "", archived: true, sourceGroupKey: "later" }], [0, { query: "", archived: true }]]);
 });
 
+test("会话总数和清空索引确认在英文和繁中模板中保留条数", () => {
+  for (const key of ["共 {0} 个会话", "将从临时索引移除全部 {0} 条会话，云端对话会保留。"]) {
+    assert.match(EN_TEMPLATE[key], /\{0\}/);
+    assert.match(TW_TEMPLATE[key], /\{0\}/);
+  }
+});
+
 test("source view and rules drawer resolve English labels and interpolated strings", () => {
   for (const key of ["按来源", "未知来源", "会话来源分组规则", "全部来源", "此来源组没有匹配的会话", "未能完整读取来源组，保留原有选择", "全选此来源组", "未能保存规则，草稿仍保留。", "匹配原值不能为空。", "不能重复匹配同一字段的同一原值。"]) {
     assert.ok(EN_PLAIN[key], key);
   }
-  for (const key of ["本页 {0} 个，此来源组共 {1} 个", "复制 {0}", "规则 {0}", "移除规则 {0}"]) {
+  for (const key of ["{0} 个来源组 · {1} 个会话", "复制 {0}", "编辑规则 {0}", "移除规则 {0}"]) {
     assert.ok(EN_TEMPLATE[key], key);
   }
 });
@@ -672,6 +907,28 @@ test("a missing list response after rules save offers retry rather than spinning
   const empty = nodes(f.render({ sessions: null })).find((node) => node.type === "CxEmpty");
   assert.equal(empty?.props.title, "读取会话失败");
   assert.ok(button(empty, "刷新"));
+});
+
+test("服务端失败返回空筛选时结束加载，显示一次错误并允许刷新", () => {
+  const f = fixture({
+    initialFilter: { query: "project", archived: false },
+    sessions: { ...sourcePage, status: "failed", message: "会话数据库暂不可用", sessions: [], query: "", archived: null, sourceGroups: [] },
+  });
+  const tree = f.render();
+  const rows = nodes(tree);
+  assert.equal(rows.find((node) => node.type === "CxEmpty")?.props.detail, "会话数据库暂不可用");
+  assert.ok(!rows.some((node) => node.type === "CxLoading" || node.props.title === "部分会话读取失败"));
+  assert.ok(button(tree, "刷新"));
+});
+
+test("会话首次读取中断时展示具体原因，重试时恢复加载状态", () => {
+  const f = fixture({ sessions: null, readError: "服务暂时不可用" });
+  const tree = f.render();
+  const empty = nodes(tree).find((node) => node.type === "CxEmpty");
+  assert.equal(empty?.props.title, "读取会话失败");
+  assert.equal(empty?.props.detail, "服务暂时不可用");
+  assert.ok(button(empty, "刷新"));
+  assert.ok(nodes(f.render({ readError: "" })).some((node) => node.type === "CxLoading"));
 });
 
 test("whole-source selection merges off-page rows but keeps existing selection on partial, conflict, empty and transport results", async () => {
@@ -852,11 +1109,13 @@ test("starting a rule from a recognized source prefills its untouched values and
 test("App drops stale list results and syncs narrow rule and retention saves into both settings states", async () => {
   const app = ts.createSourceFile("App.tsx", readAppComponentSource(), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const component = app.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === "App")!;
-  const exposure = ["localSessionFilter", "localSessionRequest", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy"];
+  const exposure = ["localSessionFilter", "localSessionRequest", "pendingSessionSearch", "updateLocalSessionFilter", "refreshLocalSessions", "listSourceGroupSessions", "saveSessionSourceRules", "saveSessionRetentionPolicy", "listSessionSourcePage", "weixinSessionRequest", "refreshRecentWeixinSessions"];
   const statements = component.body!.statements.filter((node) => ts.isVariableStatement(node) && node.declarationList.declarations.some((decl) => exposure.includes(decl.name.getText(app))));
   const calls: { command: string; args: any; result: ReturnType<typeof deferred<any>> }[] = [];
   const lists: unknown[] = [];
+  let recent: unknown;
   const notices: unknown[] = [];
+  const readErrors: string[] = [];
   const policy = { groupKey: '["auto","cli",null]', enabled: true, olderThanDays: 30, keepLatestCount: null, includeArchived: false };
   const enabledPolicy = { ...policy, approvedRulesDigest: "rules-before" };
   const orphan = { ...enabledPolicy, groupKey: '["rule","originator","removed-originator"]' };
@@ -866,6 +1125,8 @@ test("App drops stale list results and syncs narrow rule and retention saves int
   let form = { revision: "settings-1", unsaved: true, sessionRetentionPolicies: before };
   const context = vm.createContext({
     useRef: (current: unknown) => ({ current }), sameLocalSessionFilter, isSuccessStatus,
+    sessionsVisibleRef: { current: true }, stringifyError: String,
+    setSessionReadError: (message: string) => readErrors.push(message),
     run: (work: () => unknown) => work(), showResultNotice: (_title: string, result: { message: string }) => notices.push(result.message), t: (value: string) => value,
     call: (command: string, args: unknown) => {
       assert.match(command, /^(list_local_sessions|list_source_group_sessions|save_session_source_rules|save_session_retention_policy)$/);
@@ -874,6 +1135,7 @@ test("App drops stale list results and syncs narrow rule and retention saves int
       return result.promise;
     },
     setLocalSessions: (value: unknown) => lists.push(value),
+    setRecentWeixinSessions: (value: unknown) => { recent = value; },
     setSettings: (update: (previous: typeof loaded) => typeof loaded) => { loaded = update(loaded); },
     setSettingsForm: (update: (previous: typeof form) => typeof form) => { form = update(form); },
   });
@@ -883,11 +1145,13 @@ test("App drops stale list results and syncs narrow rule and retention saves int
     const stale = api.refreshLocalSessions(true, 0, base);
     assert.deepEqual(calls.at(-1)!.args.request, { offset: 0, limit: 50, query: "", archived: false, sourceGroupKey: null });
     api.updateLocalSessionFilter(filter);
+    assert.equal(api.pendingSessionSearch.current, true);
     calls.at(-1)!.result.resolve(sourcePage);
     assert.equal(await stale, null);
   }
   assert.deepEqual(lists, []);
   const older = api.refreshLocalSessions(true, 50);
+  assert.equal(api.pendingSessionSearch.current, false);
   const olderCall = calls.at(-1)!;
   const newer = api.refreshLocalSessions(true, 0);
   const newerCall = calls.at(-1)!;
@@ -896,6 +1160,28 @@ test("App drops stale list results and syncs narrow rule and retention saves int
   await newer;
   olderCall.result.resolve({ ...sourcePage, offset: 50 });
   assert.equal(await older, null);
+  assert.deepEqual(lists, [sourcePage]);
+  const savedFilter = api.localSessionFilter.current;
+  const weixinFirst = api.refreshRecentWeixinSessions();
+  const firstCall = calls.at(-1)!;
+  const weixinSecond = api.refreshRecentWeixinSessions();
+  assert.deepEqual(calls.at(-1)!.args.request, { offset: 0, limit: 50, query: "", archived: false, sourceGroupKey: null });
+  calls.at(-1)!.result.resolve(sourcePage);
+  await weixinSecond;
+  firstCall.result.resolve({ status: "ok", sessions: [] });
+  await weixinFirst;
+  assert.equal(recent, sourcePage.sessions);
+  assert.equal(api.localSessionFilter.current, savedFilter);
+  assert.deepEqual(lists, [sourcePage]);
+  const obsoleteFailure = api.refreshLocalSessions(false);
+  const obsoleteCall = calls.at(-1)!;
+  const failedRead = api.refreshLocalSessions(false);
+  calls.at(-1)!.result.resolve(Promise.reject("服务暂时不可用"));
+  assert.equal(await failedRead, null);
+  obsoleteCall.result.resolve(Promise.reject("更早的错误"));
+  assert.equal(await obsoleteFailure, null);
+  assert.equal(readErrors.at(-1), "服务暂时不可用");
+  assert.deepEqual(notices, []);
   assert.deepEqual(lists, [sourcePage]);
   const groupRequest = { sourceGroupKey: "later", expectedSourceRulesRevision: "rules-1", query: "", archived: false, cwd: null };
   const group = api.listSourceGroupSessions(groupRequest);

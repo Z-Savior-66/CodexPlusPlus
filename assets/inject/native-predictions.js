@@ -1,7 +1,7 @@
 (() => {
   // 原生输入预测（实验）：只在本机对话 + 自定义 API 供应商时，让 Codex 自带的灰字预测与 Tab 接受可用。
   // 补丁只放宽原生预测路径上与该场景相关的门控，采样通过 app-server 的 thread/sample 完成；
-  // ChatGPT 登录、远端 / SSH / 云端对话全部回到原生实现。
+  // 官方供应商、远端 / SSH / 云端对话全部回到原生实现。
   const root = typeof window === "object" ? window : {};
   const id = "[A-Za-z_$][\\w$]*";
   const featureGate = "`4290031608`";
@@ -34,13 +34,21 @@
 
   const runtime = {
     update(settings) {
+      const previous = state.settings;
       state.settings = settings && typeof settings === "object" ? {
         enhancementsEnabled: settings.enhancementsEnabled === true,
         codexAppNativePredictions: settings.codexAppNativePredictions === true,
         nativePredictionsLocalApiConfigured: settings.nativePredictionsLocalApiConfigured === true,
+        nativePredictionsProvider: customProvider(settings.nativePredictionsProvider) ? settings.nativePredictionsProvider : null,
       } : null;
       const status = runtime.status();
-      if (!status.enabled) cancelAll("disabled");
+      const changed = previous?.nativePredictionsProvider !== state.settings?.nativePredictionsProvider;
+      if (!status.enabled || !status.localApiConfigured || changed) {
+        cancelAll(changed ? "provider-changed" : "disabled");
+        state.samples.clear();
+        state.providers.clear();
+        state.detachComposer?.();
+      }
       return status;
     },
     status() {
@@ -325,7 +333,7 @@
   async function threadProvider(threadId) {
     if (typeof threadId !== "string" || !threadId) return null;
     const cached = state.providers.get(threadId);
-    if (cached && Date.now() - cached.at < providerTtlMs) return cached.value;
+    if (!state.settings?.nativePredictionsProvider && cached && Date.now() - cached.at < providerTtlMs) return cached.value;
     const message = await request("thread/read", { threadId, includeTurns: false });
     const thread = message?.result?.thread;
     if (!thread || typeof thread !== "object") return null;
@@ -394,15 +402,55 @@
     entry.done = true;
     if (entry.timer != null) root.clearTimeout?.(entry.timer);
     entry.timer = null;
+    entry.hostRequest?.unsubscribe?.();
+    entry.hostRequest = null;
     state.pending.delete(entry.requestId);
     entry.resolve(value);
+  }
+
+  async function sendHostSample(entry, params) {
+    const { hostRequest: host, requestId } = entry;
+    const options = { timeoutMs: sampleDeadlineMs, coalesce: false };
+    if (typeof host.client.addRequestLifecycleListener === "function") {
+      // clientUserMessageId 只标识本次派发。取消必须用 started 事件里的实际 RPC ID。
+      options.clientUserMessageId = requestId;
+      host.unsubscribe = host.client.addRequestLifecycleListener(event => {
+        if (event.hostId !== "local" || event.method !== "thread/sample" || event.clientUserMessageId !== requestId) return;
+        if (event.type === "started") host.id ??= event.id;
+        if (event.type === "timed-out" && host.id != null && event.id === host.id) cancelEntry(entry, "deadline");
+      });
+    } else {
+      // 直接传入的本地客户端可能只接受选项中的信号。
+      options.signal = host.controller.signal;
+    }
+    return host.client.sendRequest("thread/sample", {
+      ...params, threadSource: "composer_predictions", interruptOnCancel: true,
+    }, options, host.controller.signal);
+  }
+
+  async function cancelHostSample(host, reason) {
+    // 第四个参数的信号负责撤出原生队列。已派发的采样还要用客户端报告的 ID 停止生成。
+    host.controller?.abort();
+    if (host.id == null) return;
+    try {
+      await host.client.sendRequest("thread/sample/cancel", { requestId: host.id }, { timeoutMs: 10_000 });
+      diagnostic("sample_cancel_acknowledged", { reason });
+    } catch {
+      diagnostic("sample_cancel_failed", { reason });
+    }
   }
 
   function cancelEntry(entry, reason) {
     if (entry.done) return;
     // 先结束本地请求（迟到回包从此被丢弃），再清理主进程里仍在排队的请求，
     // 最后用原始请求 ID 调用 thread/sample/cancel 停掉已经开始的采样。
+    const host = entry.hostRequest;
     settle(entry, null);
+    if (host) {
+      void cancelHostSample(host, reason);
+      diagnostic(reason === "deadline" ? "sample_timed_out" : "sample_canceled", { reason });
+      return;
+    }
     send({ type: "mcp-request-abandon", hostId: "local", requestId: entry.requestId });
     const cancelId = nextId("thread/sample/cancel");
     let timer = null;
@@ -429,12 +477,13 @@
   }
 
   function startSample(target, details) {
-    ensureListener();
+    if (!details?.client) ensureListener();
     const requestId = nextId("thread/sample");
     const entry = {
       key: `${target.threadId}\u0000${target.latestTurnId}`,
       threadId: target.threadId,
       turnId: target.latestTurnId,
+      hostRequest: details?.client ? { client: details.client, controller: new AbortController() } : null,
       requestId,
       done: false,
       waiters: 0,
@@ -445,7 +494,7 @@
     entry.promise = new Promise((resolve) => { entry.resolve = resolve; });
     const requestedAt = new Date().toISOString();
     const started = Date.now();
-    state.pending.set(requestId, (message) => {
+    const finish = (message) => {
       if (entry.done) return;
       if (message?.error) {
         if (unsupportedError(message.error)) {
@@ -458,8 +507,15 @@
         return;
       }
       const result = message?.result;
+      if ((result?.sourceTurnId && result.sourceTurnId !== target.latestTurnId) ||
+          (result?.sourceThreadId && result.sourceThreadId !== target.threadId)) {
+        diagnostic("sample_stale");
+        settle(entry, null);
+        return;
+      }
       const parsed = parseSuggestion(result?.text);
-      if (!parsed.ok) {
+      if (!parsed.ok || (entry.hostRequest && parsed.suggestion &&
+          (/^[\/@!]/.test(parsed.suggestion) || /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/u.test(parsed.suggestion)))) {
         diagnostic("sample_unparsable", {});
         settle(entry, null);
         return;
@@ -483,21 +539,30 @@
         cachedInputTokens: numberOrUndefined(result.cachedInputTokens),
       });
       diagnostic("sample_completed", { suggested: parsed.suggestion != null, durationMs: Date.now() - started });
-    });
+    };
     // 采样继承已加载源对话的模型、供应商和推理强度；不传 effort，不创建任何临时对话或回合。
+    const params = {
+      threadId: target.threadId,
+      expectedTurnId: target.latestTurnId,
+      prompt,
+      turnTrigger: "composer_predictions",
+      disableMcp: true,
+    };
+    if (entry.hostRequest) {
+      entry.timer = root.setTimeout(() => cancelEntry(entry, "deadline"), sampleDeadlineMs);
+      diagnostic("sample_started", { trigger: target.generationTrigger });
+      // sampleLocal 刚核验过当前回合。共享采样由所有等待方共同持有，不再依赖首个调用方的信号。
+      sendHostSample(entry, params).then(result => finish({ result }), error => finish({ error: error ?? {} }));
+      return entry;
+    }
+    state.pending.set(requestId, finish);
     const sent = send({
       type: "mcp-request",
       hostId: "local",
       request: {
         id: requestId,
         method: "thread/sample",
-        params: {
-          threadId: target.threadId,
-          expectedTurnId: target.latestTurnId,
-          prompt,
-          turnTrigger: "composer_predictions",
-          disableMcp: true,
-        },
+        params,
       },
       coalesce: false,
     });
@@ -535,6 +600,7 @@
     const key = `${target.threadId}\u0000${target.latestTurnId}`;
     let entry = state.samples.get(key);
     if (!entry) {
+      if (signal?.aborted) return Promise.resolve(null);
       // 同一对话只保留最新回合；旧回合仍在进行的采样直接取消。
       for (const [otherKey, other] of [...state.samples]) {
         if (other.threadId !== target.threadId) continue;
@@ -573,8 +639,10 @@
       return officialAllowed ? undefined : Promise.resolve(null);
     }
     return (async () => {
+      const provider = state.settings?.nativePredictionsProvider;
       const details = await threadProvider(target.threadId);
-      if (!customProvider(details?.provider)) {
+      if (!runtime.relax(target.hostId) || state.settings?.nativePredictionsProvider !== provider) return null;
+      if (!customProvider(details?.provider) || (provider && details.provider !== provider)) {
         return officialAllowed ? delegate(service, target, callback) : null;
       }
       if (state.preference !== true) {
@@ -587,7 +655,29 @@
     })();
   }
 
+  // Rspack 只走已核实的本机客户端。完成通知可能早于 host 空闲，短暂重读元数据，采样只发一次。
+  async function sampleLocal(client, target, signal, isCurrent, requestClient = client) {
+    const provider = state.settings?.nativePredictionsProvider;
+    const valid = () => runtime.relax(target.hostId) && state.settings?.nativePredictionsProvider === provider
+      && requestClient?.hostId === "local" && requestClient.disposed !== true
+      && state.preference === true && !signal.aborted && isCurrent();
+    if (!provider || client?.hostId !== "local" || typeof client.sendRequest !== "function" ||
+        !target?.threadId || !target.latestTurnId) return null;
+    for (const delay of [0, 100, 250, 500, 1000, 2000]) {
+      if (delay) await new Promise(resolve => root.setTimeout(resolve, delay));
+      if (!valid()) return null;
+      const { thread } = await client.sendRequest("thread/read", { threadId: target.threadId, includeTurns: false }, { timeoutMs: 5000 });
+      if (!valid() || thread?.id !== target.threadId || thread.modelProvider !== provider || thread.ephemeral) return null;
+      if (thread.status?.type === "idle") return sample(target, signal, { client: requestClient, model: thread.model });
+      if (thread.status?.type !== "active" || thread.status.activeFlags?.length !== 0) break;
+    }
+    diagnostic("host_not_idle");
+    return null;
+  }
+
   const api = {
+    sampleLocal,
+    diagnostic,
     plan,
     transform,
     rewriter,

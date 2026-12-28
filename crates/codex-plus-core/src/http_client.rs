@@ -377,11 +377,30 @@ pub(crate) fn protocol_proxy_client_for_relay(
             ..ClientOptions::default()
         });
     }
-    cached_relay_client(
-        user_agent,
-        resolve_relay_proxy_choice(relay)?,
-        crate::settings::configured_upstream_connect_timeout(),
-    )
+    let proxy = resolve_relay_proxy_choice(relay)?;
+    // Windows 上本机协议代理常把多个并发 SSE 请求转给同一个回环中转站。
+    // reqwest client 的连接池会在这些长连接之间共享内部状态，现场报告的
+    // 0xc0000005 固定偏移出现在这类并发流开始后。回环上游每次请求单独建 client，
+    // 只隔离可疑的本机连接池，不改变公网供应商的连接复用。
+    if cfg!(windows)
+        && is_loopback_protocol_proxy_target(relay)
+        && matches!(&proxy, ProxyChoice::Direct)
+    {
+        return build_client_with_proxy_choice(
+            user_agent,
+            &proxy,
+            ClientOptions {
+                connect_timeout: crate::settings::configured_upstream_connect_timeout(),
+                ..ClientOptions::default()
+            },
+        );
+    }
+    cached_relay_client(user_agent, proxy, crate::settings::configured_upstream_connect_timeout())
+}
+
+fn is_loopback_protocol_proxy_target(relay: &crate::settings::RelayProfile) -> bool {
+    relay_proxy_target_url(relay)
+        .is_some_and(crate::ssh_remote_loopback::is_loopback_base_url)
 }
 
 /// 转发上游的代理：供应商自己的设置优先，没填时按上游地址求系统代理（#3220）。
@@ -478,11 +497,29 @@ pub(crate) fn vlm_http_client_with_timeout(
     connect: std::time::Duration,
     total: std::time::Duration,
 ) -> anyhow::Result<reqwest::Client> {
-    Ok(apply_configured_ca_certificate(reqwest::Client::builder()
-        .user_agent(format!("CodexPlusPlus-VLM/{}", env!("CARGO_PKG_VERSION")))
+    vlm_http_client_for(connect, total, "", None)
+}
+
+/// 支持独立代理与自定义 User-Agent 的 VLM HTTP client（复用已配置供应商时沿用其网络配置）。
+pub fn vlm_http_client_for(
+    connect: std::time::Duration,
+    total: std::time::Duration,
+    user_agent: &str,
+    proxy: Option<&str>,
+) -> anyhow::Result<reqwest::Client> {
+    let effective_ua = if user_agent.trim().is_empty() {
+        format!("CodexPlusPlus-VLM/{}", env!("CARGO_PKG_VERSION"))
+    } else {
+        user_agent.trim().to_string()
+    };
+    let builder = reqwest::Client::builder()
+        .user_agent(effective_ua)
         .connect_timeout(connect)
-        .timeout(total))?
-        .build()?)
+        .timeout(total);
+    match proxy.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(proxy_url) => build_with_relay_proxy(builder, Some(proxy_url)),
+        None => Ok(apply_configured_ca_certificate(builder)?.build()?),
+    }
 }
 
 #[cfg(test)]
@@ -589,6 +626,15 @@ mod tests {
         );
         assert_eq!(relay_proxy_target_url(&relay_with_base_url("")), None);
         assert_eq!(relay_proxy_target_url(&relay_with_base_url("api.example.com")), None);
+    }
+
+    #[test]
+    fn protocol_proxy_loopback_target_detection_only_matches_local_http_urls() {
+        assert!(is_loopback_protocol_proxy_target(&relay_with_base_url("http://127.0.0.1:3425/v1")));
+        assert!(is_loopback_protocol_proxy_target(&relay_with_base_url("http://[::1]:3425/v1")));
+        assert!(is_loopback_protocol_proxy_target(&relay_with_base_url("http://service.localhost/v1")));
+        assert!(!is_loopback_protocol_proxy_target(&relay_with_base_url("https://api.example.com/v1")));
+        assert!(!is_loopback_protocol_proxy_target(&relay_with_base_url("not a url")));
     }
 
     /// #3220：供应商的上游地址要交给按 URL 求系统代理的那条路（Windows PAC），

@@ -59,6 +59,7 @@ var codexPlusProviderEditing = (() => {
     gateway: () => gateway_model_exports,
     gatewaySafety: () => gateway_agent_safety_exports,
     hydrateAggregateRelayProfile: () => hydrateAggregateRelayProfile,
+    isAdExpired: () => isAdExpired,
     isAggregateRelayProfile: () => isAggregateRelayProfile,
     isOfficialLoginMemberProfile: () => isOfficialLoginMemberProfile,
     joinTomlSections: () => joinTomlSections,
@@ -111,6 +112,7 @@ var codexPlusProviderEditing = (() => {
     soonestResetCardExpiry: () => soonestResetCardExpiry,
     splitTomlRootAndTables: () => splitTomlRootAndTables,
     syncLegacyRelayFields: () => syncLegacyRelayFields,
+    syncProviderBalancePool: () => syncProviderBalancePool,
     tomlDottedKeyPath: () => tomlDottedKeyPath,
     tomlInlineComment: () => tomlInlineComment,
     tomlKeyAssignment: () => tomlKeyAssignment,
@@ -119,16 +121,69 @@ var codexPlusProviderEditing = (() => {
     tomlSectionName: () => tomlSectionName,
     tomlString: () => tomlString,
     tomlStringAssignmentValue: () => tomlStringAssignmentValue,
-    tomlStructureMask: () => tomlStructureMask,
+    tomlStructureMask: () => tomlSyntaxLines,
     unified: () => codex_unified_providers_exports,
     updateRelayProfile: () => updateRelayProfile,
     usableResetCardCount: () => usableResetCardCount,
     withGeneratedRelayFiles: () => withGeneratedRelayFiles
   });
 
+  // apps/codex-plus-manager/src/ads-cache.ts
+  function localDay(now) {
+    const pad = (value) => String(value).padStart(2, "0");
+    return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  }
+  function isAdExpired(value, now = /* @__PURE__ */ new Date()) {
+    const expires = typeof value === "string" ? value.trim() : "";
+    if (!expires) return false;
+    if (/^\d{4}-\d{2}-\d{2}$/.test(expires)) return expires < localDay(now);
+    const timestamp = Date.parse(expires);
+    return Number.isFinite(timestamp) && timestamp <= now.getTime();
+  }
+
   // apps/codex-plus-manager/src/compat-toggle-options.ts
   function imageCompressionForProtocol(mode, protocol) {
     return mode === "history" && protocol && protocol !== "responses" ? false : mode ?? false;
+  }
+
+  // apps/codex-plus-manager/src/context-config-text.ts
+  function tomlSyntaxLines(lines) {
+    let multiline = null;
+    let depth = 0;
+    return lines.map((line) => {
+      const structural = multiline === null && depth === 0;
+      let quoted = null;
+      for (let index = 0; index < line.length; index += 1) {
+        const char = line[index];
+        if (multiline !== null) {
+          if (multiline === '"' && char === "\\") {
+            index += 1;
+          } else if (char === multiline) {
+            let end = index;
+            while (line[end] === multiline) end += 1;
+            if (end - index >= 3) multiline = null;
+            index = end - 1;
+          }
+        } else if (quoted !== null) {
+          if (quoted === '"' && char === "\\") index += 1;
+          else if (char === quoted) quoted = null;
+        } else if (char === "#") {
+          break;
+        } else if (char === '"' || char === "'") {
+          if (line[index + 1] === char && line[index + 2] === char) {
+            multiline = char;
+            index += 2;
+          } else {
+            quoted = char;
+          }
+        } else if (char === "[" || char === "{") {
+          depth += 1;
+        } else if (char === "]" || char === "}") {
+          depth = Math.max(0, depth - 1);
+        }
+      }
+      return structural;
+    });
   }
 
   // scripts/provider-editing-i18n-shim.mjs
@@ -191,6 +246,91 @@ var codexPlusProviderEditing = (() => {
     return normalized;
   }
 
+  // apps/codex-plus-manager/src/model-routes.ts
+  var PROTOCOL_PROXY_BASE_URL = "http://127.0.0.1:57321/v1";
+  var independentProxyProfiles = /* @__PURE__ */ new Set();
+  function independentProxyEnabled(profile) {
+    return !!profile.id && independentProxyProfiles.has(profile.id) && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function normalizeRelayModelRoutes(routes) {
+    if (!Array.isArray(routes)) return [];
+    return routes.map((route) => ({
+      model: typeof route?.model === "string" ? route.model : "",
+      targetRelayId: typeof route?.targetRelayId === "string" ? route.targetRelayId : "",
+      targetModel: typeof route?.targetModel === "string" ? route.targetModel : ""
+    }));
+  }
+  function findRelayModelRouteIssue(sources, allProfiles) {
+    for (const source of sources) {
+      if (source.relayMode === "aggregate") continue;
+      const seenModels = /* @__PURE__ */ new Set();
+      for (const route of normalizeRelayModelRoutes(source.modelRoutes)) {
+        const model = route.model.trim();
+        const targetRelayId = route.targetRelayId.trim();
+        if (!model || !targetRelayId) return { kind: "incomplete", model, sourceRelayId: source.id };
+        if (seenModels.has(model)) return { kind: "duplicate", model, sourceRelayId: source.id };
+        seenModels.add(model);
+        if (targetRelayId === source.id) return { kind: "self", model, sourceRelayId: source.id };
+        const target = allProfiles.find((candidate) => candidate.id === targetRelayId);
+        if (!target) return { kind: "missingTarget", model, sourceRelayId: source.id };
+        if (target.relayMode === "aggregate") return { kind: "aggregateTarget", model, sourceRelayId: source.id };
+        if (target.protocol !== "responses") return { kind: "targetProtocol", model, sourceRelayId: source.id };
+        const targetHasApiCredentials = !(target.relayMode === "official" && !target.officialMixApiKey) && Boolean(
+          target.baseUrl.trim() && (target.apiKey.trim() || target.relayMode === "pureApi" && target.noAuth)
+        );
+        if (!targetHasApiCredentials) return { kind: "targetCredentials", model, sourceRelayId: source.id };
+      }
+    }
+    return null;
+  }
+  function webSearchHistoryCompatEnabled(profile) {
+    return profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function localCompactionPromptAtEndEnabled(profile) {
+    return profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripImageGenerationToolEnabled(profile) {
+    return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripResponsesImageDetailEnabled(profile) {
+    return profile.stripResponsesImageDetail === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function stripResponsesOutputEncryptedContentEnabled(profile) {
+    return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function imagePreprocessingEnabled(profile) {
+    if (!profile.modelVlm || profile.relayMode === "aggregate" || profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    try {
+      const modes = JSON.parse(profile.modelVlm);
+      return !!modes && typeof modes === "object" && !Array.isArray(modes) && Object.entries(modes).some(([model, mode]) => model.trim() && (mode === "strip" || mode === "vlm"));
+    } catch {
+      return false;
+    }
+  }
+  function imageCompressEnabled(profile) {
+    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function zstdRequestCompressionEnabled(profile) {
+    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  }
+  function pureApiImageGenerationEnabled(profile) {
+    return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
+  }
+  function requiresLocalForwarding(profile) {
+    return independentProxyEnabled(profile) || webSearchHistoryCompatEnabled(profile) || localCompactionPromptAtEndEnabled(profile) || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imagePreprocessingEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile);
+  }
+  function requestCompatibilityEnabled(profile) {
+    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
+    if (profile.protocol === "responses" && profile.strictResponsesReasoning === true) return true;
+    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return false;
+    try {
+      const map = JSON.parse(profile.modelMetadata);
+      return !!map && typeof map === "object" && !Array.isArray(map) && Object.values(map).some((entry) => entry && typeof entry === "object" && ["omit", "passthrough"].includes(entry.codex_plus_reasoning_parameters));
+    } catch {
+      return false;
+    }
+  }
+
   // apps/codex-plus-manager/src/relay-local-proxy.ts
   function profileHasModelRoutes(routes) {
     return (routes ?? []).some((route) => route.model.trim() !== "" && route.targetRelayId.trim() !== "");
@@ -210,6 +350,7 @@ var codexPlusProviderEditing = (() => {
     if (profile.relayMode === "pureApi" && profile.pureApiImageGeneration === true) reasons.push("纯 API 原生生图");
     if (profile.stripResponsesImageDetail === true) reasons.push("移除图片 detail");
     if (profile.stripResponsesOutputEncryptedContent === true) reasons.push("移除 encrypted_content");
+    if (imagePreprocessingEnabled(profile)) reasons.push("图片处理");
     if (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") reasons.push("大图压缩");
     if (profile.zstdRequestCompression === true) reasons.push("Zstd 请求体压缩");
     if (profile.autoReviewModel?.trim()) reasons.push("自动审批模型");
@@ -274,6 +415,9 @@ var codexPlusProviderEditing = (() => {
   }
 
   // apps/codex-plus-manager/src/model-metadata.ts
+  function modelMetadataKey(rowName) {
+    return parseModelRowName(rowName).key;
+  }
   var MAX_SAFE_INTEGER = BigInt(Number.MAX_SAFE_INTEGER);
   var PERCENT_SCALE = 1000000n;
   var SCALED_PERCENT_DENOMINATOR = 100n * PERCENT_SCALE;
@@ -306,71 +450,68 @@ var codexPlusProviderEditing = (() => {
     return parseModelRowName(rowName).suffixWindow;
   }
 
-  // apps/codex-plus-manager/src/model-routes.ts
-  var PROTOCOL_PROXY_BASE_URL = "http://127.0.0.1:57321/v1";
-  var independentProxyProfiles = /* @__PURE__ */ new Set();
-  function independentProxyEnabled(profile) {
-    return !!profile.id && independentProxyProfiles.has(profile.id) && (profile.relayMode !== "official" || profile.officialMixApiKey);
+  // apps/codex-plus-manager/src/model-windows.ts
+  function modelMapKeyFromRowName(rowName) {
+    return modelSlugFromRowName(rowName.trim());
   }
-  function normalizeRelayModelRoutes(routes) {
-    if (!Array.isArray(routes)) return [];
-    return routes.map((route) => ({
-      model: typeof route?.model === "string" ? route.model : "",
-      targetRelayId: typeof route?.targetRelayId === "string" ? route.targetRelayId : "",
-      targetModel: typeof route?.targetModel === "string" ? route.targetModel : ""
-    }));
-  }
-  function findRelayModelRouteIssue(sources, allProfiles) {
-    for (const source of sources) {
-      if (source.relayMode === "aggregate") continue;
-      const seenModels = /* @__PURE__ */ new Set();
-      for (const route of normalizeRelayModelRoutes(source.modelRoutes)) {
-        const model = route.model.trim();
-        const targetRelayId = route.targetRelayId.trim();
-        if (!model || !targetRelayId) return { kind: "incomplete", model, sourceRelayId: source.id };
-        if (seenModels.has(model)) return { kind: "duplicate", model, sourceRelayId: source.id };
-        seenModels.add(model);
-        if (targetRelayId === source.id) return { kind: "self", model, sourceRelayId: source.id };
-        const target = allProfiles.find((candidate) => candidate.id === targetRelayId);
-        if (!target) return { kind: "missingTarget", model, sourceRelayId: source.id };
-        if (target.relayMode === "aggregate") return { kind: "aggregateTarget", model, sourceRelayId: source.id };
-        if (target.protocol !== "responses") return { kind: "targetProtocol", model, sourceRelayId: source.id };
-        const targetHasApiCredentials = !(target.relayMode === "official" && !target.officialMixApiKey) && Boolean(
-          target.baseUrl.trim() && (target.apiKey.trim() || target.relayMode === "pureApi" && target.noAuth)
-        );
-        if (!targetHasApiCredentials) return { kind: "targetCredentials", model, sourceRelayId: source.id };
-      }
-    }
-    return null;
-  }
-  function stripImageGenerationToolEnabled(profile) {
-    return profile.stripImageGenerationTool === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function stripResponsesImageDetailEnabled(profile) {
-    return profile.stripResponsesImageDetail === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function stripResponsesOutputEncryptedContentEnabled(profile) {
-    return profile.stripResponsesOutputEncryptedContent === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function imageCompressEnabled(profile) {
-    return (profile.imageCompress === true || profile.imageCompress === "history" && profile.protocol === "responses") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function zstdRequestCompressionEnabled(profile) {
-    return profile.zstdRequestCompression === true && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  }
-  function pureApiImageGenerationEnabled(profile) {
-    return profile.pureApiImageGeneration === true && profile.relayMode === "pureApi";
-  }
-  function requestCompatibilityEnabled(profile) {
-    if (profile.relayMode === "official" && !profile.officialMixApiKey) return false;
-    if (profile.protocol === "responses" && profile.strictResponsesReasoning === true) return true;
-    if (!profile.modelMetadata?.includes("codex_plus_reasoning_parameters")) return false;
+  function parseModelVlm(source) {
+    let parsed;
     try {
-      const map = JSON.parse(profile.modelMetadata);
-      return !!map && typeof map === "object" && !Array.isArray(map) && Object.values(map).some((entry) => entry && typeof entry === "object" && ["omit", "passthrough"].includes(entry.codex_plus_reasoning_parameters));
+      parsed = JSON.parse(source || "{}");
     } catch {
-      return false;
+      parsed = null;
     }
+    const record = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : null;
+    const rules = new Map(Object.entries(record ?? {}));
+    const exact = /* @__PURE__ */ new Map();
+    const fallback = /* @__PURE__ */ new Map();
+    for (const model of [...rules.keys()].sort()) {
+      const mode = rules.get(model);
+      if (mode !== "strip" && mode !== "vlm" && mode !== "send-as-is") continue;
+      const key = modelMetadataKey(model);
+      if (!key) continue;
+      exact.set(model, mode);
+      if (!fallback.has(key)) fallback.set(key, mode);
+    }
+    const lookup = (model) => {
+      const { canonicalSlug, key } = parseModelRowName(model);
+      return exact.get(model.trim()) ?? exact.get(canonicalSlug) ?? fallback.get(key) ?? "send-as-is";
+    };
+    return { rules, lookup, original: record && source ? source : "{}" };
+  }
+  function serializeModelVlm(rows, previous) {
+    const { rules, lookup, original } = parseModelVlm(previous?.modelVlm);
+    const previousSlugs = new Set((previous?.modelList || "").split("\n").map(modelMapKeyFromRowName).filter(Boolean));
+    const previousCounts = /* @__PURE__ */ new Map();
+    for (const slug of previousSlugs) {
+      const key = slug.toLowerCase();
+      previousCounts.set(key, (previousCounts.get(key) ?? 0) + 1);
+    }
+    const current = /* @__PURE__ */ new Map();
+    const changed = /* @__PURE__ */ new Set();
+    for (const row of rows) {
+      const { canonicalSlug, key } = parseModelRowName(row.model);
+      if (!key) continue;
+      const before = lookup(row.model);
+      const mode = row.imageHandling || before;
+      if (mode !== before) changed.add(key);
+      const variants = current.get(key) ?? /* @__PURE__ */ new Map();
+      variants.set(canonicalSlug, mode);
+      current.set(key, variants);
+    }
+    for (const [key, count] of previousCounts) {
+      if ((current.get(key)?.size ?? 0) < count) changed.add(key);
+    }
+    if (!changed.size) return original;
+    for (const model of rules.keys()) {
+      if (changed.has(modelMetadataKey(model))) rules.delete(model);
+    }
+    for (const key of changed) {
+      const variants = current.get(key);
+      if (!variants || ![...variants.values()].some((mode) => mode !== "send-as-is")) continue;
+      for (const [slug, mode] of variants) rules.set(slug, mode);
+    }
+    return JSON.stringify(Object.fromEntries(rules));
   }
 
   // apps/codex-plus-manager/src/provider-api-keys.ts
@@ -504,9 +645,7 @@ var codexPlusProviderEditing = (() => {
     };
   }
   function buildRelayConfigToml(profile, options) {
-    const searchHistoryCompat = profile.webSearchHistoryCompat === true && profile.protocol === "responses" && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const localCompaction = profile.localCompactionPromptAtEnd === true && (profile.protocol === "responses" || profile.protocol === "chatCompletions") && profile.relayMode !== "aggregate" && (profile.relayMode !== "official" || profile.officialMixApiKey);
-    const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
+    const baseUrl = profile.protocol !== "responses" || requiresLocalForwarding(profile) ? PROTOCOL_PROXY_BASE_URL : profile.baseUrl.trim();
     const apiKey = profile.apiKey.trim();
     const sessionProvider = normalizeRelaySessionProvider(profile.sessionProvider);
     const rootLines = [
@@ -636,10 +775,8 @@ var codexPlusProviderEditing = (() => {
     if ("upstreamBaseUrl" in patch) {
       next.baseUrl = patch.upstreamBaseUrl || "";
     }
-    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
-      const searchHistoryCompat = next.webSearchHistoryCompat === true && next.protocol === "responses" && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const localCompaction = next.localCompactionPromptAtEnd === true && (next.protocol === "responses" || next.protocol === "chatCompletions") && next.relayMode !== "aggregate" && (next.relayMode !== "official" || next.officialMixApiKey);
-      const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next) ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
+    if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch || "modelVlm" in patch) {
+      const baseUrlForConfig = next.protocol !== "responses" || requiresLocalForwarding(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 ? PROTOCOL_PROXY_BASE_URL : next.upstreamBaseUrl || next.baseUrl;
       next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
         requiresOpenAiAuth: next.relayMode !== "pureApi"
       });
@@ -667,7 +804,7 @@ var codexPlusProviderEditing = (() => {
   }
   function codexModelFromConfig(contents) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const trimmed = line.trim();
@@ -694,7 +831,7 @@ var codexPlusProviderEditing = (() => {
     const targetSection = codexProviderSectionName(provider || "custom");
     const fallbackSection = provider === "openai" && rootTomlStringValue(contents, "openai_base_url") === PROTOCOL_PROXY_BASE_URL ? codexProviderSectionName("custom") : "";
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let currentSection = "";
     let rootValue = "";
     let fallbackValue = "";
@@ -725,7 +862,7 @@ var codexPlusProviderEditing = (() => {
     const topLevel = splitTomlRootAndTables(contents).root;
     const pattern = new RegExp(`^\\s*${key}\\s*=\\s*(\\d+)\\s*(?:#.*)?$`);
     const lines = topLevel.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const match = pattern.exec(line);
@@ -736,43 +873,13 @@ var codexPlusProviderEditing = (() => {
   function rootTomlStringValue(contents, key) {
     const topLevel = splitTomlRootAndTables(contents).root;
     const lines = topLevel.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     for (const [index, line] of lines.entries()) {
       if (!structural[index]) continue;
       const value = tomlStringAssignmentValue(line, key);
       if (value !== null) return value;
     }
     return "";
-  }
-  function tomlStructureMask(lines) {
-    let multiline = null;
-    return lines.map((line) => {
-      const structural = multiline === null;
-      for (let index = 0; index < line.length; index += 1) {
-        if (multiline !== null) {
-          if (multiline === '"' && line[index] === "\\") {
-            index += 1;
-          } else if (line[index] === multiline) {
-            let end = index;
-            while (line[end] === multiline) end += 1;
-            if (end - index >= 3) multiline = null;
-            index = end - 1;
-          }
-        } else if (line[index] === "#") {
-          break;
-        } else if (line[index] === '"' || line[index] === "'") {
-          if (line[index + 1] === line[index] && line[index + 2] === line[index]) {
-            multiline = line[index];
-            index += 2;
-          } else {
-            const quoted = tomlQuotedValue(line, index);
-            if (!quoted) break;
-            index = quoted.end - 1;
-          }
-        }
-      }
-      return structural;
-    });
   }
   function tomlSectionName(line) {
     const text = line.trim();
@@ -916,7 +1023,7 @@ var codexPlusProviderEditing = (() => {
   }
   function setRootTomlLine(contents, key, lineText) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     const firstTable = lines.findIndex((line, index) => structural[index] && tomlSectionName(line) !== null);
     const rootEnd = firstTable >= 0 ? firstTable : lines.length;
     for (let index = 0; index < rootEnd; index += 1) {
@@ -936,7 +1043,7 @@ var codexPlusProviderEditing = (() => {
     const provider = rootTomlStringValue(contents, "model_provider");
     const targetSection = provider ? codexProviderSectionName(provider) : "";
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let currentSection = "";
     let sawProviderSection = false;
     let rootRequiresAuth = false;
@@ -999,7 +1106,7 @@ var codexPlusProviderEditing = (() => {
   }
   function setTomlSectionRawKey(contents, sectionName, key, value) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let sectionStart = -1;
     let sectionEnd = lines.length;
     for (let index = 0; index < lines.length; index += 1) {
@@ -1033,7 +1140,7 @@ ${key} = ${value}`]);
   }
   function removeTomlSectionKey(contents, sectionName, key) {
     const lines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     let sectionStart = -1;
     let sectionEnd = lines.length;
     for (let index = 0; index < lines.length; index += 1) {
@@ -1206,7 +1313,16 @@ ${key} = ${value}`]);
       ...settings,
       relayProfiles: settings.relayProfiles.map((profile) => {
         if (profile.id !== id) return profile;
-        return deriveRelayProfileFromFiles({ ...profile, ...patch });
+        const next = { ...profile, ...patch };
+        if (profile.modelVlm && next.modelVlm === profile.modelVlm && next.modelList !== profile.modelList) {
+          const rows = (next.modelList || "").split("\n").map((model) => ({ model }));
+          const modelVlm = serializeModelVlm(rows, profile);
+          if (imagePreprocessingEnabled(next) !== imagePreprocessingEnabled({ ...next, modelVlm })) {
+            return applyRelayProfilePatchToFiles(next, { modelVlm });
+          }
+          next.modelVlm = modelVlm;
+        }
+        return deriveRelayProfileFromFiles(next);
       })
     });
   }
@@ -1241,6 +1357,9 @@ ${key} = ${value}`]);
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      vlmProviderId: "",
+      vlmProtocol: "",
+      vlmImageEncoding: "",
       imageCompress: false,
       zstdRequestCompression: false,
       compactionModel: "",
@@ -1288,6 +1407,9 @@ ${key} = ${value}`]);
         vlmApiKey: "",
         vlmModel: "",
         vlmBaseUrl: "",
+        vlmProviderId: "",
+        vlmProtocol: "",
+        vlmImageEncoding: "",
         imageCompress: false,
         zstdRequestCompression: false,
         compactionModel: "",
@@ -1575,7 +1697,7 @@ ${key} = ${value}`]);
     const lines = [];
     let inRoot = true;
     const sourceLines = contents.split(/\r?\n/);
-    const structural = tomlStructureMask(sourceLines);
+    const structural = tomlSyntaxLines(sourceLines);
     for (const [index, line] of sourceLines.entries()) {
       if (structural[index] && tomlSectionName(line) !== null) inRoot = false;
       const assignment = tomlKeyAssignment(line);
@@ -1591,7 +1713,7 @@ ${key} = ${value}`]);
   }
   function splitTomlRootAndTables(section) {
     const lines = section.trim().split(/\r?\n/);
-    const structural = tomlStructureMask(lines);
+    const structural = tomlSyntaxLines(lines);
     const firstTable = lines.findIndex((line, index) => structural[index] && tomlSectionName(line) !== null);
     if (firstTable < 0) return { root: lines.join("\n"), tables: "" };
     return {
@@ -1654,9 +1776,9 @@ ${key} = ${value}`]);
     }
     return "";
   }
-  function normalizeAnthropicMaxTokens(value) {
+  function normalizeAnthropicMaxTokens(value, protocol = "anthropicMessages") {
     if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
-    return Math.min(2e5, Math.round(value));
+    return Math.min(protocol === "anthropicMessages" ? 2e5 : 2e6, Math.round(value));
   }
   function hydrateAggregateRelayProfile(profile, aggregate) {
     if (!aggregate) return profile;
@@ -1767,7 +1889,7 @@ ${key} = ${value}`]);
       disableToolSearch: profile.disableToolSearch === true,
       pureApiImageGeneration: profile.pureApiImageGeneration === true,
       anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
-      anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens),
+      anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens, profile.protocol),
       anthropicPromptCache: profile.anthropicPromptCache !== false,
       anthropicImpersonateClaudeCode: profile.anthropicImpersonateClaudeCode === true,
       anthropicThinkingMode: normalizeAnthropicThinkingMode(profile.anthropicThinkingMode)
@@ -1793,6 +1915,7 @@ ${key} = ${value}`]);
     MIN_GATEWAY_PORT: () => MIN_GATEWAY_PORT,
     QUEUE_REASON_PREFIX: () => QUEUE_REASON_PREFIX,
     RECENT_USE_MS: () => RECENT_USE_MS,
+    SESSION_AGENTS: () => SESSION_AGENTS,
     activeAutoGroup: () => activeAutoGroup,
     agentModels: () => agentModels,
     agentName: () => agentName,
@@ -1818,8 +1941,10 @@ ${key} = ${value}`]);
     disabledGroup: () => disabledGroup,
     dispatchStatus: () => dispatchStatus,
     draftFromBinding: () => draftFromBinding,
+    dynamicGroupTargets: () => dynamicGroupTargets,
     failureLabel: () => failureLabel,
     filterSessions: () => filterSessions,
+    findKeyHealth: () => findKeyHealth,
     foreignCompactionDropped: () => foreignCompactionDropped,
     formatElapsed: () => formatElapsed,
     formatMoney: () => formatMoney,
@@ -1858,6 +1983,8 @@ ${key} = ${value}`]);
     modelDispatch: () => modelDispatch,
     modelDisplay: () => modelDisplay,
     modelRoutable: () => modelRoutable,
+    nativeModelOptions: () => nativeModelOptions,
+    nativeModelTarget: () => nativeModelTarget,
     niceCeiling: () => niceCeiling,
     orderGatewayAgents: () => orderGatewayAgents,
     orderGroupMembers: () => orderGroupMembers,
@@ -1883,8 +2010,10 @@ ${key} = ${value}`]);
     providerDisplayName: () => providerDisplayName,
     providerDraftFromEntry: () => providerDraftFromEntry,
     providerDraftFromPreset: () => providerDraftFromPreset,
+    providerEditArgs: () => providerEditArgs,
     providerEnabled: () => providerEnabled,
     providerInput: () => providerInput,
+    providerRelayOptions: () => providerRelayOptions,
     proxyAddressError: () => proxyAddressError,
     qualifiedProvider: () => qualifiedProvider,
     queueWaitMs: () => queueWaitMs,
@@ -1913,6 +2042,7 @@ ${key} = ${value}`]);
     toggleFavoriteModel: () => toggleFavoriteModel,
     unlistedModels: () => unlistedModels,
     usageDayStats: () => usageDayStats,
+    usageProviderLabel: () => usageProviderLabel,
     usageRangeBounds: () => usageRangeBounds,
     validateDraft: () => validateDraft,
     validateProviderDraft: () => validateProviderDraft,
@@ -2158,21 +2288,21 @@ ${key} = ${value}`]);
     for (const row of normalizeRelayHeaders(rows)) {
       const name = row.key;
       if (!name) {
-        return "自定义请求头存在空的名称";
+        return t("自定义请求头存在空的名称");
       }
       if (!isToken(name)) {
-        return `自定义请求头「${name}」不是合法的 HTTP 头名称`;
+        return tf("自定义请求头「{0}」不是合法的 HTTP 头名称", [name]);
       }
       const lowered = name.toLowerCase();
       if (FORBIDDEN_RELAY_HEADERS.includes(lowered)) {
-        return `自定义请求头「${name}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）`;
+        return tf("自定义请求头「{0}」由协议层掌控，不允许覆盖（Host、Content-Length 等传输头）", [name]);
       }
       if (seen.has(lowered)) {
-        return `自定义请求头「${name}」重复配置`;
+        return tf("自定义请求头「{0}」重复配置", [name]);
       }
       seen.add(lowered);
       if (/[\r\n]/.test(row.value)) {
-        return `自定义请求头「${name}」的值不能包含换行`;
+        return tf("自定义请求头「{0}」的值不能包含换行", [name]);
       }
     }
     return null;
@@ -2190,7 +2320,7 @@ ${key} = ${value}`]);
   }
   function providerHeadersValidationMessage(rows) {
     const renamed = rows.find((row) => row.masked && row.savedKey && row.value.trim() === "" && row.key.trim() && !keepsSaved(row));
-    if (renamed) return `改了请求头「${renamed.key.trim()}」的名称，请重新填写它的值`;
+    if (renamed) return tf("改了请求头「{0}」的名称，请重新填写它的值", [renamed.key.trim()]);
     return relayHeadersValidationMessage(rows);
   }
 
@@ -2229,12 +2359,12 @@ ${key} = ${value}`]);
     const found = list.find((key) => key.id === keyId) ?? (keyId === "primary" && list.length === 1 ? list[0] : void 0);
     return found ? found.name?.trim() || found.masked : keyId;
   }
-  function groupShareConflict(views, owner, id, name, targets) {
+  function groupShareConflict(views, owner, id, name, targets2) {
     for (const view of views) {
-      if (view.agent !== owner && !targets.includes(view.agent)) continue;
+      if (view.agent !== owner && !targets2.includes(view.agent)) continue;
       for (const group of view.groups) {
         if (id && group.id === id && (view.agent === owner || view.sharedFrom?.[id] === owner)) continue;
-        if (view.agent === owner && !targets.length && !group.sharedWith?.length) continue;
+        if (view.agent === owner && !targets2.length && !group.sharedWith?.length) continue;
         if (id && group.id.toLowerCase() === id.toLowerCase() || group.name.trim().toLowerCase() === name.trim().toLowerCase()) {
           return { agent: view.name, group };
         }
@@ -2293,6 +2423,12 @@ ${count + 1}`;
     const normalize = (value) => value.toLowerCase().replace(/[\s._-]+/g, "");
     const query = normalize(text);
     return !query || normalize(agent.agent).includes(query) || normalize(agent.name).includes(query);
+  }
+  function findKeyHealth(healthKeys, relayId, keyId, totalKeys) {
+    if (!healthKeys?.length) return void 0;
+    return healthKeys.find(
+      (item) => item.relayId === relayId && (item.keyId === keyId || totalKeys === 1 && item.keyId === "primary")
+    );
   }
   function codexWebsocketPresentation(gatewayEnabled, status, relayProfilesEnabled) {
     const state = !gatewayEnabled ? "off" : status ? status.effectiveState : "legacyEnabled";
@@ -2566,15 +2702,32 @@ ${count + 1}`;
     const owner = groupOwner(agent);
     return payload?.agentGroups?.find((view) => view.agent === owner)?.groups ?? payload?.groups ?? [];
   }
+  function dynamicGroupTargets(payload, scope) {
+    const views = payload?.agentGroups ?? [];
+    const agents = scope.length ? [...new Set(scope.map(groupOwner))] : views.map((view) => view.agent);
+    const targets2 = /* @__PURE__ */ new Map();
+    for (const agent of agents.length ? agents : [""]) {
+      const owner = views.find((view) => view.agent === agent)?.name ?? agent;
+      for (const group of groupsForAgent(payload, agent)) {
+        if (group.disabled) continue;
+        const value = groupModelId(group.id);
+        const names = targets2.get(value) ?? [];
+        names.push(agents.length > 1 ? `${owner} · ${group.name}` : group.name);
+        targets2.set(value, names);
+      }
+    }
+    return [...targets2].map(([value, names]) => ({ value, label: `${names.join(" / ")} (${value})` }));
+  }
   var agentPayloads = /* @__PURE__ */ new WeakMap();
   function payloadForAgent(payload, agent) {
     if (!payload) return payload;
     const groups = groupsForAgent(payload, agent);
-    if (groups === payload.groups) return payload;
+    const nativeModelDefaults = agent === "codex" ? payload.gateway.bindings.codex?.nativeModelDefaults : void 0;
+    if (groups === payload.groups && nativeModelDefaults === payload.nativeModelDefaults) return payload;
     let cache2 = agentPayloads.get(payload);
     if (!cache2) agentPayloads.set(payload, cache2 = /* @__PURE__ */ new Map());
     let scoped = cache2.get(agent);
-    if (!scoped) cache2.set(agent, scoped = { ...payload, groups });
+    if (!scoped) cache2.set(agent, scoped = { ...payload, groups, nativeModelDefaults });
     return scoped;
   }
   function allGroups(payload) {
@@ -2591,7 +2744,7 @@ ${count + 1}`;
     const scoped = payloadForAgent(payload, agent);
     if (!scoped) return scoped;
     const exclude = scoped.gateway.bindings[groupOwner(agent)]?.poolExclude ?? [];
-    return { ...scoped, pool: agentPoolProviders(scoped, exclude) };
+    return { ...scoped, nativeModelDefaults: void 0, pool: agentPoolProviders(scoped, exclude) };
   }
   function groupModelId(id) {
     return `${GROUP_MODEL_PREFIX}${id}`;
@@ -2610,6 +2763,45 @@ ${count + 1}`;
   }
   function agentPoolProviders(payload, exclude = []) {
     return (payload?.pool ?? []).filter((entry) => providerEnabled(entry) && !exclude.includes(entry.id));
+  }
+  function nativeTargets(entry, model) {
+    const credentials = entry.credentials ?? [];
+    const usable = credentials.filter(({ settings }) => !settings.disabled && (!settings.models?.length || settings.models.some((name2) => name2.trim().toLowerCase() === model.toLowerCase())));
+    const name = maskAccountName(entry.name || entry.id);
+    if (entry.account || entry.official || credentials.some((credential) => credential.kind === "account")) {
+      return usable.filter((credential) => credential.kind === "account").map((credential) => ({
+        providerId: entry.id,
+        credentialId: credential.id,
+        label: maskAccountName(credential.label || name)
+      }));
+    }
+    return credentials.length && !usable.length ? [] : [{ providerId: entry.id, label: name }];
+  }
+  function nativeModelOptions(entries, exclude) {
+    const options = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      if (!providerEnabled(entry) || exclude.includes(entry.id)) continue;
+      const skip = new Set([...entry.nonNativeModels ?? [], ...entry.imageModels ?? []].map((model) => model.toLowerCase()));
+      for (const model of entry.models) {
+        const key = model.toLowerCase();
+        if (skip.has(key)) continue;
+        skip.add(key);
+        const targets2 = nativeTargets(entry, model);
+        if (!targets2.length) continue;
+        const existing = options.get(key);
+        if (existing) existing.targets.push(...targets2);
+        else options.set(key, { model, targets: targets2 });
+      }
+    }
+    return options;
+  }
+  function nativeModelTarget(payload, choice, exclude) {
+    const model = choice.upstreamModel;
+    const provider = servingProviders(payload, model, exclude).find((entry) => entry.id === choice.providerId);
+    if (choice.providerRemoved || !provider || (provider.source ?? "") !== choice.providerSource) return;
+    const codex = payload.agents.find((agent) => agent.agent === "codex");
+    if (codex && !codex.models.some((slug) => slug.toLowerCase() === model.toLowerCase())) return;
+    return nativeTargets(provider, model).find((target) => target.credentialId === choice.credentialId);
   }
   function agentModels(payload, exclude = []) {
     const models = [];
@@ -2640,6 +2832,8 @@ ${count + 1}`;
   function modelRoutable(payload, model, exclude = []) {
     if (disabledGroup(payload, model)) return false;
     const lower = model.trim().toLowerCase();
+    const native = payload?.nativeModelDefaults?.[lower];
+    if (payload && native) return Boolean(nativeModelTarget(payload, native, exclude));
     return agentModels(payload, exclude).some((known) => known.toLowerCase() === lower) || qualifiedProvider(payload, model.trim(), exclude) !== null;
   }
   function memoryTargetFromPicker(item, previous) {
@@ -2688,6 +2882,8 @@ ${count + 1}`;
   }
   function failureLabel(value) {
     switch (value) {
+      case "manually_disabled":
+        return "临时停用";
       case "rate_limited":
         return "被限流";
       case "quota_exhausted":
@@ -2715,7 +2911,7 @@ ${count + 1}`;
     return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
   }
   var GATEWAY_CLAUDE_PROVIDER_ID = "codex-plus-gateway";
-  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex" };
+  var GATEWAY_AGENT_NAMES = { claude: "Claude Code", grok: "Grok", codex: "Codex", opencode: "OpenCode" };
   var BUILTIN_GATEWAY_AGENTS = ["codex", "claude", "grok"];
   var agentDisplayOrder = /* @__PURE__ */ new Map();
   function rememberGatewayAgentOrder(ids) {
@@ -2752,9 +2948,10 @@ ${count + 1}`;
       const providerHit = matches(query, entry.name, entry.id);
       const items = entry.models.filter((model) => providerHit || matches(query, model, `${entry.id}/${model}`)).flatMap((model) => {
         const groupDisabled = Boolean(disabledGroup(payload, model));
+        const native = payload.nativeModelDefaults?.[model.toLowerCase()];
         const multi = servingProviders(payload, model, exclude).length > 1;
-        if (multi && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
-        const value = multi || groupDisabled ? `${entry.id}/${model}` : model;
+        if (multi && !native && !groupDisabled && !shared.some((known) => known.toLowerCase() === model.toLowerCase())) shared.push(model);
+        const value = native || multi || groupDisabled ? `${entry.id}/${model}` : model;
         if (unlisted.has(value.toLowerCase())) return [];
         return [{
           model: value,
@@ -2767,6 +2964,13 @@ ${count + 1}`;
       });
       if (items.length) sections.push({ key: `provider:${entry.id}`, title: maskAccountName(entry.name), avatar: avatar(entry.name), items });
     }
+    const nativeItems = Object.values(payload.nativeModelDefaults ?? {}).flatMap((choice) => {
+      const target = nativeModelTarget(payload, choice, exclude);
+      const model = choice.upstreamModel;
+      if (!target || !matches(query, model, target.label, target.providerId)) return [];
+      return [{ model, label: prettyModelName(model), sub: target.label, avatar: avatar(target.label) }];
+    });
+    if (nativeItems.length) sections.push({ key: "native", title: "原生模型 ID", avatar: "", items: nativeItems });
     const autoItems = shared.filter((model) => activeAutoGroup(payload, model)).map((model) => ({
       model,
       label: prettyModelName(model),
@@ -2813,6 +3017,16 @@ ${count + 1}`;
   function modelDisplay(payload, model, exclude = [], selection) {
     const title = model.trim() || agentModels(payload, exclude)[0] || "";
     const selectedModel = modelSlugFromRowName(title);
+    const native = payload?.nativeModelDefaults?.[selectedModel.toLowerCase()];
+    if (payload && native) {
+      const target = nativeModelTarget(payload, native, exclude);
+      return {
+        title: prettyModelName(native.upstreamModel),
+        sub: target?.label ?? native.providerId,
+        group: false,
+        ...!target ? { issue: "unavailable" } : {}
+      };
+    }
     if (selection && selectedModel.toLowerCase() === `${selection.providerId}/${modelSlugFromRowName(selection.upstreamModel)}`.toLowerCase()) {
       const provider = payload?.pool.find((entry2) => entry2.id === selection.providerId);
       const unavailable = selection.providerRemoved || !provider || !providerEnabled(provider) || exclude.includes(provider.id) || (provider.source ?? "") !== selection.providerSource;
@@ -3005,12 +3219,12 @@ ${count + 1}`;
   function subscriptionBlockReason(entry, nowMs = Date.now()) {
     if (entry.account !== "chatgpt" || !entry.subscriptionPolicy) return null;
     const policy = normalizeSubscriptionPolicy(entry.subscriptionPolicy);
-    if (policy.defaultUsedPercentLimit === 0) return "订阅额度已用上限设为 0%，已停止新请求";
+    if (policy.defaultUsedPercentLimit === 0) return t("订阅额度已用上限设为 0%，已停止新请求");
     const unknown = (text) => policy.unknownUsage === "allow" ? null : text;
     const quota = entry.quota;
-    if (!quota) return entry.subscriptionBlockReason || unknown("官方额度未知，请刷新额度");
+    if (!quota) return entry.subscriptionBlockReason || unknown(t("官方额度未知，请刷新额度"));
     const fresh = quota.updatedAtMs <= nowMs && nowMs - quota.updatedAtMs <= policy.maxAgeSeconds * 1e3;
-    if (fresh && (quota.officialAllowed === false || quota.officialLimitReached === true && quota.officialAllowed !== true)) return "官方订阅额度受限，请等待重置或刷新额度";
+    if (fresh && (quota.officialAllowed === false || quota.officialLimitReached === true && quota.officialAllowed !== true)) return t("官方订阅额度受限，请等待重置或刷新额度");
     let uncertain = !fresh || !quota.windowsComplete && Object.keys(policy.windowUsedPercentLimits).some((key) => !quota.windows.some((window) => String(window.windowMinutes) === key)) || !quota.windows.length && !(quota.windowsComplete && quota.officialAllowed === true);
     for (const window of quota.windows) {
       if (!quotaWindowFresh(quota, window, nowMs, policy.maxAgeSeconds)) {
@@ -3019,11 +3233,11 @@ ${count + 1}`;
       }
       const cap = policy.windowUsedPercentLimits[String(window.windowMinutes)] ?? policy.defaultUsedPercentLimit ?? 100;
       if (window.usedPercent >= cap) {
-        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : `${window.windowMinutes ?? ""} 分钟`;
-        return `${label} 已用 ${window.usedPercent}%，达到 ${cap}% 上限`;
+        const label = window.windowMinutes === 300 ? "5h" : window.windowMinutes === 10080 ? "7d" : tf("{0} 分钟", [window.windowMinutes ?? ""]);
+        return tf("{0} 已用 {1}%，达到 {2}% 上限", [label, window.usedPercent, cap]);
       }
     }
-    return entry.subscriptionBlockReason || (uncertain ? unknown("官方额度待刷新，请先刷新额度") : null);
+    return entry.subscriptionBlockReason || (uncertain ? unknown(t("官方额度待刷新，请先刷新额度")) : null);
   }
   function memberLabel(payload, model) {
     if (isPattern(model)) return model;
@@ -3048,7 +3262,10 @@ ${count + 1}`;
     const unhealthy = (payload?.health.keys ?? []).filter((key) => key.relayId === relayId && key.state !== "ok");
     if (unhealthy.length >= keyCount && unhealthy.length > 0) {
       const cooling = unhealthy.filter((key) => key.state === "cooling");
-      if (!cooling.length) return { state: "cooling", text: "Key 都已停用", args: [] };
+      if (!cooling.length) {
+        const allManual = unhealthy.every((key) => key.manuallyDisabled);
+        return { state: "cooling", text: allManual ? "Key 已全部临时停用" : "Key 都已停用", args: [] };
+      }
       const waits = cooling.map((key) => key.remainingMs ?? 0).filter((ms) => ms > 0);
       const left = waits.length ? formatRemaining(Math.min(...waits)) : "";
       const quota = cooling.some((key) => key.lastFailure === "quota_exhausted");
@@ -3072,10 +3289,24 @@ ${count + 1}`;
     const answered = activity.filter((agent) => agent.last?.result === "answered" && agent.last.steps.at(-1)?.relayId === relayId && nowMs - agent.last.finishedAtMs < RECENT_USE_MS).sort((left, right) => (right.last?.finishedAtMs ?? 0) - (left.last?.finishedAtMs ?? 0))[0];
     if (answered) return { state: "answered", text: "{0} 刚用过", args: [agentName(answered.agent)] };
     if (unhealthy.length) {
-      const disabled = unhealthy.filter((key) => key.state === "disabled").length;
+      const disabledKeys = unhealthy.filter((key) => key.state === "disabled");
+      const disabled = disabledKeys.length;
       const cooling = unhealthy.length - disabled;
-      if (disabled && !cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用", args: [keyCount, disabled] };
-      if (disabled && cooling) return { state: "idle", text: "{0} 个 Key · {1} 个已停用 · {2} 个冷却中", args: [keyCount, disabled, cooling] };
+      const allManualDisabled = disabled > 0 && disabledKeys.every((key) => key.manuallyDisabled);
+      if (disabled && !cooling) {
+        return {
+          state: "idle",
+          text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用" : "{0} 个 Key · {1} 个已停用",
+          args: [keyCount, disabled]
+        };
+      }
+      if (disabled && cooling) {
+        return {
+          state: "idle",
+          text: allManualDisabled ? "{0} 个 Key · {1} 个临时停用 · {2} 个冷却中" : "{0} 个 Key · {1} 个已停用 · {2} 个冷却中",
+          args: [keyCount, disabled, cooling]
+        };
+      }
       return { state: "idle", text: "{0} 个 Key · {1} 个冷却中", args: [keyCount, unhealthy.length] };
     }
     return { state: "idle", text: "{0} 个 Key", args: [Math.max(keyCount, 1)] };
@@ -3275,17 +3506,19 @@ ${count + 1}`;
     };
   }
   function providerDraftFromEntry(entry) {
+    const { currency, input, cachedInput, output, ...fastPrice } = entry.price ?? {};
     return {
       name: entry.name,
       baseUrl: entry.baseUrl,
       keys: "",
       protocol: entry.protocol,
-      model: entry.models[0] ?? "",
+      model: entry.defaultModel || entry.models[0] || "",
       modelList: entry.models.join("\n"),
-      priceCurrency: entry.price?.currency || "CNY",
-      priceInput: entry.price ? String(entry.price.input) : "",
-      priceCached: entry.price ? String(entry.price.cachedInput) : "",
-      priceOutput: entry.price ? String(entry.price.output) : "",
+      priceCurrency: currency || "CNY",
+      priceInput: String(input ?? ""),
+      priceCached: String(cachedInput ?? ""),
+      priceOutput: String(output ?? ""),
+      fastPrice,
       proxy: entry.proxy ?? "",
       stripImageGenerationTool: entry.stripImageGenerationTool === true,
       subscriptionPolicy: entry.subscriptionPolicy == null ? entry.subscriptionPolicy : normalizeSubscriptionPolicy(entry.subscriptionPolicy),
@@ -3313,8 +3546,27 @@ ${count + 1}`;
       price: priceFromDraft(draft),
       modelPrices: draft.modelPrices ?? null,
       proxy: draft.proxy.trim(),
-      stripImageGenerationTool: draft.stripImageGenerationTool === true,
       ...draft.subscriptionPolicy !== void 0 ? { subscriptionPolicy: draft.subscriptionPolicy } : {},
+      ...providerRelayOptions(draft),
+      ...draft.maxOutputTokens !== void 0 ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 } : {},
+      ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
+    };
+  }
+  function providerEditArgs(id, draft, original) {
+    const input = providerInput(draft);
+    if (!original) return { id, input };
+    const before = providerInput(original);
+    const { name, baseUrl, protocol, modelList, model, price } = before;
+    const baseline = { name, baseUrl, protocol, modelList, model, price };
+    const changed = Object.entries(input).filter(([key, value]) => {
+      if (key in baseline || key === "customHeaders" && input.baseUrl !== baseUrl) return true;
+      return JSON.stringify(value) !== JSON.stringify(before[key]);
+    });
+    return { id, input: Object.fromEntries(changed), original: baseline };
+  }
+  function providerRelayOptions(draft) {
+    return {
+      stripImageGenerationTool: draft.stripImageGenerationTool === true,
       stripResponsesImageDetail: draft.stripResponsesImageDetail === true,
       stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent === true,
       imageCompress: imageCompressionForProtocol(draft.imageCompress, draft.protocol),
@@ -3322,9 +3574,7 @@ ${count + 1}`;
       disableToolSearch: draft.disableToolSearch === true,
       localCompactionPromptAtEnd: draft.localCompactionPromptAtEnd === true,
       multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
-      compactionModel: draft.compactionModel?.trim() ?? "",
-      ...draft.maxOutputTokens !== void 0 ? { maxOutputTokens: parsedMaxOutput && Number.isFinite(parsedMaxOutput) ? parsedMaxOutput : 0 } : {},
-      ...draft.customHeaders !== void 0 ? { customHeaders: providerHeaderInputs(draft.customHeaders) } : {}
+      compactionModel: draft.compactionModel?.trim() ?? ""
     };
   }
   function priceNumber(text) {
@@ -3333,7 +3583,8 @@ ${count + 1}`;
   }
   function priceFromDraft(draft) {
     const price = { currency: draft.priceCurrency || "CNY", input: priceNumber(draft.priceInput), cachedInput: priceNumber(draft.priceCached), output: priceNumber(draft.priceOutput) };
-    return price.input || price.cachedInput || price.output ? price : null;
+    if (!price.input && !price.cachedInput && !price.output) return null;
+    return { ...price, ...draft.fastPrice };
   }
   var DIRECT_PROXY = "direct";
   function isDirectProxy(proxy) {
@@ -3342,7 +3593,13 @@ ${count + 1}`;
   function proxyAddressError(proxy) {
     const value = proxy.trim();
     if (!value || isDirectProxy(value)) return null;
-    return /^(https?|socks5h?):\/\/\S+$/i.test(value) ? null : "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+    const error = "代理地址要写成 http://主机:端口（也支持 https:// 与 socks5://）";
+    if (!/^(https?|socks5h?):\/\/\S+$/i.test(value)) return error;
+    try {
+      return new URL(value).hostname ? null : error;
+    } catch {
+      return error;
+    }
   }
   function validateProviderDraft(draft, editing = false) {
     if (!draft.name.trim()) return "请填写名称";
@@ -3354,6 +3611,9 @@ ${count + 1}`;
     }
     return proxyAddressError(draft.proxy) ?? providerHeadersValidationMessage(draft.customHeaders ?? []);
   }
+  function usageProviderLabel(key, label) {
+    return maskAccountName(label?.trim() || key.split("~identity:", 1)[0]);
+  }
   function usageRangeBounds(range, now = /* @__PURE__ */ new Date()) {
     const days = { today: 1, yesterday: 2, "7d": 7, "30d": 30, all: 0 }[range];
     const midnight = (offset) => new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset).getTime();
@@ -3361,7 +3621,7 @@ ${count + 1}`;
   }
   function relayFilterFromFocus(focus) {
     if (focus.relayUnknown) return { id: "", label: focus.relayLabel || "", unknown: true };
-    return focus.relayId ? { id: focus.relayId, label: focus.relayLabel || focus.relayId } : null;
+    return focus.relayId ? { id: focus.relayId, label: usageProviderLabel(focus.relayId, focus.relayLabel) } : null;
   }
   function relayFilterArgs(filter) {
     return filter?.unknown ? { relayId: null, relayUnknown: true } : { relayId: filter?.id || null, relayUnknown: false };
@@ -3432,6 +3692,7 @@ ${count + 1}`;
     if (english) return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][month - 1]} ${day}`;
     return `${month}月${day}日`;
   }
+  var SESSION_AGENTS = ["codex", "claude", "opencode", "grok"];
   function filterSessions(sessions, agent, query) {
     const needle = query.trim().toLowerCase();
     return sessions.filter((session) => agent === "all" || session.agent === agent).filter((session) => !needle || [session.title, session.cwd, session.id].some((value) => value.toLowerCase().includes(needle))).sort((left, right) => right.updatedAtMs - left.updatedAtMs);
@@ -3554,7 +3815,9 @@ ${count + 1}`;
     };
     for (const group of payload?.groups ?? []) if (!group.disabled && group.hideMembers) add(group);
     if (payload?.gateway.autoModels !== false) {
-      for (const group of payload?.autoGroups ?? []) if (group.hideMembers && !group.hidden) add(group);
+      for (const group of payload?.autoGroups ?? []) {
+        if (group.hideMembers && !group.hidden && !payload?.nativeModelDefaults?.[group.name.toLowerCase()]) add(group);
+      }
     }
     return hidden;
   }
@@ -3976,9 +4239,11 @@ ${entry.newapiAccess.masked}
 ${entry.newapiAccess.userId}` : "";
     const active = entry.activeKeyId ? `
 #${entry.activeKeyId}` : "";
+    const revision = entry.balanceRevision ? `
+@${entry.balanceRevision}` : "";
     return `gateway:${entry.id}|${fingerprint(`${url}
 ${entry.keyCount}
-${entry.proxy ?? ""}${access}${active}`)}`;
+${entry.proxy ?? ""}${access}${active}${revision}`)}`;
   }
   function readNegatives(storage) {
     try {
@@ -4031,31 +4296,78 @@ ${entry.proxy ?? ""}${access}${active}`)}`;
   var PROVIDER_BALANCE_TTL_MS = 5 * 6e4;
   var cache = { balances: null, at: 0 };
   var inflight = null;
+  var targets = null;
   var listeners = /* @__PURE__ */ new Set();
   function cachedProviderBalances() {
     return cache;
   }
-  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
-    return entry.balances !== null && now - entry.at < ttl;
+  function matchesIdentity(balance, target) {
+    if (target.balanceRevision && target.balanceRevision !== balance.balanceRevision) return false;
+    return !balance.baseUrl || target.baseUrl == null || balance.baseUrl.trim() === target.baseUrl.trim();
   }
-  function providerBalanceFor(balances, id) {
-    return balances?.find((balance) => balance.providerId === id) ?? null;
+  function matchesTarget(balance) {
+    if (!targets) return true;
+    const target = targets.get(balance.providerId);
+    return Boolean(target && matchesIdentity(balance, target));
+  }
+  function syncProviderBalancePool(pool) {
+    const next = /* @__PURE__ */ new Map();
+    for (const entry of pool) {
+      if (entry.enabled === false) continue;
+      const baseUrl = entry.baseUrl?.trim() ?? "";
+      const revision = entry.balanceRevision;
+      const identity = revision || [
+        entry.source,
+        entry.linkedCodexRelay,
+        entry.account,
+        entry.official,
+        entry.proxy,
+        entry.activeKeyId,
+        entry.keyCount,
+        entry.keys,
+        entry.newapiAccess
+      ];
+      const key = JSON.stringify([baseUrl, identity]);
+      next.set(entry.id, { key, baseUrl, balanceRevision: revision });
+    }
+    const previous = targets;
+    if (previous?.size === next.size && [...next].every(([id, target]) => previous.get(id)?.key === target.key)) return;
+    targets = next;
+    if (!previous && inflight && cache.balances === null) return;
+    inflight = null;
+    const kept = cache.balances?.filter((balance) => matchesTarget(balance) && previous?.get(balance.providerId)?.key === next.get(balance.providerId)?.key);
+    cache = {
+      balances: kept?.length ? kept : null,
+      at: kept?.length ? cache.at : 0,
+      failed: kept?.length ? cache.failed : false,
+      poolVersion: (cache.poolVersion ?? 0) + 1,
+      stale: true
+    };
+    for (const listener of listeners) listener(cache.balances ?? []);
+  }
+  function providerBalancesFresh(entry, now, ttl = PROVIDER_BALANCE_TTL_MS) {
+    return !entry.stale && !entry.failed && entry.balances !== null && now - entry.at < ttl;
+  }
+  function providerBalanceFor(balances, id, identity) {
+    return balances?.find((balance) => balance.providerId === id && (!identity || matchesIdentity(balance, identity))) ?? null;
   }
   function loadProviderBalances(loader, options = {}) {
     const { force = false, maxAge = PROVIDER_BALANCE_TTL_MS } = options;
     if (inflight) return inflight;
-    if (!force && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
+    if (!force && !cache.stale && !cache.failed && cache.balances !== null && (maxAge === null || providerBalancesFresh(cache, Date.now(), maxAge))) {
       return Promise.resolve(cache.balances);
     }
-    inflight = loader().then((result) => result.balances ?? []).catch(() => cache.balances ?? []).then((balances) => {
-      cache.balances = balances;
-      cache.at = Date.now();
+    const request = Promise.resolve().then(loader).then((result) => result.status && result.status !== "ok" ? null : result.balances ?? null).catch(() => null).then((next) => {
+      if (inflight !== request) return cache.balances ?? [];
+      cache = !Array.isArray(next) || !next.every(matchesTarget) ? { ...cache, failed: true } : { balances: next, at: Date.now(), poolVersion: cache.poolVersion };
+      const balances = cache.balances ?? [];
       for (const listener of listeners) listener(balances);
       return balances;
     }).finally(() => {
-      inflight = null;
+      if (inflight === request) inflight = null;
     });
-    return inflight;
+    inflight = request;
+    return request;
   }
 
   // apps/codex-plus-manager/src/reset-card-operation.ts

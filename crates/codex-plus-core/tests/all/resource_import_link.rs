@@ -1,8 +1,9 @@
 use base64::Engine as _;
 use codex_plus_core::mcp_config::{McpTransport, parse_mcp_toml_body};
 use codex_plus_core::resource_import_link::{
-    PendingResourceImportChanged, ResourceImportRequest, build_mcp_import_url,
-    build_prompt_import_url, build_skill_import_url, dismiss_pending_resource_import_matching_at,
+    McpImportConfirmation, PendingResourceImportChanged, ResourceImportRequest, build_mcp_import_url,
+    build_prompt_import_url, build_skill_import_url, commit_pending_resource_import_at,
+    dismiss_pending_resource_import_matching_at,
     is_resource_import_url, load_pending_resource_import_with_fingerprint_at,
     parse_resource_import_url, save_pending_resource_import_at,
     take_pending_resource_import_matching_at,
@@ -191,6 +192,27 @@ fn parses_mcp_config_b64_and_rejects_invalid_url_schemes() {
 }
 
 #[test]
+fn mcp_explicit_sse_is_previewed_and_duplicate_trimmed_ids_are_rejected() {
+    let link = |config: &str| {
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(config);
+        format!("codexplusplus://v1/import/mcp?configB64={encoded}")
+    };
+    let valid = link(r#"{"mcpServers":{"events":{"url":"https://example.invalid/events","type":"sse"}}}"#);
+    let ResourceImportRequest::Mcp(mcp) = parse_resource_import_url(&valid).unwrap() else {
+        panic!("expected MCP");
+    };
+    let item = &mcp.items[0];
+    assert_eq!(item.transport, "sse");
+    assert!(item.warnings.is_empty());
+    let details = item.details().unwrap();
+    assert!(details.skip_reason("claude").is_none());
+    assert!(details.skip_reason("codex").unwrap().contains("SSE"));
+    assert!(details.skip_reason("grok").unwrap().contains("SSE"));
+    let duplicate = link(r#"{"mcpServers":{" one ":{"command":"a"},"one":{"command":"b"}}}"#);
+    assert!(parse_resource_import_url(&duplicate).unwrap_err().to_string().contains("重名"));
+}
+
+#[test]
 fn mcp_explicit_unknown_agents_never_default_to_codex() {
     assert!(build_mcp_import_url("one", "type='sse'\nurl='https://example.org/events'", &["claude".into()]).is_err());
     for ids in [vec!["cursor".to_string()], vec!["grok".to_string(), "cursor".to_string()]] {
@@ -253,6 +275,199 @@ bearer_token = "tok-1"
 }
 
 #[test]
+fn mcp_link_keeps_restrictions_timeouts_and_nested_tools_or_names_unsupported_fields() {
+    let body = r#"command = "local"
+enabled_tools = ["search", "read"]
+disabled_tools = ["write"]
+tool_timeout_sec = 19.25
+startup_timeout_sec = 30.0
+required = true
+[tools.search]
+enabled = false
+approval_mode = "prompt"
+[tools.read]
+enabled = true
+"#;
+    let link = build_mcp_import_url("sample", body, &["codex".into(), "grok".into()]).unwrap();
+    let ResourceImportRequest::Mcp(payload) = parse_resource_import_url(&link).unwrap() else {
+        panic!("expected MCP");
+    };
+    let item = &payload.items[0];
+    let original: toml::Table = body.parse().unwrap();
+    let restored: toml::Table = item.toml_body.parse().unwrap();
+    for key in [
+        "enabled_tools",
+        "disabled_tools",
+        "tool_timeout_sec",
+        "tools",
+        "required",
+    ] {
+        assert_eq!(restored[key], original[key]);
+    }
+    assert_eq!(restored["startup_timeout_sec"].as_integer(), Some(30));
+    assert!(
+        item.details()
+            .unwrap()
+            .claude_skip_reason
+            .unwrap()
+            .contains("disabled_tools")
+    );
+    assert!(
+        build_mcp_import_url("sample", body, &["claude".into()])
+            .unwrap_err()
+            .to_string()
+            .contains("disabled_tools")
+    );
+    for (field, value) in [
+        ("private_restriction", "'fixture-value'"),
+        ("http_headers", "{ demo = 'fixture-value' }"),
+        ("tools", "{ cutoff = 2001-02-03 }"),
+    ] {
+        let body = format!("command = 'local'\n{field} = {value}");
+        let error = build_mcp_import_url("sample", &body, &[])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(field));
+        assert!(!error.contains("fixture-value"));
+    }
+}
+
+#[test]
+fn mcp_link_preview_lists_referenced_environment_and_header_names_only() {
+    let body = r#"
+url = "https://example.invalid/mcp"
+http_headers = { X-Local = "fixture-value" }
+env_http_headers = { X-Remote = "HEADER_VARIABLE" }
+bearer_token_env_var = "TOKEN_VARIABLE"
+"#;
+    let link = build_mcp_import_url("remote", body, &[]).unwrap();
+    let ResourceImportRequest::Mcp(payload) = parse_resource_import_url(&link).unwrap() else {
+        panic!("expected MCP");
+    };
+    let details = payload.items[0].details().unwrap();
+    assert_eq!(
+        details.env_keys.into_iter().collect::<Vec<_>>(),
+        ["HEADER_VARIABLE", "TOKEN_VARIABLE"]
+    );
+    assert_eq!(
+        details.header_keys.into_iter().collect::<Vec<_>>(),
+        ["X-Local", "X-Remote"]
+    );
+    assert!(details.advanced_keys.contains(&"env_http_headers".into()));
+    assert!(details.claude_skip_reason.is_some());
+}
+
+#[test]
+fn mcp_disabled_links_warn_and_skip_claude_even_without_a_saved_preview() {
+    let link =
+        build_mcp_import_url("one", "command='local'\nenabled=false", &["claude".into()]).unwrap();
+    for url in [
+        link,
+        "codexplusplus://import/mcp?id=one&command=local&enabled=false".into(),
+        "codexplusplus://import/mcp?id=one&command=local&disabled=true".into(),
+    ] {
+        let ResourceImportRequest::Mcp(mut mcp) = parse_resource_import_url(&url).unwrap() else {
+            panic!("expected MCP");
+        };
+        let item = &mut mcp.items[0];
+        assert!(!parse_mcp_toml_body(&item.toml_body).unwrap().enabled);
+        assert!(item.warnings.iter().any(|warning| warning.contains("停用")));
+        item.warnings.clear();
+        assert!(
+            item.details()
+                .unwrap()
+                .claude_skip_reason
+                .unwrap()
+                .contains("停用")
+        );
+    }
+    assert!(
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local&enabled=no")
+            .is_err()
+    );
+}
+
+#[test]
+fn mcp_progress_survives_retry_and_cannot_be_confused_with_a_new_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local").unwrap();
+    let other = parse_resource_import_url("codexplusplus://import/prompt?name=two&content=fixture")
+        .unwrap();
+    // 模拟已存在的旧文件（没有进度字段，保留原文件字节和指纹）。
+    let original = serde_json::to_vec(&request).unwrap();
+    std::fs::write(&path, &original).unwrap();
+    let load = || {
+        load_pending_resource_import_with_fingerprint_at(&path)
+            .unwrap()
+            .unwrap()
+    };
+    let fp = load().fingerprint;
+    let targets = vec!["codex".into(), "claude".into()];
+    let begin = || McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    assert!(McpImportConfirmation::begin_at(&path, "wrong", &targets).is_err());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &[]).is_err());
+    let mut first = begin();
+    first.mark_completed("codex").unwrap();
+    assert!(first.finish().is_err());
+    save_pending_resource_import_at(&path, &request).unwrap();
+    assert!(save_pending_resource_import_at(&path, &other).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(load().fingerprint, fp);
+    let progress = load().mcp_progress.unwrap();
+    assert_eq!(progress.targets, targets);
+    assert_eq!(progress.completed, ["codex"]);
+    assert!(take_pending_resource_import_matching_at(&path, &fp).is_err());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &targets[1..]).is_err());
+    let mut retry = begin();
+    assert!(retry.completed("codex"));
+    assert!(!retry.completed("claude"));
+    retry.mark_completed("claude").unwrap();
+    retry.finish().unwrap();
+    assert!(!path.exists());
+    assert!(McpImportConfirmation::begin_at(&path, &fp, &targets).is_err());
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fp = load().fingerprint;
+    let mut next = McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    assert!(!next.completed("codex"));
+    next.mark_completed("codex").unwrap();
+    drop(next);
+    assert!(
+        dismiss_pending_resource_import_matching_at(&path, Some(&fp))
+            .unwrap()
+            .is_none()
+    );
+    save_pending_resource_import_at(&path, &request).unwrap();
+    assert!(load().mcp_progress.is_none());
+}
+
+#[test]
+fn concurrent_mcp_confirmations_cannot_both_consume_the_same_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://import/mcp?id=one&command=local").unwrap();
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fp = load_pending_resource_import_with_fingerprint_at(&path)
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    let targets = vec!["codex".to_owned()];
+    let mut first = McpImportConfirmation::begin_at(&path, &fp, &targets).unwrap();
+    std::thread::scope(|scope| {
+        let retry = scope.spawn(|| McpImportConfirmation::begin_at(&path, &fp, &targets));
+        first.mark_completed("codex").unwrap();
+        first.finish().unwrap();
+        let Err(error) = retry.join().unwrap() else {
+            panic!("同一请求已被消费");
+        };
+        assert!(error.is::<PendingResourceImportChanged>());
+    });
+    assert!(!path.exists());
+}
+
+#[test]
 fn parses_skill_url_rejects_traversal_and_roundtrips() {
     let default_branch =
         parse_resource_import_url("codexplusplus://import/skill?repo=BigPizzaV3/codex-skills")
@@ -306,6 +521,25 @@ fn parses_skill_url_rejects_traversal_and_roundtrips() {
     assert_eq!(parsed.branch, "release/v2");
     assert_eq!(parsed.subdir.as_deref(), Some("skills/code-review"));
     assert_eq!(parsed.skill_id.as_deref(), Some("code-review"));
+}
+
+#[test]
+fn skill_links_allow_long_catalog_ids_and_keep_repository_limits() {
+    let repo = codex_plus_core::skills::parse_repo_key("owner/kit@main").unwrap();
+    for path in [".".to_string(), "a".repeat(35), "b".repeat(189)] {
+        let id = repo.skill_id_for_path(&path).unwrap();
+        let url = build_skill_import_url("owner", "kit", "main", None, Some(&id));
+        let ResourceImportRequest::Skill(payload) = parse_resource_import_url(&url).unwrap() else {
+            panic!("expected Skill request");
+        };
+        assert_eq!(payload.skill_id.as_deref(), Some(id.as_str()));
+    }
+    for url in [
+        build_skill_import_url("owner", &"a".repeat(101), "main", None, None),
+        build_skill_import_url("owner", "kit", "main", None, Some(&"b".repeat(256))),
+    ] {
+        assert!(parse_resource_import_url(&url).is_err());
+    }
 }
 
 #[test]
@@ -367,6 +601,107 @@ fn parses_prompt_content_and_b64_and_roundtrips() {
     assert_eq!(roundtripped.content, body);
     assert_eq!(roundtripped.tags, vec!["review", "security"]);
     assert_eq!(roundtripped.target_agents, vec!["codex", "claude", "opencode"]);
+}
+
+#[test]
+fn prompt_and_skill_confirmation_keep_the_same_request_until_the_initial_save_succeeds() {
+    use codex_plus_core::prompt_presets::{PromptPresetInput, upsert_preset_at};
+    use codex_plus_core::skills::{SkillsManager, parse_repo_key};
+
+    for link in [
+        "codexplusplus://v1/import/prompt?name=fixture&content=hello",
+        "codexplusplus://v1/import/skill?repo=example/fixture",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let pending = root.join("pending.json");
+        let state = root.join("state.json");
+        let request = parse_resource_import_url(link).unwrap();
+        save_pending_resource_import_at(&pending, &request).unwrap();
+        let read = || {
+            load_pending_resource_import_with_fingerprint_at(&pending)
+                .unwrap()
+                .unwrap()
+        };
+        let fingerprint = read().fingerprint;
+        let save = || -> anyhow::Result<()> {
+            match &request {
+                ResourceImportRequest::Prompt(prompt) => {
+                    upsert_preset_at(
+                        &state,
+                        PromptPresetInput {
+                            id: None,
+                            name: prompt.name.clone(),
+                            content: prompt.content.clone(),
+                            description: String::new(),
+                            tags: Vec::new(),
+                        },
+                    )?;
+                }
+                ResourceImportRequest::Skill(_) => {
+                    let manager = SkillsManager::new(
+                        root.join("sources"),
+                        root.join("backups"),
+                        &state,
+                        root.join("codex"),
+                    );
+                    manager.upsert_repo(parse_repo_key("example/fixture@main").unwrap())?;
+                }
+                ResourceImportRequest::Mcp(_) => unreachable!(),
+            }
+            Ok(())
+        };
+        std::fs::write(&state, "{").unwrap();
+        assert!(commit_pending_resource_import_at(&pending, &fingerprint, save).is_err());
+        assert_eq!(read().fingerprint, fingerprint);
+        std::fs::remove_file(&state).unwrap();
+        commit_pending_resource_import_at(&pending, &fingerprint, save).unwrap();
+        assert!(std::fs::read_to_string(&state).unwrap().contains("fixture"));
+        assert!(!pending.exists());
+        assert!(
+            commit_pending_resource_import_at(&pending, &fingerprint, || -> anyhow::Result<()> {
+                panic!("已经完成的请求不能再次写入")
+            })
+            .is_err()
+        );
+    }
+}
+
+#[test]
+fn concurrent_prompt_confirmations_save_only_once() {
+    use std::sync::{
+        Barrier,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pending.json");
+    let request =
+        parse_resource_import_url("codexplusplus://v1/import/prompt?name=fixture&content=hello")
+            .unwrap();
+    save_pending_resource_import_at(&path, &request).unwrap();
+    let fingerprint = load_pending_resource_import_with_fingerprint_at(&path)
+        .unwrap()
+        .unwrap()
+        .fingerprint;
+    let start = Barrier::new(2);
+    let saves = AtomicUsize::new(0);
+    let confirm = || {
+        start.wait();
+        commit_pending_resource_import_at(&path, &fingerprint, || {
+            saves.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+    };
+    std::thread::scope(|scope| {
+        let other = scope.spawn(confirm);
+        let results = [confirm(), other.join().unwrap()];
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        let error = results.into_iter().find_map(Result::err).unwrap();
+        assert!(error.is::<PendingResourceImportChanged>());
+    });
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
+    assert!(!path.exists());
 }
 
 #[test]

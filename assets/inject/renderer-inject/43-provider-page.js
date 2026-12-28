@@ -135,12 +135,30 @@
     return settings;
   }
 
-  function codexPlusProviderApplyList(result, { keepSelection = true } = {}) {
+  // 只把基线之后改过的字段叠到新版本上，保留其他窗口的改动和服务端的归一化结果。
+  function codexPlusProviderRebaseDraft(saved, baseline, draft) {
+    for (const [key, value] of Object.entries(draft)) {
+      if (codexPlusProviderStableJson(value) !== codexPlusProviderStableJson(baseline[key])) saved[key] = value;
+    }
+    return saved;
+  }
+
+  function codexPlusProviderApplyList(result, { keepSelection = true, submittedDraft = null } = {}) {
     const state = codexPlusProviderPageState;
+    // 各输入处理器都替换草稿对象。只清除本次提交的那份草稿，重读冲突时保留全部本地编辑。
+    const keepDraft = keepSelection && state.dirty && state.draft?.id === state.selectedId && state.draft !== submittedDraft;
+    const baseline = keepDraft && (submittedDraft?.id === state.selectedId
+      ? submittedDraft : codexPlusProviderDraftFrom(codexPlusProviderSelected()));
     // Codex 实际的连接方式变了（这里切的，或别处切的）：列表回到跟着实际走。
     if (state.data && (state.data.gatewayMode === true) !== (result.gatewayMode === true)) state.viewMode = "";
     state.data = result;
     state.settings = codexPlusProviderNormalizeSettings(result.settings);
+    if (keepDraft) {
+      const saved = codexPlusProviderDraftFrom(codexPlusProviderSelected());
+      if (saved && baseline) state.draft = codexPlusProviderRebaseDraft(saved, baseline, state.draft);
+      state.isNew = !saved;
+      return;
+    }
     state.keySources = {};
     const ids = state.settings.relayProfiles.map((profile) => profile.id);
     if (!keepSelection || !ids.includes(state.selectedId)) state.selectedId = state.settings.activeRelayId || ids[0] || "";
@@ -174,6 +192,9 @@
    */
   async function codexPlusProviderCommit(settings, { activate = "", busy = "save", successMessage = "" } = {}) {
     const state = codexPlusProviderPageState;
+    const submittedDraft = state.draft;
+    const revision = state.data?.revision || "";
+    const keySources = { ...state.keySources };
     state.busy = busy;
     renderCodexPlusProviderPage();
     let conflictResolution = "stop";
@@ -181,11 +202,11 @@
     const relayProfiles = codexPlusProviderProfilesForCommit(settings.relayProfiles);
     for (;;) {
       result = await postJson("/providers/commit", {
-        revision: state.data?.revision || "",
+        revision,
         relayProfiles,
         aggregateRelayProfiles: settings.aggregateRelayProfiles,
         activeAggregateRelayId: settings.activeAggregateRelayId,
-        keySources: state.keySources,
+        keySources,
         ...(activate ? { activate } : {}),
         conflictResolution,
       });
@@ -208,18 +229,16 @@
     state.busy = "";
     if (result?.status !== "ok" || !result.settings) {
       const conflict = String(result?.message || "").includes("settings_revision_conflict");
-      codexPlusProviderSetStatus(conflict ? "供应商配置已在别处被修改，已重新读取，请再改一次。" : (result?.message || "保存失败"), "error");
+      codexPlusProviderSetStatus(conflict ? "供应商配置已在别处被修改，请核对保留的草稿后再保存。" : (result?.message || "保存失败"), "error");
       if (conflict) await codexPlusProviderLoad({ quiet: true });
       else renderCodexPlusProviderPage();
       return false;
     }
-    const selectedId = state.selectedId;
-    codexPlusProviderApplyList(result);
-    if (result.settings.relayProfiles.some((profile) => profile.id === selectedId)) codexPlusProviderSelect(selectedId);
+    codexPlusProviderApplyList(result, { submittedDraft });
     const switched = result.switched === true;
-    const message = successMessage || result.message || "已保存。";
+    const message = state.dirty ? "上次提交已保存，后续修改仍待保存。" : successMessage || result.message || "已保存。";
     codexPlusProviderSetStatus(switched ? `${message} 新对话立即生效，已打开的对话在下一次发送时切换。` : message, "ok");
-    showToast(switched ? "供应商已切换" : "供应商已保存", { type: "success" });
+    showToast(state.dirty ? message : switched ? "供应商已切换" : "供应商已保存", { type: "success" });
     renderCodexPlusProviderPage();
     return true;
   }
@@ -1082,10 +1101,22 @@
     const previous = panel.querySelector(".codex-plus-provider-detail");
     // 同一层重画（轮询、操作之后）保留滚动位置；换了一层从顶上看起。
     const scroll = previous?.dataset.view === view ? previous.scrollTop : 0;
+    // 保存响应可能落在下一次输入中间。只恢复同一草稿中内容仍一致的字段。
+    const editing = state.detailKind === "pool" ? codexPlusGatewayPageState : state;
+    const active = view === "detail" && editing.dirty && previous?.contains(document.activeElement) ? document.activeElement : null;
+    const field = active?.matches(".codex-plus-provider-input") && [...active.attributes].find(attr =>
+      /^data-codex-(gateway-field|provider-field|provider-file|provider-agg-.*)$/.test(attr.name));
     const body = view === "detail" ? renderCodexPlusProviderDetailView() : renderCodexPlusProviderListView(gatewayMode);
     panel.innerHTML = `<div class="codex-plus-provider-shell"><section class="codex-plus-provider-detail" data-view="${view}">${body}</section></div>${renderCodexPlusGatewayDisconnectDialog()}`;
     const detail = panel.querySelector(".codex-plus-provider-detail");
     if (detail) detail.scrollTop = scroll;
+    if (field) {
+      const next = detail?.querySelector(`[${field.name}="${CSS.escape(field.value)}"]`);
+      if (next && next.value === active.value) {
+        next.focus({ preventScroll: true });
+        if (active.selectionStart != null) next.setSelectionRange(active.selectionStart, active.selectionEnd, active.selectionDirection);
+      }
+    }
     if (view === "list" && !document.hidden) void codexPlusProviderLoadRowReadings();
   }
 
@@ -1169,9 +1200,10 @@
     codexPlusProviderRowReading = true;
     try {
       if (items.some(({ poolEntry }) => poolEntry?.balanceApi && poolEntry.enabled !== false)) {
-        const previous = api.cachedProviderBalances().balances;
-        const balances = await api.loadProviderBalances(() => codexPlusGatewayCall("load_gateway_balances"));
-        if (balances !== previous) codexPlusProviderReadingsChanged = true;
+        const previous = api.cachedProviderBalances();
+        await api.loadProviderBalances(() => codexPlusGatewayCall("load_gateway_balances"));
+        const current = api.cachedProviderBalances();
+        if (current.balances !== previous.balances || current.failed !== previous.failed) codexPlusProviderReadingsChanged = true;
       }
       let storage = null;
       try { storage = window.localStorage; } catch { /* Optional negative cache. */ }
@@ -1251,11 +1283,15 @@
     const args = codexPlusProviderRowProbe(item);
     const reading = args ? codexPlusProviderRowBilling.get(args.key) : null;
     const probe = reading?.probe;
-    const balance = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false
-      ? api.providerBalanceFor(api.cachedProviderBalances().balances, item.poolEntry.id) : null;
+    const cache = item.poolEntry?.balanceApi && item.poolEntry.enabled !== false ? api.cachedProviderBalances() : null;
+    const balance = cache ? api.providerBalanceFor(cache.balances, item.poolEntry.id, item.poolEntry) : null;
     const fields = probe ? api.billing.relayBillingParts(probe) : [];
-    if (Number.isFinite(balance?.amount)) fields.push({ text: `余额 ${api.billing.formatRelayAmount(balance.amount, balance.currency)}`, tone: balance.amount <= 0 ? "danger" : "" });
-    else if (balance) fields.push({ text: "余额查询失败", tone: "warning" });
+    if (Number.isFinite(balance?.amount)) {
+      const amount = api.billing.formatRelayAmount(balance.amount, balance.currency);
+      fields.push(cache.failed
+        ? { text: codexPlusTf("上次余额 {0} · {1}", [amount, new Date(cache.at).toLocaleString()]), tone: "warning" }
+        : { text: `余额 ${amount}`, tone: balance.amount <= 0 ? "danger" : "" });
+    } else if (balance || cache?.failed) fields.push({ text: "余额查询失败", tone: "warning" });
     if (reading?.failure) fields.push({ text: "暂时获取失败", tone: "warning" });
     const showKeyCount = keys >= 2;
     if (!showKeyCount && !fields.length) return "";
@@ -1307,7 +1343,7 @@
         ? '<span class="codex-plus-provider-badge codex-plus-provider-in-use" data-tone="active">使用中</span>'
         : profile
           ? `<button type="button" class="codex-plus-action-button" data-codex-provider-use="${escapeHtml(profile.id)}" ${busy ? "disabled" : ""}>使用</button>`
-          : `<button type="button" class="codex-plus-action-button" data-codex-provider-use-account="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" title="把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务" ${busy ? "disabled" : ""}>使用</button>`;
+          : `<button type="button" class="codex-plus-action-button" data-codex-provider-use-account="${escapeHtml(entry.id)}" data-name="${escapeHtml(entry.name || entry.id)}" data-account-revision="${escapeHtml(entry.accountRevision || "")}" title="把这个 ChatGPT 账号写入 Codex 登录态并走官方直连，不经本地服务" ${busy ? "disabled" : ""}>使用</button>`;
     }
     // 三点菜单（同管理器每行的「供应商操作」）：编辑、测试，直连供应商还能复制，共享供应商还能停用 / 启用；
     // 关联或共享条目有 Key 冷却 / 熔断 / 停用（如额度耗尽）时提供「重置 Key 状态」，最后是删除。
@@ -1507,11 +1543,11 @@
    * 直连某个 ChatGPT 账号（同管理器 switchChatgptDirect）：经本地服务时先自动断开，切到纯官方直连供应商
    * （没有就建一个「OpenAI Official」），再把这个账号设成 Codex 的登录身份。登录身份重启 Codex 后生效。
    */
-  async function codexPlusProviderSwitchChatgptDirect(accountRef, accountName) {
+  async function codexPlusProviderSwitchChatgptDirect(accountRef, accountName, accountRevision) {
     const state = codexPlusProviderPageState;
     if (state.data?.gatewayMode === true) {
       const left = await codexPlusProviderLeaveGateway();
-      if (left === null) return codexPlusGatewayOpenDisconnect(() => codexPlusProviderSwitchChatgptDirect(accountRef, accountName));
+      if (left === null) return codexPlusGatewayOpenDisconnect(() => codexPlusProviderSwitchChatgptDirect(accountRef, accountName, accountRevision));
       if (!left) return;
       await codexPlusProviderLoad({ quiet: true });
       if (state.data?.gatewayMode === true) return;
@@ -1532,7 +1568,9 @@
     }
     state.busy = "switch";
     renderCodexPlusProviderPage();
-    const result = await codexPlusGatewayCall("set_codex_login_identity", { kind: "account", accountRef });
+    const result = await codexPlusGatewayCall("set_codex_login_identity", {
+      kind: "account", accountRef, ...(accountRevision ? { accountRevision } : {}),
+    });
     state.busy = "";
     if (result?.status === "ok") {
       codexPlusGatewayPageState.login = result;
@@ -1776,7 +1814,10 @@
     }
     const useAccount = target.closest("[data-codex-provider-use-account]");
     if (useAccount) {
-      if (!useAccount.disabled) await codexPlusProviderSwitchChatgptDirect(useAccount.dataset.codexProviderUseAccount, useAccount.dataset.name || "");
+      if (!useAccount.disabled) {
+        const { codexProviderUseAccount, name, accountRevision } = useAccount.dataset;
+        await codexPlusProviderSwitchChatgptDirect(codexProviderUseAccount, name || "", accountRevision);
+      }
       return;
     }
     // 聚合开关点在已停用的一家上：先启用它，排除过的再放回来（同管理器）；其余开关交给 44。
@@ -1794,7 +1835,7 @@
     }
     // 共享供应商的点击都交给 44 分片。
     const gatewayAction = target.closest("[data-codex-gateway-action]")?.dataset.codexGatewayAction || "";
-    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
+    if (target.closest("[data-codex-gateway-action], [data-codex-gateway-member], [data-codex-gateway-key-temp-toggle], [data-codex-gateway-key-replace], [data-codex-gateway-key-delete]")) {
       const deletingId = gatewayAction === "delete" ? codexPlusGatewayPageState.selectedId : "";
       if (gatewayAction === "cancel-new") state.view = "list";
       if (gatewayAction === "new") {

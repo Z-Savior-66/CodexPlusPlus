@@ -29,11 +29,9 @@ There is also session management, Codex UI enhancements, Claude Desktop enhancem
 
 ## Quick Start
 
-Download the latest installer from [GitHub Releases](https://github.com/BigPizzaV3/CodexPlusPlus/releases):
+Download the Windows x64 installer from [this fork's GitHub Releases](https://github.com/Z-Savior-66/CodexPlusPlus/releases):
 
 - Windows: `CodexPlusPlus-*-windows-x64-setup.exe`
-- Windows on ARM (from 2.9.1): `CodexPlusPlus-*-windows-arm64-setup.exe`
-- macOS Intel and Apple Silicon: `CodexPlusPlus-*-macos-universal.dmg`
 
 After installation, one `Codex++` entry is available. Double-click it to open the window, then:
 
@@ -82,7 +80,7 @@ Friendly link: <a href="https://linux.do">LINUX DO</a>
 | Models and context | Per-model context windows, prices, and reasoning levels; `model_catalog_json`; per-provider proxies; image generation models per agent |
 | Computer Use sharing | Expose the Computer Use and Chrome browser control built into the Codex desktop app (ChatGPT.app) over MCP to Claude Code, BaoCode, Antigravity, Claude Desktop, Codex CLI, DeepSeek Harness, ZCode, WorkBuddy, and Devin, with a selectable approval policy (macOS) |
 | Claude Desktop | Full-feature mode launches the official Claude through the local service with Chinese UI, dictation, Cowork, and page extensions; or use a patched copy. The official app's files stay untouched |
-| Session management | Codex, Claude Code, and Grok sessions in one list; bulk deletion with undo, Markdown export, project move, thread IDs, opt-in [turn rewind](docs/turn-rewind.md), and side chats saved as ordinary conversations |
+| Session management | View Codex, Claude Code, OpenCode, and Grok sessions together. OpenCode sessions are read-only and include a copyable resume command. Codex supports bulk deletion with undo, Markdown export, project moves, thread IDs, opt-in [turn rewind](docs/turn-rewind.md), and side chats saved as ordinary conversations. |
 | Codex multi-launch | Start an isolated Codex instance per provider identity, each with its own config, sessions, and user data directory; restart or stop each one individually |
 | Sub-agent collaboration | Delegate in natural language from a Codex chat to Codex CLI, DeepSeek Harness (dsh), Claude Code, or Google Antigravity (`agy`) and receive results in the same chat; tasks for a busy agent run concurrently up to a limit, then queue |
 | Codex enhancements | Built-in extensions switched on Codex's own **Codex++** settings page: plugin marketplace and model whitelist handling, session actions, paste fix, dictation with a global hotkey, native composer predictions, conversation width and scroll restore, native Fast unlock, Goals, next-step suggestions, skins, and image overlays |
@@ -250,9 +248,11 @@ Availability, speed improvements, and pricing depend on the provider. Enabling t
 
 ## Updates and Packages
 
-Codex++ publishes installers through GitHub Releases. Windows builds an NSIS installer, while macOS builds one universal DMG for Intel and Apple Silicon Macs. Each package contains one application executable.
+This fork publishes the Windows x64 installer through GitHub Releases.
 
-When a new version is found, Codex++ downloads the installer in the background and shows its progress in a card at the bottom of the sidebar; nothing is installed until you click **Install**. You can also check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+Installed copies can download updates in the background. The sidebar shows progress. Click **Install** to apply the update or check for updates under **Settings → Version & updates**. Older macOS two-app versions require the manual migration described above.
+
+If you use an older portable Windows copy, click **Open release page** to see the available update options.
 
 ## Data Locations
 
@@ -265,6 +265,12 @@ When a new version is found, Codex++ downloads the installer in the background a
 `~/.codex` above refers to the Codex home directory: it follows the `CODEX_HOME` environment variable when set, and defaults to `.codex` under the user profile otherwise.
 
 ## FAQ
+
+**Can signing in to several ChatGPT accounts lead to restrictions?**
+
+The number of accounts saved on this device alone cannot predict whether OpenAI will restrict an account. Use only accounts assigned to you, follow your organization’s rules, keep credentials private, and avoid rotating accounts to bypass service limits.
+
+To stop at a subscription’s configured cap, choose **Stop requests** under **ChatGPT subscription quota → When cap is reached** for that provider. Auto groups also stop checking later members at that point. If you receive a warning, follow the review or appeal instructions in OpenAI’s notice. [Account sharing policy](https://help.openai.com/en/articles/10471989-openai-account-sharing-policy) · [Terms of Use](https://openai.com/policies/terms-of-use/) · [Account warnings and appeals](https://help.openai.com/en/articles/10562188-openai-account-warnings-safety-suspensions-and-closures)
 
 **Where can I see remaining usage and organize local sessions?**
 

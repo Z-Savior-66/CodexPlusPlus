@@ -12,6 +12,10 @@ export function vlmTestTranslation(
   switch (status) {
     case "ok":
       return tr("✅ 识别成功（耗时 {0}s）", [secs]);
+    case "image_format_error":
+      return tr("❌ 上游拒绝了当前图片编码/格式（HTTP {0}）：建议切换 VLM 协议（如 Anthropic Messages）或调整图片编码方式", [String(httpCode ?? "?")]);
+    case "vision_unsupported":
+      return tr("❌ 模型不支持图片输入（HTTP {0}）：请更换支持视觉能力的 VLM 模型", [String(httpCode ?? "?")]);
     case "http_error":
       if (httpCode === 401 || httpCode === 403)
         return tr("❌ 认证失败（HTTP {0}）：API Key 或模型名可能不正确", [String(httpCode)]);
@@ -31,7 +35,7 @@ export function vlmTestTranslation(
     case "client_error":
       return tr("❌ HTTP 客户端构建失败");
     case "invalid_image":
-      return tr("❌ 测试图片无效：仅支持图片文件，且不超过 10MB");
+      return tr("❌ 测试图片无效。请选择有效图片，本地文件上限为 10 MiB，远程下载上限为 20 MiB。");
     default:
       return tr("❌ 未知错误");
   }

@@ -20,7 +20,7 @@ const TABLES: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-enum Cell {
+pub(crate) enum Cell {
     Null,
     Integer(i64),
     Real(u64),
@@ -37,7 +37,7 @@ impl Cell {
             ValueRef::Blob(v) => Self::Blob(v.to_vec()),
         })
     }
-    fn sql(&self) -> Value {
+    pub(crate) fn sql(&self) -> Value {
         match self {
             Self::Null => Value::Null,
             Self::Integer(v) => Value::Integer(*v),
@@ -53,7 +53,7 @@ struct Image {
     keys: Row,
     values: Row,
 }
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq)]
 pub(crate) struct Snapshot(BTreeMap<String, BTreeMap<String, Image>>);
 
 fn quote(name: &str) -> String {
@@ -61,6 +61,55 @@ fn quote(name: &str) -> String {
 }
 
 impl Snapshot {
+    pub(crate) fn thread_ids(&self) -> impl Iterator<Item = &str> {
+        [("threads", "id"), ("local_thread_catalog", "thread_id")]
+            .into_iter()
+            .flat_map(|(table, column)| {
+                self.0
+                    .get(table)
+                    .into_iter()
+                    .flat_map(|rows| rows.values())
+                    .filter_map(move |row| match row.values.get(column)? {
+                        Cell::Text(id) => Some(id.as_str()),
+                        _ => None,
+                    })
+            })
+    }
+
+    pub(crate) fn registered_rollouts(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.0
+            .get("threads")
+            .into_iter()
+            .flat_map(|rows| rows.values())
+            .filter_map(|image| {
+                let Cell::Text(id) = image.values.get("id")? else {
+                    return None;
+                };
+                let Cell::Text(path) = image.values.get("rollout_path")? else {
+                    return None;
+                };
+                (!path.is_empty()).then_some((id.as_str(), path.as_str()))
+            })
+    }
+
+    pub(crate) fn changed_threads(&self, current: &Self) -> std::collections::HashSet<String> {
+        let mut changed = std::collections::HashSet::new();
+        for (table, column) in [("threads", "id"), ("local_thread_catalog", "thread_id")] {
+            for (a, b) in [(self, current), (current, self)] {
+                if let Some(rows) = a.0.get(table) {
+                    for (key, image) in rows {
+                        if b.0.get(table).and_then(|other| other.get(key)) != Some(image)
+                            && let Some(Cell::Text(id)) = image.values.get(column)
+                        {
+                            changed.insert(id.clone());
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     pub(crate) fn capture(db: &Connection) -> anyhow::Result<Self> {
         let mut tables = BTreeMap::new();
         for &table in TABLES {
@@ -154,6 +203,8 @@ pub(crate) struct JournalRollout {
     pub before_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_offset: Option<u64>,
     pub original_meta_lines: Vec<String>,
     pub original_mtime: Option<std::time::SystemTime>,
     pub applied: Option<bool>,
@@ -170,6 +221,9 @@ pub(crate) struct SyncJournal {
     rollouts: Vec<JournalRollout>,
     #[serde(skip)]
     path: PathBuf,
+    /// 全量同步的瞬时写入前置条件。重试恢复仍以持久化的逐行日志为准。
+    #[serde(skip)]
+    expected: BTreeMap<PathBuf, Snapshot>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,14 +241,7 @@ fn rollout_meta_thread_id(rollout: &JournalRollout) -> Option<String> {
     let mut resolved: Option<String> = None;
     for line in &rollout.original_meta_lines {
         let meta = serde_json::from_str::<serde_json::Value>(line).ok()?;
-        if meta["type"].as_str() != Some("session_meta") {
-            return None;
-        }
-        let id = meta
-            .pointer("/payload/id")
-            .and_then(|id| id.as_str())
-            .map(str::trim)
-            .filter(|id| !id.is_empty())?;
+        let id = crate::rollout::session_meta_id(&meta)?;
         match &resolved {
             Some(existing) if existing != id => return None,
             None => resolved = Some(id.to_string()),
@@ -206,14 +253,53 @@ fn rollout_meta_thread_id(rollout: &JournalRollout) -> Option<String> {
 
 fn managed_session_roots(home: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let home = std::fs::canonicalize(home)?;
-    Ok(["sessions", "archived_sessions"]
-        .iter()
-        .filter_map(|name| std::fs::canonicalize(home.join(name)).ok())
-        .filter(|root| root.parent() == Some(home.as_path()))
-        .collect())
+    let mut roots = Vec::new();
+    for name in ["sessions", "archived_sessions"] {
+        let root = home.join(name);
+        match std::fs::symlink_metadata(&root) {
+            Ok(meta) if meta.is_dir() => roots.push(root),
+            Ok(_) => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => roots.push(root),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(roots)
 }
 
 impl SyncJournal {
+    /// 显式恢复需要在第一项补偿前取得全部相关写锁；回退本轮失败时沿用正在持有的锁。
+    pub(crate) fn lock_recovery_threads(
+        &self,
+        home: &Path,
+    ) -> anyhow::Result<codex_plus_core::session_retention_guard::SessionWriterLocks> {
+        let mut locks = codex_plus_core::session_retention_guard::SessionWriterLocks::acquire(home)?;
+        for rollout in &self.rollouts {
+            if !rollout.restored && rollout.applied != Some(false) {
+                let id = rollout_meta_thread_id(rollout).unwrap_or_default();
+                locks.lock_thread(&id)?;
+            }
+        }
+        for change in self.entries.iter().flat_map(|entry| &entry.changes) {
+            if change.restored {
+                continue;
+            }
+            let column = match change.table.as_str() {
+                "threads" => "id",
+                "local_thread_catalog" => "thread_id",
+                _ => continue,
+            };
+            for row in std::iter::once(&change.keys)
+                .chain(&change.before)
+                .chain(&change.after)
+            {
+                if let Some(Cell::Text(id)) = row.get(column) {
+                    locks.lock_thread(id)?;
+                }
+            }
+        }
+        Ok(locks)
+    }
+
     pub(crate) fn permits_thread_prepare(&self, thread_id: &str) -> bool {
         // 只放行能确认范围的会话文件作业；不要让续接写入干扰待补偿的数据库或全局状态。
         matches!(self.state.as_str(), "prepared" | "partial_failure")
@@ -258,6 +344,7 @@ impl SyncJournal {
             anyhow::bail!("journal cannot be resolved per-thread");
         }
         let roots = managed_session_roots(home)?;
+        let mut resolved = std::collections::HashSet::new();
         for rollout in &mut journal.rollouts {
             if rollout.restored
                 || rollout.applied == Some(false)
@@ -265,7 +352,9 @@ impl SyncJournal {
             {
                 continue;
             }
-            rollout.recovery_path = Some(recovery_rollout_path(&rollout.path, &roots)?);
+            let path = recovery_rollout_path(&rollout.path, &roots)?;
+            anyhow::ensure!(resolved.insert(path.clone()), "duplicate journal rollout path");
+            rollout.recovery_path = Some(path);
         }
         journal.path = path.to_path_buf();
         Ok(journal)
@@ -390,18 +479,16 @@ impl SyncJournal {
                 }
             }
         }
-        let roots = ["sessions", "archived_sessions"]
-            .iter()
-            .filter_map(|name| std::fs::canonicalize(home.join(name)).ok())
-            .filter(|root| root.parent() == Some(home.as_path()))
-            .collect::<Vec<_>>();
+        let roots = managed_session_roots(&home)?;
+        let mut resolved = std::collections::HashSet::new();
         let mut invalid = Vec::new();
         for rollout in &mut journal.rollouts {
             if rollout.restored || rollout.applied == Some(false) {
                 continue;
             }
             match recovery_rollout_path(&rollout.path, &roots) {
-                Ok(path) => rollout.recovery_path = Some(path),
+                Ok(path) if resolved.insert(path.clone()) => rollout.recovery_path = Some(path),
+                Ok(path) => invalid.push(format!("duplicate journal rollout path: {}", path.display())),
                 Err(error) => invalid.push(format!("{}: {error:#}", rollout.path.display())),
             }
         }
@@ -419,6 +506,7 @@ impl SyncJournal {
             files: Vec::new(),
             rollouts: Vec::new(),
             path: backup.join("recovery-journal.json"),
+            expected: BTreeMap::new(),
         };
         journal.persist()?;
         Ok(journal)
@@ -431,12 +519,19 @@ impl SyncJournal {
         crate::backup::sync_file(&self.path)?;
         Ok(())
     }
+    pub(crate) fn expect_database(&mut self, database: PathBuf, snapshot: Snapshot) {
+        self.expected.insert(database, snapshot);
+    }
+
     pub(crate) fn commit(
         &mut self,
         tx: Transaction<'_>,
         before: Snapshot,
         database: &Path,
     ) -> anyhow::Result<()> {
+        if let Some(expected) = self.expected.get(database) {
+            anyhow::ensure!(expected == &before, "SQLite changed after provider sync planning");
+        }
         let after = Snapshot::capture(&tx)?;
         let mut changes = Vec::new();
         for table in before
@@ -479,6 +574,9 @@ impl SyncJournal {
         // 意图和前后镜像先落盘；即便 commit 后写状态失败，也可按当前值判定并补偿。
         self.persist()?;
         tx.commit()?;
+        if self.expected.contains_key(database) {
+            self.expected.insert(database.to_owned(), after);
+        }
         self.entries[index].state = "committed".into();
         self.persist()
     }
@@ -486,13 +584,36 @@ impl SyncJournal {
         self.state = "complete".into();
         self.persist()
     }
-    pub(crate) fn prepare_rollouts(&mut self, rollouts: Vec<JournalRollout>) -> anyhow::Result<()> {
+    pub(crate) fn prepare_rollouts(
+        &mut self,
+        rollouts: Vec<JournalRollout>,
+    ) -> anyhow::Result<&[JournalRollout]> {
         self.rollouts = rollouts;
-        self.persist()
+        self.persist()?;
+        Ok(&self.rollouts)
     }
-    pub(crate) fn mark_rollouts_applied(&mut self, applied: &[PathBuf]) -> anyhow::Result<()> {
+    pub(crate) fn mark_rollouts_applied<'a>(
+        &mut self,
+        applied: impl IntoIterator<Item = &'a PathBuf>,
+    ) -> anyhow::Result<()> {
+        let applied = applied
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
         for rollout in &mut self.rollouts {
             rollout.applied = Some(applied.contains(&rollout.path));
+        }
+        self.persist()
+    }
+
+    pub(crate) fn restore_skipped_rollouts(
+        &mut self,
+        paths: &std::collections::HashSet<PathBuf>,
+    ) -> anyhow::Result<()> {
+        for rollout in self.rollouts.iter_mut().rev() {
+            if paths.contains(&rollout.path) && rollout.applied == Some(true) && !rollout.restored {
+                crate::provider_sync::restore_recovery_rollout(rollout)?;
+                rollout.restored = true;
+            }
         }
         self.persist()
     }
@@ -552,14 +673,18 @@ impl SyncJournal {
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
                 )?;
                 db.busy_timeout(std::time::Duration::from_millis(250))?;
-                let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let mut tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
                 let mut restored = Vec::new();
                 for (row_index, change) in entry.changes.iter().enumerate().rev() {
                     if change.restored {
                         continue;
                     }
-                    match restore_change(&tx, change) {
-                        Ok(()) => restored.push(row_index),
+                    let savepoint = tx.savepoint()?;
+                    match restore_change(&savepoint, change) {
+                        Ok(()) => {
+                            savepoint.commit()?;
+                            restored.push(row_index);
+                        }
                         Err(error) => errors.push(format!(
                             "{} / {}: {error:#}",
                             entry.database.display(),
@@ -652,22 +777,77 @@ impl SyncJournal {
 }
 
 fn recovery_rollout_path(path: &Path, roots: &[PathBuf]) -> anyhow::Result<PathBuf> {
-    let name = path.file_name().and_then(|name| name.to_str())
-        .filter(|name| name.starts_with("rollout-") && name.ends_with(".jsonl"))
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| name.starts_with("rollout-") && crate::rollout::is_rollout(path))
         .ok_or_else(|| anyhow::anyhow!("unsupported journal rollout filename"))?;
-    let parent = std::fs::canonicalize(path.parent().unwrap())?;
-    anyhow::ensure!(roots.iter().any(|root| parent.starts_with(root)),
-        "journal rollout is outside managed session directories");
-    let plain = parent.join(name);
-    for candidate in [&plain, &plain.with_extension("jsonl.zst")] {
+    // 归档时旧的日期目录也可能已经被移除。只允许补全已确认的受管根下的普通路径分量。
+    let parent = path.parent().unwrap();
+    let mut ancestor = parent;
+    let parent = loop {
+        match std::fs::canonicalize(ancestor) {
+            Ok(existing) => {
+                let missing = parent.strip_prefix(ancestor)?;
+                anyhow::ensure!(
+                    missing
+                        .components()
+                        .all(|part| matches!(part, std::path::Component::Normal(_))),
+                    "unsafe journal rollout directory"
+                );
+                break existing.join(missing);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                ancestor = ancestor.parent().ok_or(error)?;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    anyhow::ensure!(
+        roots.iter().any(|root| parent.starts_with(root)),
+        "journal rollout is outside managed session directories"
+    );
+    let original = parent.join(name);
+    let alternate = crate::rollout::alternate_compression_path(&original)
+        .ok_or_else(|| anyhow::anyhow!("unsupported journal rollout filename"))?;
+    let mut found = None;
+    for candidate in [&original, &alternate] {
         match std::fs::symlink_metadata(candidate) {
-            Ok(metadata) if metadata.is_file() => return Ok(candidate.to_owned()),
-            Ok(_) => anyhow::bail!("journal rollout is not a regular file: {}", candidate.display()),
+            Ok(metadata) if metadata.is_file() => {
+                anyhow::ensure!(found.is_none(), "ambiguous journal rollout compression");
+                found = Some(candidate.to_owned());
+            }
+            Ok(_) => anyhow::bail!(
+                "journal rollout is not a regular file: {}",
+                candidate.display()
+            ),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         }
     }
-    Ok(plain)
+    if let Some(path) = found {
+        return Ok(path);
+    }
+    // 只在已验证的根内找同名、同物理分片，保留压缩格式。实际写入前还要在写锁下
+    // 复核会话身份、未压缩内容的前后镜像哈希和追加边界，不能按逻辑 ID 猜测当前叶片。
+    for root in roots {
+        let mut files = Vec::new();
+        crate::rollout::collect_files(root, &mut files)?;
+        for file in files {
+            if file.file_name() != original.file_name() && file.file_name() != alternate.file_name()
+            {
+                continue;
+            }
+            anyhow::ensure!(
+                std::fs::canonicalize(&file)?.starts_with(root),
+                "archived journal rollout escapes managed session directories"
+            );
+            if found.replace(file).is_some() {
+                anyhow::bail!("ambiguous archived journal rollout");
+            }
+        }
+    }
+    Ok(found.unwrap_or(original))
 }
 
 fn where_clause(keys: &Row) -> (String, Vec<Value>) {
@@ -679,7 +859,7 @@ fn where_clause(keys: &Row) -> (String, Vec<Value>) {
         keys.values().map(Cell::sql).collect(),
     )
 }
-fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
+fn current_row(db: &Connection, change: &Change) -> anyhow::Result<Option<Row>> {
     let (key_sql, key_values) = where_clause(&change.keys);
     let columns = change
         .after
@@ -711,8 +891,14 @@ fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
             Ok(values)
         })
         .optional()?;
+    Ok(current)
+}
+
+fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
+    let current = current_row(db, change)?;
     match (&change.before, &change.after) {
         (Some(before), Some(after)) => {
+            let (key_sql, key_values) = where_clause(&change.keys);
             let changed = after
                 .iter()
                 .filter(|(name, value)| before.get(*name) != Some(*value))
@@ -754,6 +940,12 @@ fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
             if count != 1 {
                 anyhow::bail!("rollback conflict: conditional update did not match");
             }
+            let mut expected = current;
+            expected.extend(old);
+            anyhow::ensure!(
+                current_row(db, change)? == Some(expected),
+                "rollback update verification failed"
+            );
         }
         (None, Some(after)) => {
             if current.is_none() {
@@ -763,10 +955,14 @@ fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
                 anyhow::bail!("rollback conflict: inserted row changed");
             }
             let (sql, values) = where_clause(after);
-            db.execute(
+            let deleted = db.execute(
                 &format!("DELETE FROM {} WHERE {sql}", quote(&change.table)),
                 params_from_iter(values),
             )?;
+            anyhow::ensure!(
+                deleted == 1 && current_row(db, change)?.is_none(),
+                "rollback delete verification failed"
+            );
         }
         (Some(before), None) => {
             if current.as_ref() == Some(before) {
@@ -775,7 +971,7 @@ fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
             if current.is_some() {
                 anyhow::bail!("rollback conflict: deleted identity was reused");
             }
-            db.execute(
+            let inserted = db.execute(
                 &format!(
                     "INSERT INTO {} ({}) VALUES ({})",
                     quote(&change.table),
@@ -788,6 +984,10 @@ fn restore_change(db: &Connection, change: &Change) -> anyhow::Result<()> {
                 ),
                 params_from_iter(before.values().map(Cell::sql)),
             )?;
+            anyhow::ensure!(
+                inserted == 1 && current_row(db, change)?.as_ref() == Some(before),
+                "rollback insert verification failed"
+            );
         }
         _ => {}
     }
@@ -885,6 +1085,39 @@ mod tests {
             0
         );
     }
+    #[test]
+    fn ignored_rollback_changes_remain_pending_and_retry_after_the_trigger_is_removed() {
+        for operation in ["INSERT", "DELETE"] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("state.db");
+            let mut db = database(&path);
+            let mut journal = SyncJournal::new(temp.path()).unwrap();
+            let tx = db.transaction().unwrap();
+            let before = Snapshot::capture(&tx).unwrap();
+            if operation == "INSERT" {
+                tx.execute("DELETE FROM threads", []).unwrap();
+            } else {
+                tx.execute("INSERT INTO threads(id) VALUES ('new')", [])
+                    .unwrap();
+            }
+            journal.commit(tx, before, &path).unwrap();
+            db.execute_batch(&format!(
+                "CREATE TRIGGER stop_restore BEFORE {operation} ON threads BEGIN SELECT RAISE(IGNORE); END;"
+            )).unwrap();
+            assert!(!journal.rollback().is_empty());
+            assert_eq!(journal.outcomes()[0].remaining_rows, 1);
+            db.execute_batch("DROP TRIGGER stop_restore").unwrap();
+            assert!(journal.rollback().is_empty());
+            assert_eq!(journal.outcomes()[0].remaining_rows, 0);
+            assert_eq!(
+                db.query_row("SELECT group_concat(id) FROM threads", [], |r| r
+                    .get::<_, String>(0))
+                    .unwrap(),
+                "t"
+            );
+        }
+    }
+
     #[test]
     fn global_file_rollback_refuses_concurrent_changes() {
         let temp = tempfile::tempdir().unwrap();

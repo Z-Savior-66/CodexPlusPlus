@@ -3,7 +3,7 @@
  * 统一维护跨 Agent（Codex / Claude Code / Gemini CLI / OpenCode / Grok）的系统提示词预设，
  * 仅在用户显式点击应用时更新对应文件内的 Codex++ 托管区块，完整保留用户自写内容与拓展指令。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import {
@@ -22,9 +22,11 @@ import {
   TriangleAlert,
 } from "lucide-react";
 import { t, tf } from "./i18n";
-import { homePath } from "./lib/utils";
+import { BACKEND_SETTINGS_CHANGED_EVENT, type BackendSettingsChangedDetail } from "./settings-events";
+import { homePath, tryWriteClipboardText } from "./lib/utils";
 import { appConfirm } from "./app-dialog";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
+import { isSelectNavKey, moveActiveOption } from "./app-select-model";
 import {
   CxBadge,
   CxBanner,
@@ -87,6 +89,7 @@ type PromptPresetsResponse = {
 
 type EditorDraft = {
   id: string | null;
+  original?: PromptPreset;
   name: string;
   description: string;
   tagsText: string;
@@ -141,10 +144,11 @@ function firstNonEmptyLine(text: string): string {
 }
 
 async function copyText(text: string): Promise<void> {
-  if (navigator.clipboard?.writeText) {
-    await navigator.clipboard.writeText(text);
+  if (typeof navigator.clipboard?.writeText === "function") {
+    if (!await tryWriteClipboardText(text)) throw new Error(t("剪贴板不可用"));
     return;
   }
+  const focus = document.activeElement;
   const textarea = document.createElement("textarea");
   textarea.value = text;
   textarea.style.position = "fixed";
@@ -152,9 +156,10 @@ async function copyText(text: string): Promise<void> {
   document.body.appendChild(textarea);
   textarea.select();
   try {
-    document.execCommand("copy");
+    if (!document.execCommand?.("copy")) throw new Error(t("剪贴板不可用"));
   } finally {
     document.body.removeChild(textarea);
+    if (focus instanceof HTMLElement) focus.focus({ preventScroll: true });
   }
 }
 
@@ -393,6 +398,7 @@ function ApplyPresetMenu({
   onApplyAgent: (agent: AgentPromptStatus, preset: PromptPreset) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const openFromEnd = useRef(false);
   const { rootRef, menuRef, menuStyle } = usePopoverLayer({
     open: open && !disabled,
     onOpenChange: setOpen,
@@ -404,11 +410,34 @@ function ApplyPresetMenu({
   const canPortal = typeof document !== "undefined" && Boolean(document.body) && typeof createPortal === "function";
   const emptyContent = !preset.content.trim();
 
+  useEffect(() => {
+    if (!open) return;
+    if (disabled) {
+      setOpen(false);
+      return;
+    }
+    if (menuStyle.visibility === "hidden") return;
+    const items = menuRef.current?.querySelectorAll<HTMLButtonElement>("button:enabled");
+    if (items?.length) items[openFromEnd.current ? items.length - 1 : 0].focus();
+  }, [open, disabled, menuRef, menuStyle.visibility]);
+
   const popover =
     open && !disabled ? (
       <div
         aria-label={tf("将「{0}」应用到目标 Agent", [preset.name])}
         className="cx-prompts-apply-menu"
+        onKeyDown={(event) => {
+          if (event.key === "Tab") {
+            setOpen(false);
+            rootRef.current?.querySelector("button")?.focus();
+            return;
+          }
+          if (!isSelectNavKey(event.key)) return;
+          event.preventDefault();
+          const items = [...event.currentTarget.querySelectorAll("button")];
+          const current = items.findIndex((item) => item === document.activeElement);
+          items[moveActiveOption(items.map((item) => item.disabled), current, event.key)]?.focus();
+        }}
         ref={menuRef}
         role="menu"
         style={menuStyle}
@@ -454,7 +483,16 @@ function ApplyPresetMenu({
         aria-haspopup="menu"
         className="cx-secondary cx-prompts-apply-trigger"
         disabled={disabled || !agents.length}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          openFromEnd.current = false;
+          setOpen((prev) => !prev);
+        }}
+        onKeyDown={(event) => {
+          if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+          event.preventDefault();
+          openFromEnd.current = event.key === "ArrowUp";
+          setOpen(true);
+        }}
       >
         <span>{t("应用到…")}</span>
         <ChevronDown aria-hidden="true" size={13} />
@@ -465,91 +503,138 @@ function ApplyPresetMenu({
 }
 
 /** 全局系统提示词预设管理页。 */
-export function PromptsPage({ notify }: { notify?: (message: string) => void }) {
-  const [presets, setPresets] = useState<PromptPreset[]>([]);
+export function PromptsPage({ notify, onDirtyChange }: {
+  notify?: (message: string, status: "ok" | "failed") => void;
+  onDirtyChange?: (dirty: boolean, saving: boolean) => void;
+}) {
+  const [presets, setPresets] = useState<PromptPreset[] | null>(null);
   const [agents, setAgents] = useState<AgentPromptStatus[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [acting, setActing] = useState(false);
   const [query, setQuery] = useState("");
 
   // 每个 Agent 下拉框的草稿选择：切换下拉选项绝不直接写盘，必须点右侧「应用 / 清除」按钮才落盘。
   const [draftSelections, setDraftSelections] = useState<Record<string, string>>({});
 
   // 右侧滑出编辑器抽屉状态
-  const [editor, setEditor] = useState<EditorDraft | null>(null);
+  const [editor, setEditor] = useState<(EditorDraft & { initial: EditorDraft }) | null>(null);
   const [editorMode, setEditorMode] = useState<"edit" | "preview">("edit");
   const [editorError, setEditorError] = useState("");
   const [savingPreset, setSavingPreset] = useState(false);
+  const pending = loading || acting || savingPreset;
+  const busy = pending || presets === null;
+  const dirty = editor !== null && (editor.name !== editor.initial.name || editor.description !== editor.initial.description
+    || editor.tagsText !== editor.initial.tagsText || editor.content !== editor.initial.content);
+  useLayoutEffect(() => {
+    onDirtyChange?.(dirty, savingPreset);
+    return () => onDirtyChange?.(false, false);
+  }, [dirty, savingPreset, onDirtyChange]);
 
   // Agent 全文预览抽屉状态
   const [previewAgentId, setPreviewAgentId] = useState<string | null>(null);
   const [previewTab, setPreviewTab] = useState<"full" | "managed">("full");
 
   const lockRef = useRef(false);
+  const reloadPending = useRef(false);
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
 
-  const emitNotice = useCallback((message: string) => {
-    notifyRef.current?.(message);
+  const emitNotice = useCallback((message: string, status: "ok" | "failed" = "ok") => {
+    notifyRef.current?.(message, status);
   }, []);
 
   const syncPayload = useCallback((result: PromptPresetsResponse) => {
-    if (Array.isArray(result.presets)) setPresets(result.presets);
+    if (Array.isArray(result.presets)) {
+      setPresets(result.presets);
+      // 预设可能已在其他窗口删除或清空，不能让占位文字对应一个仍然可写的旧 ID。
+      const available = new Set(result.presets.filter((preset) => preset.content.trim()).map((preset) => preset.id));
+      setDraftSelections((prev) => Object.fromEntries(Object.entries(prev).filter(([id, value]) => {
+        const agent = result.agents?.find((item) => item.agent === id);
+        if (value === CLEAR_MANAGED_VALUE) return agent?.hasManagedBlock;
+        return value !== agent?.activePresetId && available.has(value);
+      })));
+    }
     if (Array.isArray(result.agents)) setAgents(result.agents);
   }, []);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (): Promise<void> => {
+    if (lockRef.current) {
+      reloadPending.current = true;
+      return;
+    }
+    reloadPending.current = false;
+    lockRef.current = true;
     setLoading(true);
     setLoadError("");
     try {
       const result = await invoke<PromptPresetsResponse>("prompt_presets_request", {
         action: "load",
       });
+      if (!Array.isArray(result.presets) || !Array.isArray(result.agents)) {
+        throw new Error(t("读取系统提示词预设失败"));
+      }
       syncPayload(result);
     } catch (error) {
-      const message = formatError(error);
-      setLoadError(message);
-      emitNotice(tf("读取系统提示词失败：{0}", [message]));
+      setLoadError(formatError(error) || t("读取系统提示词预设失败"));
     } finally {
+      lockRef.current = false;
       setLoading(false);
+      if (reloadPending.current) void loadData();
     }
-  }, [emitNotice, syncPayload]);
+  }, [syncPayload]);
 
   useEffect(() => {
+    const onRestore = (event: Event) => {
+      if (!(event as CustomEvent<BackendSettingsChangedDetail>).detail?.promptPresetsChanged) return;
+      setDraftSelections({});
+      void loadData();
+    };
+    window.addEventListener(BACKEND_SETTINGS_CHANGED_EVENT, onRestore);
     void loadData();
+    return () => window.removeEventListener(BACKEND_SETTINGS_CHANGED_EVENT, onRestore);
   }, [loadData]);
 
   const runAction = useCallback(
     async <T,>(task: () => Promise<T>): Promise<T | null> => {
       if (lockRef.current) return null;
       lockRef.current = true;
-      setBusy(true);
+      setActing(true);
       try {
         return await task();
       } catch (error) {
-        emitNotice(formatError(error));
+        emitNotice(formatError(error), "failed");
+        reloadPending.current = true;
         return null;
       } finally {
         lockRef.current = false;
-        setBusy(false);
+        setActing(false);
+        if (reloadPending.current) void loadData();
       }
     },
-    [emitNotice],
+    [emitNotice, loadData],
   );
 
   const presetById = useMemo(() => {
     const map = new Map<string, PromptPreset>();
-    for (const preset of presets) map.set(preset.id, preset);
+    for (const preset of presets ?? []) map.set(preset.id, preset);
     return map;
   }, [presets]);
 
   const filteredPresets = useMemo(
     () =>
-      presets.filter((preset) =>
+      (presets ?? []).filter((preset) =>
         matchesManagementQuery([preset.name, preset.description, ...preset.tags], query),
       ),
     [presets, query],
+  );
+
+  const currentPreset = editor?.id ? presetById.get(editor.id) : undefined;
+  const original = editor?.original;
+  const presetChanged = original && (
+    !currentPreset || currentPreset.updatedAtMs !== original.updatedAtMs ||
+    currentPreset.name !== original.name || currentPreset.description !== original.description ||
+    currentPreset.content !== original.content || JSON.stringify(currentPreset.tags) !== JSON.stringify(original.tags)
   );
 
   const previewAgent = useMemo(
@@ -560,38 +645,34 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
   const openEditor = (preset?: PromptPreset) => {
     setEditorError("");
     setEditorMode("edit");
-    if (preset) {
-      setEditor({
-        id: preset.id,
-        name: preset.name,
-        description: preset.description,
-        tagsText: preset.tags.join(", "),
-        content: preset.content,
-      });
-    } else {
-      setEditor({
-        id: null,
-        name: "",
-        description: "",
-        tagsText: "",
-        content: "",
-      });
-    }
+    const draft = {
+      id: preset?.id ?? null,
+      original: preset,
+      name: preset?.name ?? "",
+      description: preset?.description ?? "",
+      tagsText: preset?.tags.join(", ") ?? "",
+      content: preset?.content ?? "",
+    };
+    setEditor({ ...draft, initial: draft });
   };
 
-  const closeEditor = () => {
-    if (savingPreset) return;
+  const closeEditor = async () => {
+    if (!editor || savingPreset) return;
+    if (dirty && !(await appConfirm(t("有未保存的修改，关闭后会丢失。"), {
+      title: t("放弃修改？"), confirmText: t("放弃修改"), danger: true,
+    }))) return;
     setEditor(null);
     setEditorError("");
   };
 
   const handleSavePreset = async () => {
-    if (!editor || savingPreset) return;
+    if (!editor || lockRef.current || presetChanged) return;
     const trimmedName = editor.name.trim();
     if (!trimmedName) {
       setEditorError(t("请填写预设名称。"));
       return;
     }
+    lockRef.current = true;
     setSavingPreset(true);
     setEditorError("");
     try {
@@ -599,6 +680,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         action: "upsert",
         payload: {
           id: editor.id ?? undefined,
+          expectedPreset: editor.original,
           name: trimmedName,
           description: editor.description.trim(),
           content: editor.content,
@@ -613,11 +695,12 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       );
       setEditor(null);
     } catch (error) {
-      const message = formatError(error);
-      setEditorError(message);
-      emitNotice(tf("保存预设失败：{0}", [message]));
+      setEditorError(tf("保存预设失败：{0}", [formatError(error)]));
+      reloadPending.current = true;
     } finally {
+      lockRef.current = false;
       setSavingPreset(false);
+      if (reloadPending.current) void loadData();
     }
   };
 
@@ -652,16 +735,9 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
     await runAction(async () => {
       const result = await invoke<PromptPresetsResponse>("prompt_presets_request", {
         action: "delete",
-        payload: { id: preset.id },
+        payload: { id: preset.id, expectedPreset: preset },
       });
       syncPayload(result);
-      setDraftSelections((prev) => {
-        const next = { ...prev };
-        for (const [agentKey, selected] of Object.entries(next)) {
-          if (selected === preset.id) delete next[agentKey];
-        }
-        return next;
-      });
       emitNotice(tf("已删除预设「{0}」", [preset.name]));
     });
   };
@@ -673,6 +749,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         payload: {
           agent: agent.agent,
           presetId,
+          expectedPreset: presetId ? presetById.get(presetId) : undefined,
         },
       });
       syncPayload(result);
@@ -711,6 +788,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         action: "buildShareLink",
         payload: {
           id: preset.id,
+          expectedPreset: preset,
           agents: activeAgents,
         },
       });
@@ -726,25 +804,18 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
       await copyText(text);
       emitNotice(tf("已复制{0}", [label]));
     } catch (error) {
-      emitNotice(tf("复制失败：{0}", [formatError(error)]));
+      emitNotice(tf("复制失败：{0}", [formatError(error)]), "failed");
     }
   };
 
-  const agentSelectOptions = useMemo<AppSelectOption<string>[]>(() => {
-    const items: AppSelectOption<string>[] = presets.map((preset) => ({
+  const agentSelectOptions = useMemo<AppSelectOption<string>[]>(() =>
+    (presets ?? []).map((preset) => ({
       value: preset.id,
       label: preset.name,
       hint: preset.description || undefined,
       disabled: !preset.content.trim(),
       title: !preset.content.trim() ? t("预设内容为空，暂不可应用") : preset.description || preset.name,
-    }));
-    items.push({
-      value: CLEAR_MANAGED_VALUE,
-      label: t("清除托管段"),
-      hint: t("仅移除 Codex++ 托管区块，保留你手写的全部内容"),
-    });
-    return items;
-  }, [presets]);
+    })), [presets]);
 
   const editorTagPreview = useMemo(
     () => (editor ? parseTagsInput(editor.tagsText) : []),
@@ -757,8 +828,8 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         icon={<FileText size={20} strokeWidth={1.5} />}
         title={t("提示词")}
         actions={<>
-          <button aria-label={t("刷新")} className="mg-icon-button" disabled={loading || busy} onClick={() => void loadData()} title={t("刷新")} type="button">
-            <RefreshCw size={15} />
+          <button aria-label={t("刷新")} className="mg-icon-button" disabled={pending} onClick={() => void loadData()} title={t("刷新")} type="button">
+            <RefreshCw className={loading ? "animate-spin" : undefined} size={15} />
           </button>
           <PageButton disabled={busy} onClick={() => openEditor()} primary>
             <Plus size={14} />
@@ -767,52 +838,54 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
         </>}
       />
 
-      <CxToolbar
+      {presets && <CxToolbar
         onQuery={setQuery}
         placeholder={t("搜索预设名称、简介或标签")}
         query={query}
-      />
+      />}
 
       {loadError ? (
         <CxBanner
-          detail={loadError}
+          detail={loadError === t("读取系统提示词预设失败") ? undefined : loadError}
           icon={<TriangleAlert size={16} />}
-          title={t("读取系统提示词预设失败")}
+          title={<span role="alert">{t("读取系统提示词预设失败")}</span>}
           tone="warn"
         >
-          <PageButton disabled={loading} onClick={() => void loadData()}>
+          <PageButton disabled={pending} onClick={() => void loadData()}>
             {t("重试")}
           </PageButton>
         </CxBanner>
       ) : null}
 
-      {/* 第一节：各 Agent 当前提示词 */}
-      <CxSection count={agents.length} title={t("各 Agent 当前提示词")}>
+      {/* 搜索只匹配预设。清空时恢复各 Agent 尚未应用的选择。 */}
+      {loading && !presets ? <CxCard><CxLoading label={t("正在读取系统提示词预设库…")} rows={5} /></CxCard> : null}
+      {presets && !query.trim() && <CxSection count={agents.length} title={t("各 Agent 当前提示词")}>
         <p className="cx-prompts-subtitle">
           {t("仅更新文件内的 Codex++ 托管区块，保留你手写的全部提示词与拓展指令，改写前自动备份")}
         </p>
         <CxCard>
-          {loading && !agents.length ? (
-            <CxLoading label={t("正在读取各 Agent 的全局提示词状态…")} rows={5} />
-          ) : (
-            agents.map((agent) => {
+          {agents.map(
+            (agent) => {
               const currentValue = agent.activePresetId ?? UNSET_VALUE;
               const selectedValue = draftSelections[agent.agent] ?? currentValue;
               const hasCustomContent = Boolean(agent.userContentPreview.trim());
               const activePreset = agent.activePresetId ? presetById.get(agent.activePresetId) : undefined;
               const isOutOfSync = Boolean(
-                activePreset &&
+                activePreset?.content.trim() &&
                   agent.hasManagedBlock &&
                   activePreset.content.trim() !== (agent.managedContent ?? "").trim(),
               );
 
               const isSelectingClear = selectedValue === CLEAR_MANAGED_VALUE;
-              const hasPendingChange =
-                selectedValue !== currentValue &&
-                !(isSelectingClear && !agent.hasManagedBlock);
-              const canCommit =
-                (hasPendingChange && selectedValue !== UNSET_VALUE) ||
-                (!hasPendingChange && isOutOfSync && Boolean(agent.activePresetId));
+              const hasPendingChange = selectedValue !== currentValue;
+              const canCommit = hasPendingChange || isOutOfSync;
+              const options = [...agentSelectOptions];
+              if (agent.hasManagedBlock) options.push({
+                value: CLEAR_MANAGED_VALUE,
+                label: t("清除托管段"),
+                hint: t("仅移除 Codex++ 托管区块，保留你手写的全部内容"),
+              });
+              if (hasPendingChange) options.push({ value: UNSET_VALUE, label: t("取消选择") });
 
               const commitLabel = isSelectingClear
                 ? t("清除")
@@ -855,7 +928,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                     </CxStatusIcon>
                   }
                   key={agent.agent}
-                  onClick={() => {
+                  onClick={busy ? undefined : () => {
                     setPreviewTab("full");
                     setPreviewAgentId(agent.agent);
                   }}
@@ -865,15 +938,17 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                     <AppSelect
                       ariaLabel={tf("为 {0} 选择提示词预设", [agent.label])}
                       className="cx-prompts-agent-select"
-                      disabled={busy}
+                      disabled={busy || !options.length}
                       menuWidth={240}
                       onChange={(nextValue) => {
-                        setDraftSelections((prev) => ({
-                          ...prev,
-                          [agent.agent]: nextValue,
-                        }));
+                        setDraftSelections((prev) => {
+                          const next = { ...prev };
+                          if (nextValue === UNSET_VALUE || nextValue === currentValue) delete next[agent.agent];
+                          else next[agent.agent] = nextValue;
+                          return next;
+                        });
                       }}
-                      options={agentSelectOptions}
+                      options={options}
                       placeholder={
                         agent.hasManagedBlock ? t("已有托管段（未关联预设）") : t("选择提示词预设…")
                       }
@@ -885,19 +960,16 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                       data-dirty={canCommit || undefined}
                       disabled={busy || !canCommit}
                       onClick={() => {
-                        const targetPresetId = isSelectingClear
-                          ? null
-                          : selectedValue === UNSET_VALUE
-                            ? agent.activePresetId
-                            : selectedValue;
-                        handleApplyToAgent(agent, targetPresetId);
+                        handleApplyToAgent(agent, isSelectingClear ? null : selectedValue);
                       }}
                       title={
                         canCommit
                           ? isSelectingClear
                             ? t("点击清除该文件的 Codex++ 托管区块（改写前自动备份）")
                             : t("点击将所选预设写入该文件的 Codex++ 托管区块（改写前自动备份）")
-                          : t("先在左侧选择预设或「清除托管段」，再点击应用")
+                          : agent.hasManagedBlock
+                            ? t("先在左侧选择预设或「清除托管段」，再点击应用")
+                            : presets.length ? t("选择提示词预设…") : t("还没有提示词预设")
                       }
                     >
                       {commitLabel}
@@ -929,17 +1001,15 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                   </div>
                 </CxRow>
               );
-            })
+            }
           )}
         </CxCard>
-      </CxSection>
+      </CxSection>}
 
       {/* 第二节：提示词预设库 */}
-      <CxSection count={filteredPresets.length} title={t("提示词预设库")}>
+      {presets && <CxSection count={filteredPresets.length} title={t("提示词预设库")}>
         <CxCard>
-          {loading && !presets.length ? (
-            <CxLoading label={t("正在读取系统提示词预设库…")} rows={3} />
-          ) : !presets.length ? (
+          {!presets.length ? (
             <CxEmpty
               detail={t(
                 "创建可复用的全局系统提示词预设，按需写入不同 Agent 的托管区块，并支持一键生成分享导入链接。",
@@ -995,7 +1065,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
                     </CxStatusIcon>
                   }
                   key={preset.id}
-                  onClick={() => openEditor(preset)}
+                  onClick={busy ? undefined : () => openEditor(preset)}
                   title={preset.name}
                 >
                   <div className="cx-prompts-preset-controls">
@@ -1035,7 +1105,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
             })
           )}
         </CxCard>
-      </CxSection>
+      </CxSection>}
 
       {/* 右侧滑出抽屉：新建 / 编辑预设 */}
       {editor ? (
@@ -1044,11 +1114,12 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
           dismissOnBackdrop={false}
           footer={
             <>
+              {editorError ? <p className="cx-prompts-editor-error" role="alert">{editorError}</p> : null}
               <Action disabled={savingPreset} onClick={closeEditor}>
                 {t("取消")}
               </Action>
               <Action
-                disabled={savingPreset || !editor.name.trim()}
+                disabled={busy || !!presetChanged || !editor.name.trim()}
                 onClick={() => void handleSavePreset()}
                 primary
               >
@@ -1063,8 +1134,35 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
             {t("保存仅更新 Codex++ 预设库，不会自动改写任何 Agent 磁盘上的提示词文件。")}
           </p>
 
+          {presetChanged && (
+            <CxBanner
+              title={currentPreset ? t("预设已有新版本，当前草稿已保留。") : t("预设已删除，当前草稿已保留。")}
+              tone="warn"
+            >
+              {currentPreset && (
+                <details>
+                  <summary>{tf("查看当前版本「{0}」", [currentPreset.name])}</summary>
+                  <p>{currentPreset.description}</p>
+                  <p>{currentPreset.tags.join(", ")}</p>
+                  <RawPromptFileView content={currentPreset.content} />
+                </details>
+              )}
+              <PageButton
+                disabled={busy}
+                onClick={() => {
+                  setEditor({ ...editor, id: null, original: undefined });
+                  setEditorError("");
+                }}
+              >
+                {t("将草稿转为新预设")}
+              </PageButton>
+            </CxBanner>
+          )}
+
           <Field label={t("预设名称")}>
             <input
+              data-autofocus=""
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, name: event.target.value })}
               placeholder={t("例如：中文严谨工程规范")}
               required
@@ -1074,6 +1172,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
 
           <Field label={t("简介（可选）")}>
             <input
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, description: event.target.value })}
               placeholder={t("简述该预设的适用场景或规则重点")}
               value={editor.description}
@@ -1082,6 +1181,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
 
           <Field hint={t("多个标签用逗号分隔，例如：chinese, engineering, rust")} label={t("标签（可选）")}>
             <input
+              disabled={savingPreset}
               onChange={(event) => setEditor({ ...editor, tagsText: event.target.value })}
               placeholder="chinese, engineering"
               value={editor.tagsText}
@@ -1133,6 +1233,7 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
               <textarea
                 aria-label={t("提示词内容（Markdown）")}
                 className="mg-code cx-prompts-editor-textarea"
+                disabled={savingPreset}
                 onChange={(event) => setEditor({ ...editor, content: event.target.value })}
                 placeholder={t("# 角色与规范\n\n- 默认使用中文回复\n- 改动前先核对上下文…")}
                 rows={16}
@@ -1154,11 +1255,6 @@ export function PromptsPage({ notify }: { notify?: (message: string) => void }) 
             </div>
           </section>
 
-          {editorError ? (
-            <p className="mg-form-error" role="alert">
-              {editorError}
-            </p>
-          ) : null}
         </ManagementDrawer>
       ) : null}
 

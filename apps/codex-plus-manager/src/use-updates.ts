@@ -1,26 +1,35 @@
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import type {
   SettingsResult,
   TaskProgress,
   UpdateDownloadState,
   UpdateResult,
 } from "./app-types";
-import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, updatePreferencesFrom } from "./update-notification";
+import { UPDATE_CHECK_INTERVAL_MS, UpdateNotifications, hasUpdateAsset, updateAssetKey, updatePreferencesFrom } from "./update-notification";
 import { t } from "@/i18n";
 import { isSuccessStatus, normalizeSettings, stringifyError } from "./app-shared";
 import { listen } from "@tauri-apps/api/event";
 import type { UpdateProgressEvent } from "./app-support";
 import type { AppCore } from "./app-core";
+import { rebaseSettingsReceipt } from "./settings-rebase";
 
-export type UpdatesDeps = Pick<AppCore, "settings" | "call" | "showNotice" | "setSettings" | "setSettingsForm" | "run">;
+export type UpdatesDeps = Pick<AppCore, "settings" | "call" | "showNotice" | "setSettings" | "setSettingsForm" | "run"> & {
+  settingsRef: RefObject<SettingsResult | null>;
+};
+
+type BackgroundDownload = { done: Promise<void>; state: UpdateDownloadState };
+type BackgroundProgress = UpdateProgressEvent & { version: string; assetName: string; assetSha256?: string | null };
 
 /** 应用更新：检查、后台下载、安装与更新提示。 */
-export function useUpdates({ settings, call, showNotice, setSettings, setSettingsForm, run }: UpdatesDeps) {
+export function useUpdates({ settings, settingsRef, call, showNotice, setSettings, setSettingsForm, run }: UpdatesDeps) {
   const [update, setUpdate] = useState<UpdateResult | null>(null);
   const [updatePrompt, setUpdatePrompt] = useState<UpdateResult | null>(null);
   const updateNotifications = useRef(new UpdateNotifications());
   const updateCheckPending = useRef<{ manual: boolean } | null>(null);
   const updateInstallPending = useRef(false);
+  const [updateDownload, setUpdateDownload] = useState<UpdateDownloadState | null>(null);
+  const visibleDownload = useRef<string | null>(null);
+  const updateDownloads = useRef(new Map<string, BackgroundDownload>());
   // 更新提醒偏好以已保存的设置为准；草稿里的开关等自动保存落盘后才生效。
   const savedUpdateChannel = useRef<string | null>(null);
   useEffect(() => {
@@ -30,15 +39,13 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
     // 切换通道后，不再展示、复用或自动下载旧通道的检查结果。
     if (savedUpdateChannel.current !== null && savedUpdateChannel.current !== channel) {
       updateCheckPending.current = null;
+      visibleDownload.current = null;
+      setUpdateDownload(null);
       setUpdate(null);
       setUpdatePrompt(null);
     }
     savedUpdateChannel.current = channel;
   }, [settings]);
-  const [updateDownload, setUpdateDownload] = useState<UpdateDownloadState | null>(null);
-  const updateDownloadPending = useRef<string | null>(null);
-  /** 正在进行的后台下载：点「安装」时先等它下完，不再并行下第二份（两份同时写同一个文件会坏）。 */
-  const updateDownloadPromise = useRef<Promise<void> | null>(null);
   const [updateInstallProgress, setUpdateInstallProgress] = useState<TaskProgress>({
     active: false,
     percent: 0,
@@ -96,7 +103,7 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
   };
 
   // 「跳过此版本」：本次会话立即生效，并只把这一个键写进 settings.json；
-  // 写完只合并该键和版本号，别处没保存的草稿保持不动。
+  // 回执可能还包含刚轮换的凭据，保留其它本地编辑。
   const skipUpdateVersion = async (version: string) => {
     updateNotifications.current.skipVersion(version);
     setUpdatePrompt(null);
@@ -107,15 +114,20 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
         return;
       }
       const fresh = normalizeSettings(result.settings);
+      const observed = settingsRef.current?.settings;
+      const previous = normalizeSettings(settings?.settings ?? observed ?? result.settings);
       setSettings(result);
-      setSettingsForm((current) => ({ ...current, updateSkippedVersion: fresh.updateSkippedVersion, revision: fresh.revision }));
+      setSettingsForm((current) => ({
+        ...rebaseSettingsReceipt(normalizeSettings(current), previous, fresh, observed && normalizeSettings(observed)),
+        updateSkippedVersion: fresh.updateSkippedVersion,
+      }));
     } catch (error) {
       showNotice(t("跳过此版本"), stringifyError(error), "failed");
     }
   };
 
   const releaseOf = (selected: UpdateResult | null | undefined) =>
-    selected?.latestVersion && selected.assetName && selected.assetUrl
+    hasUpdateAsset(selected)
       ? {
           version: selected.latestVersion,
           url: "",
@@ -134,36 +146,61 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
    */
   const downloadUpdateInBackground = async (result: UpdateResult) => {
     const release = releaseOf(result);
-    if (!result.updateAvailable || !release) return;
+    if (!result.updateAvailable || !release) {
+      visibleDownload.current = null;
+      setUpdateDownload(null);
+      return;
+    }
+    const key = updateAssetKey(result);
+    visibleDownload.current = key;
     if (result.downloaded) {
       setUpdateDownload({ version: release.version, state: "ready", percent: 100 });
       return;
     }
     if (!updateNotifications.current.preferencesLoaded) await ensureUpdatePreferences();
-    if (!updateNotifications.current.autoDownloadEnabled()) return;
-    if (updateDownloadPending.current === release.version || updateInstallPending.current) return;
-    updateDownloadPending.current = release.version;
-    setUpdateDownload({ version: release.version, state: "downloading", percent: null });
-    let finish = () => {};
-    updateDownloadPromise.current = new Promise<void>((resolve) => { finish = resolve; });
+    if (visibleDownload.current !== key || updateInstallPending.current) return;
+    const jobs = updateDownloads.current;
+    const existing = jobs.get(key);
+    if (existing) {
+      setUpdateDownload(existing.state);
+      return existing.done;
+    }
+    // 窗口重建后重新订阅已有任务；后端会合并下载与安装对同一文件的请求。
+    if (!result.downloading && !updateNotifications.current.autoDownloadEnabled()) {
+      setUpdateDownload(null);
+      return;
+    }
+    let finish!: () => void;
+    const job: BackgroundDownload = {
+      done: new Promise<void>((resolve) => { finish = resolve; }),
+      state: { version: release.version, state: "downloading", percent: null },
+    };
+    jobs.set(key, job);
+    setUpdateDownload(job.state);
+    const publish = (state: UpdateDownloadState) => {
+      if (jobs.get(key) !== job) return;
+      job.state = state;
+      if (visibleDownload.current === key) setUpdateDownload(state);
+    };
     let unlisten: (() => void) | null = null;
     try {
-      unlisten = await listen<UpdateProgressEvent>("update-download-progress", (event) => {
+      unlisten = await listen<BackgroundProgress>("update-download-progress", (event) => {
         const progress = event.payload;
-        setUpdateDownload({ version: release.version, state: "downloading", percent: progress.stage === "downloading" ? progress.percent ?? null : 100 });
+        if (progress.version !== release.version || progress.assetName !== release.asset_name ||
+            (progress.assetSha256 ?? null) !== release.asset_sha256) return;
+        publish({ version: release.version, state: "downloading", percent: progress.stage === "downloading" ? progress.percent ?? null : 100 });
       });
-      const downloaded = await call<UpdateResult>("download_update", { release });
+      const downloaded = await call<UpdateResult>("download_update", { release, waitOnly: result.downloading === true });
       if (isSuccessStatus(downloaded.status)) {
-        setUpdateDownload({ version: release.version, state: "ready", percent: 100 });
-        setUpdate((current) => (current?.latestVersion === release.version ? { ...current, downloaded: true } : current));
+        publish({ version: release.version, state: "ready", percent: 100 });
+        setUpdate((current) => current && updateAssetKey(current) === key ? { ...current, downloaded: true, downloading: false } : current);
       } else {
-        setUpdateDownload({ version: release.version, state: "failed", percent: null, message: downloaded.message });
+        publish({ version: release.version, state: "failed", percent: null, message: downloaded.message });
       }
     } catch (error) {
-      setUpdateDownload({ version: release.version, state: "failed", percent: null, message: stringifyError(error) });
+      publish({ version: release.version, state: "failed", percent: null, message: stringifyError(error) });
     } finally {
-      updateDownloadPending.current = null;
-      updateDownloadPromise.current = null;
+      if (jobs.get(key) === job) jobs.delete(key);
       finish();
       unlisten?.();
     }
@@ -177,14 +214,15 @@ export function useUpdates({ settings, call, showNotice, setSettings, setSetting
       return;
     }
     updateInstallPending.current = true;
+    const background = updateDownloads.current.get(updateAssetKey(selectedUpdate));
     setUpdateInstallProgress({
       active: true,
       percent: 0,
       indeterminate: true,
-      message: updateDownloadPromise.current ? t("正在等后台下载完成…") : t("正在准备下载安装包…"),
+      message: background ? t("正在等后台下载完成…") : t("正在准备下载安装包…"),
     });
     // 后台还在下这个版本：等它下完，perform_update 会直接用下好的安装包。
-    if (updateDownloadPromise.current) await updateDownloadPromise.current;
+    if (background) await background.done;
     const fallbackTimer = window.setTimeout(() => {
       setUpdateInstallProgress((current) =>
         current.active && current.indeterminate

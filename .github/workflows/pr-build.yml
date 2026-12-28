@@ -157,6 +157,29 @@ jobs:
         if: matrix.run_tests
         run: node scripts/assemble-native-browser-inspector.mjs --check
 
+      - name: Packaging and maintenance regression tests
+        if: matrix.run_tests
+        shell: bash
+        run: >-
+          node --test
+          scripts/tests/release-meta.test.mjs
+          scripts/tests/release-assets.test.mjs
+          scripts/tests/local-build-processes.test.mjs
+          scripts/tests/maintenance.test.mjs
+          scripts/tests/i18n-scan.test.mjs
+
+      - name: Check i18n dictionary coverage
+        if: matrix.run_tests
+        shell: pwsh
+        run: |
+          $report = node tools/i18n-verify.mjs --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $counts = $report | ConvertFrom-Json
+          if ($null -eq $counts.missing -or $counts.missing -ne 0 -or
+              $null -eq $counts.stale -or $counts.stale -lt 0 -or $counts.stale % 1 -ne 0) {
+            throw "词典扫描结果无效：$report"
+          }
+
       - name: TypeScript check
         if: matrix.run_tests
         working-directory: apps/codex-plus-manager
@@ -199,6 +222,12 @@ jobs:
           New-Item -ItemType Directory -Force dist/windows/app | Out-Null
           Copy-Item target/release/codex-plus-plus.exe dist/windows/app/
           if ((Get-ChildItem dist/windows/app -Filter *.exe).Count -ne 1) { throw "Windows 安装包必须只有一个应用程序。" }
+
+      - name: Test extension panel in WebView2
+        # #3978：常规构建复用集成测试生成的内嵌前端程序，手动打包时直接验收安装包中的程序。
+        if: matrix.run_tests && !inputs.rust_test_filter
+        timeout-minutes: 2
+        run: node scripts/test-extension-panel.mjs ${{ github.event_name == 'workflow_dispatch' && 'dist/windows/app' || 'target/debug' }}/codex-plus-plus.exe
 
       - name: Build Windows installer
         if: github.event_name == 'workflow_dispatch'

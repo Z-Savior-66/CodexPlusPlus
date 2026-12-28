@@ -1509,6 +1509,8 @@ let askAnswer = null; const asks = []; const codexPlusAsk = async (question) => 
 const showToast = () => {}; const reloadUserScriptsAfterChange = async () => { calls.push(["reload"]); };
 // 排序菜单开合会挂 / 摘 window 上的按键监听、找菜单节点；这里只需要它们存在。
 const window = { addEventListener() {}, removeEventListener() {} };
+const codexPlusTranslationProfile = () => null;
+${segment(renderer, "  function codexPlusTf(", "  // 供打包分片")}
 ${segment(renderer, "  function codexPlusPackagePermissionLines(", "  async function installPackageFromMarket(")}
 ${segment(renderer, "  const codexPlusExtensionSources = {", "  // ── 事件 ──")}
 ${segment(renderer, "  function codexPlusDshPluginById(", "  // ── 拓展页分栏到此为止 ──")}`
@@ -1531,6 +1533,7 @@ return {
   sources: codexPlusExtensionSources, calls, responses, asks,
   answer(value) { askAnswer = value; },
   click(target) { return handleCodexPlusExtensionSourcesClick(target); },
+  input(target) { return handleCodexPlusExtensionSourcesInput(target); },
   load(filter, force) { codexPlusExtensionSourceEnsureLoaded(filter, force); },
   configure(scripts, market, options = {}) {
     codexPlusUserScripts = { scripts }; codexPlusUserScriptsLoaded = options.userLoaded ?? true;
@@ -1544,6 +1547,7 @@ return {
       nav: () => string; overview: () => string; detail: () => string;
       configure: (scripts: Record<string, unknown>[], market: Record<string, unknown>[], options?: Record<string, unknown>) => void;
       sources: Record<string, any>; calls: unknown[][]; responses: Record<string, unknown>; asks: any[];
+      input: (target: unknown) => boolean;
       answer: (value: unknown) => void; click: (target: unknown) => boolean; load: (filter: string, force?: boolean) => void;
     };
   }
@@ -2187,13 +2191,55 @@ return {
     runtime.click(fakeTarget({ "data-codex-dsh-import": "true" }));
     await settle(); await settle();
     assert.deepEqual(runtime.calls.at(-1)?.[1], { action: "import", payload: { source: "dsh-new" } });
+    assert.match(runtime.asks.at(-1).message, /来源：dsh-new/);
     assert.equal(runtime.sources.dsh.source, "");
+
+    const pending = { ...plugin, owner: "user:kit", disabledRows: ["main"], toolCount: 0, companion: null,
+      report: { stale: true, rows: [{ id: "main", kind: "plugin", status: "disabled", tools: [] }] } };
+    runtime.responses["/extension-market/dsh:set_row_enabled"] = {
+      ...snapshot("设置已保存，重新分析失败"), partialFailure: true, plugins: [pending],
+    };
+    runtime.click(fakeTarget({ "data-codex-dsh-row-toggle": "word", "data-codex-dsh-row": "main", "data-enabled": "false" }));
+    await settle();
+    assert.equal(runtime.sources.dsh.notice.tone, "error");
+    html = runtime.overview();
+    assert.match(html, /待重新分析/);
+    assert.match(html, /启用此行/);
+    assert.match(html, /请在拓展「user:kit」中管理启停和移除/);
+    assert.doesNotMatch(html, /data-codex-dsh-toggle=|data-codex-dsh-action="remove"|count_words/);
 
     // 老版本管理器没有这条宿主路由：说清楚要新版。
     runtime.responses["/extension-market/dsh:reinspect"] = { status: "failed", message: "Unknown bridge path" };
     runtime.click(fakeTarget({ "data-codex-dsh-action": "reinspect", "data-codex-dsh-id": "word" }));
     await settle(); await settle();
     assert.match(runtime.sources.dsh.notice.text, /需要新版 Codex\+\+ 管理工具/);
+  });
+
+  it("DSH 只允许从刚刚成功读取的索引导入，并在确认框展示实际来源", async () => {
+    const runtime = extensionRuntime(renderer, { sources: true });
+    runtime.configure([], [], { filter: "dsh" });
+    const setUrl = (value: string) => runtime.input({ ...fakeTarget({ "data-codex-dsh-index-url": "true" }), value });
+    const browse = () => runtime.click(fakeTarget({ "data-codex-dsh-browse": "true" }));
+    const select = () => runtime.click(fakeTarget({ "data-codex-dsh-import-index": "0" }));
+    const action = "/extension-market/dsh:browse_index";
+    runtime.responses[action] = { entries: [{ title: "Example", source: "example@1" }] };
+    setUrl("https://a.invalid/index");
+    browse();
+    await settle();
+    assert.match(runtime.overview(), /data-codex-dsh-import-index="0"/);
+    select();
+    await settle();
+    assert.match(runtime.asks.at(-1).message, /来源：example@1/);
+    setUrl("https://b.invalid/index");
+    assert.doesNotMatch(runtime.overview(), /data-codex-dsh-import-index/);
+    runtime.responses[action] = { status: "failed", message: "index B unavailable" };
+    browse();
+    await settle();
+    select();
+    await settle();
+    assert.equal(runtime.asks.length, 1);
+    assert.match(runtime.overview(), /index B unavailable/);
+    assert.doesNotMatch(runtime.overview(), /Example/);
   });
 
   it("installs curated packages through prepare → confirm → install and discards on cancel", async () => {
@@ -2291,7 +2337,7 @@ return { refresh: refreshCodexPlusExtensionsView, selection: () => codexPlusExte
   it("preserves sponsor logos, destinations and highlights in the native recommendation list", async () => {
     const logo = await readFile(new URL("../../../docs/images/sponsor-runapi.png", import.meta.url));
     const image = `data:image/png;base64,${logo.toString("base64")}`;
-    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
+    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "var codexPlusProviderEditing = (", "// 结束 codexPlusProviderEditing")}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
 return {
   render: renderCodexPlusAds,
   set(payload, loaded = true) { codexPlusAds = normalizeCodexPlusAds(payload); codexPlusAdsLoaded = loaded; return codexPlusAds; }
@@ -2316,7 +2362,7 @@ return {
   });
 
   it("drops sponsor destinations that are not http(s)", async () => {
-    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
+    const runtime = new Function(`${escapeSource(renderer)}\n${segment(renderer, "var codexPlusProviderEditing = (", "// 结束 codexPlusProviderEditing")}\n${segment(renderer, "  const codexPlusAdsUrl =", "  function cacheBustCodexPlusAdUrl(")}
 return {
   render: renderCodexPlusAds,
   set(payload, loaded = true) { codexPlusAds = normalizeCodexPlusAds(payload); codexPlusAdsLoaded = loaded; return codexPlusAds; }
@@ -4486,16 +4532,21 @@ return {
  * waterfall 的短路、出错跳过语义是宿主后续挂协议中间件的基础，都要守住。
  */
 describe("拓展运行时内核", () => {
-  it("组装产物的 MCP 刷新入口核实本机 RPC 代理，拒绝远程或已断开的连接", async () => {
+  it("组装产物核实本机 RPC 代理，保留请求参数、超时与接收者，拒绝远程或已断开的连接", async () => {
     const source = await readFile(new URL("../../../assets/inject/renderer-inject.js", import.meta.url), "utf8");
     const start = source.indexOf("  function installCodexPlusBuiltinServices()");
     const end = source.indexOf("\n  }", start);
     assert.ok(start > 0 && end > start);
+    const calls: unknown[][] = [];
     const client = {
       hostId: () => {}, disposed: false, getHostId: async () => "local",
-      sendRequest(method: string) { assert.equal(this, client); return method; },
+      sendRequest(method: string, ...args: unknown[]) {
+        assert.equal(this, client);
+        calls.push([method, ...args]);
+        return method;
+      },
     };
-    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest(method: string): string } | null> };
+    const page = {} as { __codexPlusResolveLocalHostClient: () => Promise<{ hostId: string; sendRequest: typeof client.sendRequest } | null> };
     new Function("window", "codexPlusAppServerClient", "codexPlusSessionsCall", "codexPlusServices",
       "installCodexPlusLocaleWatcher", "syncCodexPlusBackendServices",
       `${source.slice(start, end + 4)}\ninstallCodexPlusBuiltinServices();`)(
@@ -4503,8 +4554,17 @@ describe("拓展运行时内核", () => {
         () => {}, { has: () => true }, () => {}, () => {},
       );
     const local = await page.__codexPlusResolveLocalHostClient();
-    assert.equal(local?.hostId, "local");
-    assert.equal(local?.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
+    assert.ok(local);
+    assert.equal(local.hostId, "local");
+    assert.equal(local.sendRequest("mcpServerStatus/list"), "mcpServerStatus/list");
+    assert.deepEqual(calls[0], ["mcpServerStatus/list"]);
+    for (const [method, timeoutMs] of [["thread/read", 5000], ["thread/sample", 45_000]] as const) {
+      const params = { threadId: "thread" };
+      const options = { timeoutMs };
+      assert.equal(local.sendRequest(method, params, options), method);
+      assert.equal(calls.at(-1)?.[1], params);
+      assert.equal(calls.at(-1)?.[2], options);
+    }
     client.getHostId = async () => "ssh:remote";
     assert.equal(await page.__codexPlusResolveLocalHostClient(), null);
     client.getHostId = async () => "local";
@@ -4549,19 +4609,11 @@ describe("拓展运行时内核", () => {
       removeItem: (key: string) => { store.delete(key); },
     };
     const api = new Function(
-      "window", "runCodexPlusExtensionCallback", "codexPlusMarkExtensionFailure", "codexPlusCurrentExtensionScriptKey",
+      "window", "codexPlusMarkExtensionFailure", "codexPlusCurrentExtensionScriptKey",
       "codexPlusRegisterExtensionItem", "codexPlusRegisterExtensionPage", "codexPlusRegisterExtensionSidePanel", "codexPlusRegisterExtensionSlot", "codexPlusRegistry", "codexPlusExtensionCall", "showToast", "localStorage", "document", "codexSessionContextService",
-      `${source}\nreturn { create: codexPlusCreateExtension, waterfall: codexPlusRunWaterfall, emit: codexPlusEmitExtensionEvent, instances: codexPlusExtensionInstances, bridge: installCodexExtensionEventBridge, requestMiddleware: codexPlusApplyExtensionRequestMiddleware, services: codexPlusServices, installBuiltins: installCodexPlusBuiltinServices, sessionItem: codexPlusSessionItem, sessionsCall: codexPlusSessionsCall };`,
+      `${rendererSource("runCodexPlusExtensionCallback")}\n${source}\nreturn { create: codexPlusCreateExtension, waterfall: codexPlusRunWaterfall, emit: codexPlusEmitExtensionEvent, instances: codexPlusExtensionInstances, bridge: installCodexExtensionEventBridge, requestMiddleware: codexPlusApplyExtensionRequestMiddleware, services: codexPlusServices, installBuiltins: installCodexPlusBuiltinServices, sessionItem: codexPlusSessionItem, sessionsCall: codexPlusSessionsCall };`,
     )(
       window,
-      (key: string, label: string, callback: () => unknown) => {
-        try {
-          return { ok: true, value: callback() };
-        } catch (error) {
-          failures.push({ scriptKey: key, message: `${label}: ${(error as Error).message}` });
-          return { ok: false, error: String(error) };
-        }
-      },
       (key: string, message: string) => failures.push({ scriptKey: key, message }),
       (itemOptions?: { scriptKey?: string }) => itemOptions?.scriptKey || window.__codexPlusUserScripts.currentKey || "",
       (kind: string, _registry: unknown, _definition: unknown, itemOptions: { scriptKey: string }) => register(kind, itemOptions),
@@ -4648,7 +4700,7 @@ describe("拓展运行时内核", () => {
       assert.equal(runs, 1);
       for (const entry of steps.values()) entry.step();
       assert.equal(runs, 2);
-      assert.ok(k.failures.some((failure) => failure.scriptKey === "user:demo" && /onScan: 坏步骤/.test(failure.message)));
+      assert.ok(k.failures.some((failure) => failure.scriptKey === "user:demo" && /onScan: Error: 坏步骤/.test(failure.message)));
       assert.throws(() => ctx.onScan("不是函数"), /onScan 需要一个函数/);
       ctx.dispose();
       assert.equal(steps.size, 0, "卸载时扫描步骤撤掉");
@@ -5717,15 +5769,7 @@ describe("extension rpc frame interception", () => {
     const rpc = await readFile(
       new URL("../../../assets/inject/renderer-inject/91-extension-rpc.js", import.meta.url), "utf8",
     );
-    const kernel = await readFile(
-      new URL("../../../assets/inject/renderer-inject/91-extension-runtime.js", import.meta.url), "utf8",
-    );
-    // 用真实的 codex/request 链实现，保证两边语义一致。
-    const waterfall = kernel.slice(kernel.indexOf("  function codexPlusIsThenable(value)"),
-      kernel.indexOf("  /** 通知所有监听者"))
-      + kernel.slice(kernel.indexOf("  function codexPlusRunWaterfall(name, value)"),
-        kernel.indexOf("  /**\n   * Codex 会话事件"));
-    assert.ok(waterfall.includes("function codexPlusRunWaterfall"));
+    const waterfall = rendererSource("codexPlusIsThenable", "codexPlusRunWaterfall", "runCodexPlusExtensionCallback");
     const sent: Frame[] = [];
     const toasts: string[] = [];
     const failures: string[] = [];
@@ -5739,18 +5783,10 @@ describe("extension rpc frame interception", () => {
     const listeners = new Map<string, Set<{ handler: Handler; scriptKey: string }>>();
     const interceptors = new Map<string, Array<{ handler: Handler; scriptKey: string; order: number; seq: number }>>();
     const api = new Function("window", "codexPlusExtensionListeners", "codexPlusExtensionInterceptors",
-      "runCodexPlusExtensionCallback", "codexPlusMarkExtensionFailure", "showToast",
+      "codexPlusMarkExtensionFailure", "showToast",
       `${waterfall}\n${rpc}\nreturn { codexPlusRpcDecode, codexPlusRpcEncode };`,
     )(
       window, listeners, interceptors,
-      (_key: string, label: string, callback: () => unknown) => {
-        try {
-          return { ok: true, value: callback() };
-        } catch (error) {
-          failures.push(`${label}: ${(error as Error).message}`);
-          return { ok: false, error };
-        }
-      },
       (_key: string, message: string) => failures.push(message),
       (message: string) => toasts.push(message),
     );
@@ -5846,6 +5882,41 @@ describe("extension rpc frame interception", () => {
     await env.settle();
     assert.equal(preSteps, 1);
     assert.equal((env.sent[2] as any)[2].start.request.input[0].length, 2);
+  });
+
+  it("保留 pre-step 原地编辑，复制的未改文字保留标注，改动文字清除旧范围", async () => {
+    const env = await runtime();
+    env.on("agent/pre-step", async (_params: unknown, next: () => Promise<any>) => {
+      const decision = await next();
+      const parts = decision.messages[0].content;
+      parts.push({ ...parts[0] });
+      parts[0].text = "改";
+      decision.messages.push({ role: "user", content: "追加" });
+      return decision;
+    });
+    env.port.postMessage(turnResolve(10));
+    await env.settle();
+    const value = env.sent[0][2] as any;
+    for (const input of [value.start.request.input, value.steer.input]) {
+      assert.deepEqual(input, [[
+        { type: "text", text: "改", text_elements: [[]] },
+        userText,
+        { type: "text", text: "追加", text_elements: [[]] },
+      ]]);
+    }
+  });
+
+  it("sendRequest 中间件原地修改嵌套参数时保留修改和原有的 capnweb 标签", async () => {
+    const env = await runtime();
+    env.intercept("codex/request", (request: any, next: (value: unknown) => unknown) => {
+      request.params.cwds.push("/extra");
+      return next(request);
+    });
+    const params = { cwds: [["/a"]], callback: ["export", -4] };
+    env.port.postMessage(["push", ["pipeline", -188, ["sendRequest"], ["hooks/list", params]]]);
+    await env.settle();
+    assert.deepEqual((env.sent[0][1] as any)[3][1], { cwds: [["/a", "/extra"]], callback: ["export", -4] });
+    assert.deepEqual(params.cwds, [["/a"]]);
   });
 
   it("applies dsh agent/request model and effort to every settings holder", async () => {
@@ -5958,12 +6029,14 @@ describe("extension rpc frame interception", () => {
   it("skips a throwing listener instead of blocking the turn", async () => {
     const env = await runtime();
     env.on("agent/pre-step", () => { throw new Error("boom"); });
+    env.on("agent/pre-step", async () => { throw new Error("async rejection"); });
     const frame = turnResolve(11);
     env.port.postMessage(frame);
     await env.settle();
     assert.equal(env.sent.length, 1);
     assert.deepEqual((env.sent[0] as any)[2].start.request.input, (frame as any)[2].start.request.input);
-    assert.ok(env.failures.some((message) => message.includes("boom")));
+    assert.equal(env.failures.filter((message) => message.includes("boom")).length, 1);
+    assert.equal(env.failures.filter((message) => message.includes("async rejection")).length, 1);
   });
 });
 
@@ -6231,5 +6304,108 @@ describe("Codex 侧注入设置项英文词表覆盖（#3335）", () => {
       check(`builtin:${builtin.id}.description`, builtin.description, builtin.descriptionEn);
     }
     assert.deepEqual(missing, [], `以下 enhancement-settings.json 条目缺少英文文案：\n${missing.join("\n")}`);
+  });
+});
+
+describe("local session recovery and archived export", () => {
+  async function fragmentRuntime(file: string, names: string[], context: Record<string, unknown>) {
+    const source = await readFile(new URL("../../../assets/inject/renderer-inject/" + file, import.meta.url), "utf8");
+    const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
+    const declarations = parsed.statements.filter((node) =>
+      ts.isFunctionDeclaration(node) && node.name && names.includes(node.name.text));
+    assert.equal(declarations.length, names.length);
+    const body = declarations.map((node) => node.getText(parsed)).join("\n");
+    return new Function(...Object.keys(context), body + "\nreturn { " + names.join(", ") + " };")(...Object.values(context));
+  }
+
+  it("keeps the undo action usable after a partial delete and a failed restore", async () => {
+    const elements: any[] = [];
+    const requests: string[] = [];
+    const reference = { session_id: "local:x", title: "Fixture", host_id: "local" };
+    const responses = [
+      { status: "partial", session_id: "x", undo_token: "one" },
+      { status: "failed" },
+      null,
+      { status: "undone" },
+    ];
+    const runtime = await fragmentRuntime("80-session-share.js", [
+      "openDeleteConfirmForRow", "sessionDeleteSkipsConfirm", "showToast",
+    ], {
+      document: {
+        body: { appendChild() {} }, querySelectorAll: () => [],
+        createElement: (tag: string) => {
+          const node = {
+            tag, dataset: {}, removed: false, setAttribute() {}, appendChild() {},
+            addEventListener(event: string, handler: () => void) { Object.assign(this, { [event]: handler }); },
+            remove() { this.removed = true; },
+          };
+          elements.push(node);
+          return node;
+        },
+      },
+      postJson: async (path: string, args: { undo_token?: string }) => {
+        requests.push(path);
+        if (path === "/undo") assert.equal(args.undo_token, "one");
+        return responses.shift();
+      },
+      window: { location: { href: "fixture" } }, codexPlusSettings: () => ({ sessionDeleteSkipConfirm: true }),
+      releaseDeleteFocus() {}, sameDeletedSessionRef: () => true, isCurrentSessionRow: () => false,
+      sessionRefFromRow: () => reference, codexPlusToastLimit: 3, codexPlusToastIcons: {},
+      layoutCodexPlusToasts() {}, setTimeout() {}, clearTimeout() {}, codexPlusToastLifetimeMs: 10,
+      refreshRecentConversationsForHost: async () => true,
+    });
+    await runtime.openDeleteConfirmForRow({ isConnected: true }, {}, reference, { preventDefault() {}, stopPropagation() {} });
+    const undo = elements.find((node) => node.tag === "button" && node.textContent === "撤销");
+    assert.ok(undo);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const pending = undo.click();
+      assert.equal(undo.disabled, true);
+      await undo.click();
+      await pending;
+      assert.equal(undo.disabled, false);
+      assert.equal(undo.removed, false);
+    }
+    await undo.click();
+    assert.equal(undo.removed, true);
+    assert.deepEqual(requests, ["/delete", "/undo", "/undo", "/undo"]);
+  });
+
+  it("uses explicit archived IDs and refuses similar titles or stale rows", async () => {
+    const requests: string[] = [];
+    let host: string | null = null;
+    let title = "Build";
+    const row = {
+      isConnected: true,
+      getAttribute: (name: string) => name === "data-app-action-sidebar-thread-host-id" ? host : null,
+      querySelector: () => ({ textContent: title, getAttribute: () => null }),
+      querySelectorAll: () => [] as unknown[],
+    };
+    const runtime = await fragmentRuntime("90-action-groups.js", [
+      "reactArchivedThreadFromNode", "archivedThreadFromRow", "archivedRefFromRow", "resolveArchivedThread",
+    ], {
+      sessionRefFromRow: () => ({ session_id: "", title: "Build UI Unarchive" }),
+      postJson: async (_: string, payload: { title: string }) => {
+        requests.push(payload.title);
+        return { session_id: "from-title", title: "Build UI" };
+      },
+    });
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    title = "Build UI";
+    const pending = runtime.resolveArchivedThread(row);
+    title = "Another";
+    assert.equal((await pending).session_id, "");
+    host = "ssh";
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { sessionId: "native", hostId: "ssh", title } } } });
+    assert.deepEqual(await runtime.resolveArchivedThread(row), { session_id: "native", host_id: "ssh", title });
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { id: "other", sessionId: "native", hostId: "ssh", title } } } });
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    host = null;
+    title = "Build UI";
+    Object.assign(row, { __reactFiber$fixture: { memoizedProps: { archivedThread: { hostId: "ssh", title } } } });
+    assert.deepEqual(await runtime.resolveArchivedThread(row), { session_id: "", host_id: "ssh", title });
+    host = "local";
+    assert.equal((await runtime.resolveArchivedThread(row)).session_id, "");
+    assert.deepEqual(requests, ["Build", "Build UI"]);
   });
 });

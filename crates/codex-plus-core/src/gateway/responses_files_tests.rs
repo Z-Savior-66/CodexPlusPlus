@@ -86,7 +86,7 @@ async fn call(method: &str, path: &str, extra: &str, body: &[u8]) -> (u16, Value
     let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
     let (mut server, _) = listener.accept().await.unwrap();
     let headers = format!("{method} {path} HTTP/1.1\r\nAuthorization: Bearer local-test-token\r\n{extra}\r\n");
-    crate::gateway::server::handle(&mut server, method, path, &headers, body, vec![], None).await.unwrap();
+    Box::pin(crate::gateway::server::handle(&mut server, method, path, &headers, body, vec![], None)).await.unwrap();
     drop(server);
     let mut answer = String::new();
     client.read_to_string(&mut answer).await.unwrap();
@@ -99,7 +99,9 @@ async fn authenticated_upload_reference_and_delete_round_trip() {
     let dir = tempfile::tempdir().unwrap();
     let _scope = GatewayPathTestScope::new(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let gateway = config(&listener);
+    let mut gateway = config(&listener);
+    gateway.providers[1].max_output_tokens = Some(512);
+    gateway.providers[1].model_max_output_tokens.insert("astra".into(), 256);
     GatewayStore::default().save(&gateway).unwrap();
     let upload_headers = headers("files-second");
     let invalid = format!("x-api-key: incorrect\r\n{upload_headers}");
@@ -120,7 +122,9 @@ async fn authenticated_upload_reference_and_delete_round_trip() {
         let path = binding_path(id).unwrap();
         let record = fs::read_to_string(&path).unwrap();
         assert!(!record.contains("test-files-second") && !record.contains("probe.mp4"));
-        let request = video(id).to_string();
+        let mut request = video(id);
+        request["max_output_tokens"] = json!(8192);
+        let request = request.to_string();
         let ((status, answer), (head, bytes)) = tokio::join!(
             call("POST", RESPONSES, "Content-Type: application/json\r\n", request.as_bytes()),
             mock(&listener, 200, json!({"object":"response","id":"resp-ok","status":"completed","output":[]}))
@@ -128,7 +132,9 @@ async fn authenticated_upload_reference_and_delete_round_trip() {
         assert_eq!(status, 200, "{answer}");
         assert!(head.starts_with("POST /files-second/v1/responses HTTP/"));
         assert_eq!(header(&head, "Authorization").unwrap(), Some("Bearer test-files-second"));
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), video("file-shared"));
+        let mut expected = video("file-shared");
+        expected["max_output_tokens"] = json!(256);
+        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), expected);
         let delete_path = format!("{FILES}/{id}");
         let ((status, _), _) = tokio::join!(
             call("DELETE", &delete_path, "", b""),
@@ -149,6 +155,53 @@ async fn authenticated_upload_reference_and_delete_round_trip() {
         assert_eq!(call("POST", RESPONSES, "", request.as_bytes()).await.0, 400);
     };
     tokio::time::timeout(Duration::from_secs(10), check).await.unwrap();
+}
+
+#[tokio::test]
+async fn bound_response_cancel_releases_its_key_and_unauthorized_never_fails_over() {
+    let _guard = crate::request_log::request_log_test_guard();
+    let dir = tempfile::tempdir().unwrap();
+    let _scope = GatewayPathTestScope::new(dir.path());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut gateway = config(&listener);
+    let id = "files-cancel-fixture";
+    gateway.providers[1].relay.id = id.into();
+    gateway.providers[1].key_concurrency = Some(1);
+    GatewayStore::default().save(&gateway).unwrap();
+    let gateway = GatewayStore::default().load().unwrap();
+    let key = target(&gateway, id).unwrap().key;
+    let limits = gateway.provider(id).unwrap().key_limits();
+    let check = async {
+        let upload_headers = headers(id);
+        let ((status, file), _) = tokio::join!(
+            call("POST", FILES, &upload_headers, MP4),
+            mock(&listener, 201, json!({"id":"file-owner", "purpose":"user_data"}))
+        );
+        assert_eq!(status, 201);
+        let body = video(file["id"].as_str().unwrap()).to_string();
+        let ((status, _), ()) = tokio::join!(call("POST", RESPONSES, "", body.as_bytes()), async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            assert!(stream.read(&mut buf).await.unwrap() > 0);
+            let active = crate::request_log::running_requests().into_iter()
+                .find(|entry| entry.relay_id == id).unwrap();
+            assert_eq!(active.attempts, 1);
+            assert!(matches!(key_pool::limit_state(&key, limits, Instant::now()), key_pool::KeyLimitState::Full { .. }));
+            assert!(crate::request_log::cancel_live_request(&active.id));
+            stream.read_to_end(&mut Vec::new()).await.unwrap();
+        });
+        assert_eq!(status, 499);
+        assert_eq!(key_pool::limit_state(&key, limits, Instant::now()), key_pool::KeyLimitState::Free);
+        let ((status, _), (head, _)) = tokio::join!(
+            call("POST", RESPONSES, "", body.as_bytes()),
+            mock(&listener, 401, json!({"error":{"message":"mock denied"}}))
+        );
+        assert_eq!(status, 401);
+        assert!(head.starts_with("POST /files-second/v1/responses "));
+        assert!(target(&gateway, id).is_err());
+        assert_ne!(call("POST", RESPONSES, "", body.as_bytes()).await.0, 200);
+    };
+    tokio::time::timeout(Duration::from_secs(8), check).await.unwrap();
 }
 
 #[tokio::test]
@@ -203,7 +256,7 @@ async fn disabled_or_ambiguous_uploads_never_reach_an_upstream() {
         p.extra.clear();
     }
     assert_eq!(upload(&gateway, &valid, MP4).await.unwrap_err().0, 404);
-    assert!(open_if_bound(&gateway, &ToolId::Codex, RESPONSES, &mut video("file-existing")).await.is_none());
+    assert!(open_if_bound(&gateway, &ToolId::Codex, RESPONSES, &mut video("file-existing"), None, None).await.is_none());
     gateway.providers[1].extra.insert("responsesFiles".into(), json!(true));
     let malformed = [
         String::new(), headers("files-first"), headers("unknown"),
@@ -229,7 +282,7 @@ async fn disabled_or_ambiguous_uploads_never_reach_an_upstream() {
 }
 
 async fn reference_status(gateway: &GatewaySettings, request: &mut Value) -> u16 {
-    open_if_bound(gateway, &ToolId::Codex, RESPONSES, request)
+    open_if_bound(gateway, &ToolId::Codex, RESPONSES, request, None, None)
         .await
         .expect("本地文件引用不能回落到普通路由")
         .0
@@ -242,9 +295,13 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
     let _scope = GatewayPathTestScope::new(dir.path());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut gateway = config(&listener);
+    // 此用例会替换 Key，使用独立供应商，避免与其他用例已登记的同名凭据相互影响。
+    gateway.providers[0].relay.id = "binding-first".into();
+    gateway.providers[1].relay.id = "binding-second".into();
+    GatewayStore::default().save(&gateway).unwrap();
     let check = async {
         let mut ids = Vec::new();
-        for name in ["files-first", "files-second"] {
+        for name in ["binding-first", "binding-second"] {
             let h = headers(name);
             let (uploaded, _) = tokio::join!(upload(&gateway, &h, MP4), mock(&listener, 200, json!({"id":"file-same"})));
             ids.push(uploaded.unwrap().1["id"].as_str().unwrap().to_string());
@@ -256,9 +313,9 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         let mut prompt = json!({"model":"astra", "prompt":{"variables":{"upload":{"file_id":ids[1]}}},
             "tools":[{"type":"code_interpreter", "container":{"file_ids":[ids[0]]}}]});
         assert_eq!(reference_status(&gateway, &mut prompt).await, 400);
-        assert!(delete(&gateway, &headers("files-first"), &ids[1]).await.is_err());
+        assert!(delete(&gateway, &headers("binding-first"), &ids[1]).await.is_err());
         let mut wrong = video(&ids[1]);
-        wrong["model"] = json!("files-first/astra");
+        wrong["model"] = json!("binding-first/astra");
         assert_eq!(reference_status(&gateway, &mut wrong).await, 400);
         let mut valid = video(&ids[1]);
         let (status, (head, _)) = tokio::join!(
@@ -267,7 +324,7 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         );
         assert_eq!(status, 429);
         assert!(head.starts_with("POST /files-second/v1/responses HTTP/"));
-        let h = headers("files-second");
+        let h = headers("binding-second");
         for (status, reply) in [(307, json!({})), (503, json!({})), (200, json!({"id":"../account"}))] {
             let (result, _) = tokio::join!(upload(&gateway, &h, MP4), mock(&listener, status, reply));
             assert!(result.is_err());
@@ -279,6 +336,7 @@ async fn same_upstream_ids_cannot_cross_accounts_or_follow_redirects() {
         let relay = &mut gateway.providers[1].relay;
         relay.api_key = "replaced".into();
         relay.api_keys[0].api_key = "replaced".into();
+        GatewayStore::default().save(&gateway).unwrap();
         assert_eq!(delete(&gateway, "", &ids[1]).await.unwrap_err(), CHANGED);
         assert_eq!(reference_status(&gateway, &mut video(&ids[1])).await, 409);
         gateway.providers[1].extra.clear();

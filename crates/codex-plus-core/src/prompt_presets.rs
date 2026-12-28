@@ -202,17 +202,22 @@ pub fn load_store() -> anyhow::Result<PromptPresetsStore> {
 
 /// 从指定路径读取系统提示词预设库；文件不存在或为空时返回默认空库。
 pub fn load_store_at(path: &Path) -> anyhow::Result<PromptPresetsStore> {
-    let raw = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(PromptPresetsStore::default());
-        }
+    parse_store_text(path, &read_store_text(path)?)
+}
+
+fn read_store_text(path: &Path) -> anyhow::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => {
             return Err(error)
                 .with_context(|| format!("无法读取系统提示词预设库 {}", path.display()));
         }
-    };
-    let trimmed = raw.trim_start_matches('\u{feff}').trim();
+    }
+}
+
+fn parse_store_text(path: &Path, raw: &Option<String>) -> anyhow::Result<PromptPresetsStore> {
+    let trimmed = raw.as_deref().unwrap_or_default().trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
         return Ok(PromptPresetsStore::default());
     }
@@ -231,6 +236,11 @@ pub fn save_store(store: &PromptPresetsStore) -> anyhow::Result<()> {
 
 /// 将预设库原子保存到指定路径（只写该文件，不触碰任何 Agent 文件）。
 pub fn save_store_at(path: &Path, store: &PromptPresetsStore) -> anyhow::Result<()> {
+    let _lock = crate::settings::lock_json_file(path)?;
+    save_store_locked(path, store)
+}
+
+fn save_store_locked(path: &Path, store: &PromptPresetsStore) -> anyhow::Result<()> {
     let mut encoded = serde_json::to_string_pretty(store).context("无法序列化系统提示词预设库")?;
     encoded.push('\n');
     crate::settings::atomic_write(path, encoded.as_bytes())
@@ -244,6 +254,29 @@ pub fn upsert_preset(input: PromptPresetInput) -> anyhow::Result<PromptPreset> {
 
 /// 在指定预设库中新增或更新一条预设（不触碰任何 Agent 提示词文件）。
 pub fn upsert_preset_at(path: &Path, input: PromptPresetInput) -> anyhow::Result<PromptPreset> {
+    upsert_preset_if_current_at(path, input, None)
+}
+
+fn check_preset(
+    store: &PromptPresetsStore,
+    id: &str,
+    expected: Option<&PromptPreset>,
+) -> anyhow::Result<()> {
+    if let Some(expected) = expected {
+        // 两台设备的时间戳可能相同，必须比较用户实际看到的整条内容。
+        anyhow::ensure!(
+            expected.id == id && store.presets.iter().find(|item| item.id == id) == Some(expected),
+            "预设已更改或删除，请核对最新内容后再操作"
+        );
+    }
+    Ok(())
+}
+
+pub fn upsert_preset_if_current_at(
+    path: &Path,
+    input: PromptPresetInput,
+    expected: Option<&PromptPreset>,
+) -> anyhow::Result<PromptPreset> {
     let name = input.name.trim().to_string();
     if name.is_empty() {
         bail!("系统提示词预设名称不能为空");
@@ -265,13 +298,15 @@ pub fn upsert_preset_at(path: &Path, input: PromptPresetInput) -> anyhow::Result
         updated_at_ms: now_unix_ms(),
     };
 
+    let _lock = crate::settings::lock_json_file(path)?;
     let mut store = load_store_at(path)?;
+    check_preset(&store, &id, expected)?;
     if let Some(existing) = store.presets.iter_mut().find(|item| item.id == id) {
         *existing = preset.clone();
     } else {
         store.presets.push(preset.clone());
     }
-    save_store_at(path, &store)?;
+    save_store_locked(path, &store)?;
     Ok(preset)
 }
 
@@ -282,11 +317,21 @@ pub fn delete_preset(id: &str) -> anyhow::Result<bool> {
 
 /// 从指定预设库删除一条预设并清理 `active_by_agent` 引用（不触碰磁盘上的 Agent 文件）。
 pub fn delete_preset_at(path: &Path, id: &str) -> anyhow::Result<bool> {
+    delete_preset_if_current_at(path, id, None)
+}
+
+pub fn delete_preset_if_current_at(
+    path: &Path,
+    id: &str,
+    expected: Option<&PromptPreset>,
+) -> anyhow::Result<bool> {
     let id = id.trim();
     if id.is_empty() {
         return Ok(false);
     }
+    let _lock = crate::settings::lock_json_file(path)?;
     let mut store = load_store_at(path)?;
+    check_preset(&store, id, expected)?;
     let before_presets = store.presets.len();
     store.presets.retain(|item| item.id != id);
     let removed = store.presets.len() != before_presets;
@@ -296,38 +341,42 @@ pub fn delete_preset_at(path: &Path, id: &str) -> anyhow::Result<bool> {
     let cleaned_active = store.active_by_agent.len() != before_active;
 
     if removed || cleaned_active {
-        save_store_at(path, &store)?;
+        save_store_locked(path, &store)?;
     }
     Ok(removed)
 }
 
 /// 提取文本中 `PROMPT_BLOCK_START..PROMPT_BLOCK_END` 托管段落的内部正文。
 pub fn extract_managed_block(existing: &str) -> Option<String> {
-    let (_, inner_start, inner_end, _) = find_managed_block_range(existing)?;
-    Some(existing[inner_start..inner_end].trim().to_string())
+    let blocks = managed_blocks(existing).ok()?;
+    Some(existing[blocks.first()?.body.clone()].trim().to_string())
 }
 
 /// 去除文本中全部 `PROMPT_BLOCK_START..PROMPT_BLOCK_END` 托管段落，
 /// 完整保留前后的用户正文与 `codexpp-extensions` 段落，并收拢接缝处多余空行。
 pub fn strip_managed_block(existing: &str) -> String {
-    let mut text = existing.to_string();
-    while let Some((start, _, _, end)) = find_managed_block_range(&text) {
-        let before = &text[..start];
-        let after = &text[end..];
-        let before_has_content = !before.trim().is_empty();
-        let after_has_content = !after.trim().is_empty();
-        text = match (before_has_content, after_has_content) {
-            (false, false) => String::new(),
-            (false, true) => after.trim_start_matches(['\r', '\n']).to_string(),
-            (true, false) => before.trim_end().to_string(),
-            (true, true) => format!(
-                "{}\n\n{}",
-                before.trim_end(),
-                after.trim_start_matches(['\r', '\n'])
-            ),
-        };
+    let Ok(blocks) = managed_blocks(existing) else {
+        return existing.to_string();
+    };
+    without_managed_blocks(existing, blocks)
+}
+
+fn without_managed_blocks(existing: &str, blocks: Vec<ManagedBlock>) -> String {
+    // 偏移量只用于切原文，避免移除相邻托管段时前一段的换行已经被裁掉。
+    let mut parts = Vec::new();
+    let mut cursor = 0;
+    for block in blocks {
+        parts.push(&existing[cursor..block.outer.start]);
+        cursor = block.outer.end;
     }
-    text.trim().to_string()
+    parts.push(&existing[cursor..]);
+    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
+    parts
+        .into_iter()
+        .map(|part| part.trim_matches(['\r', '\n']))
+        .filter(|part| !part.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(&newline.repeat(2))
 }
 
 /// 将提示词文件的托管段落替换为 `block`（或在其为 `None` / 仅空白时移除）。
@@ -336,29 +385,36 @@ pub fn strip_managed_block(existing: &str) -> String {
 /// - 若 `block` 去除首尾空白后非空，则将其规范地追加到文末并带结尾换行；
 /// - 若 `block` 为 `None` 或仅空白，则返回清理托管段后的剩余正文（非空时保留结尾换行，空则返回空串）。
 pub fn sync_prompt_block(existing: &str, block: Option<&str>) -> String {
-    let stripped = strip_managed_block(existing);
+    checked_prompt_block(existing, block).unwrap_or_else(|_| existing.to_string())
+}
+
+fn checked_prompt_block(existing: &str, block: Option<&str>) -> anyhow::Result<String> {
+    let stripped = without_managed_blocks(existing, managed_blocks(existing)?);
     let next_block = block.map(str::trim).filter(|value| !value.is_empty());
+    let newline = if existing.contains("\r\n") { "\r\n" } else { "\n" };
 
     let Some(block_body) = next_block else {
-        return if stripped.is_empty() {
+        return Ok(if stripped.is_empty() {
             String::new()
         } else {
-            format!("{stripped}\n")
-        };
+            format!("{stripped}{newline}")
+        });
     };
 
     let mut out = String::new();
     if !stripped.is_empty() {
         out.push_str(&stripped);
-        out.push_str("\n\n");
+        out.push_str(newline);
+        out.push_str(newline);
     }
     out.push_str(PROMPT_BLOCK_START);
-    out.push('\n');
+    out.push_str(newline);
     out.push_str(block_body);
-    out.push('\n');
+    out.push_str(newline);
     out.push_str(PROMPT_BLOCK_END);
-    out.push('\n');
-    out
+    out.push_str(newline);
+    anyhow::ensure!(managed_blocks(&out)?.len() == 1, "请先检查提示词中的托管标记和代码围栏");
+    Ok(out)
 }
 
 /// 检查指定 Agent 在给定路径下的提示词文件状态。
@@ -403,7 +459,9 @@ pub fn inspect_agent_status_at(
 
 /// 加载全部预设与全部目标 Agent 的当前提示词状态。
 pub fn load_payload() -> anyhow::Result<PromptPresetsPayload> {
-    let store = load_store()?;
+    let path = default_prompt_presets_path();
+    let _lock = crate::settings::lock_json_file(&path)?;
+    let store = load_store_at(&path)?;
     let agents = PromptTargetAgent::ALL
         .iter()
         .map(|agent| inspect_agent_status_at(*agent, &agent.resolve_path(), &store))
@@ -434,58 +492,65 @@ pub fn apply_preset_to_agent_at(
     store_path: &Path,
     preset_id: Option<&str>,
 ) -> anyhow::Result<AgentPromptStatus> {
-    let mut store = load_store_at(store_path)?;
+    apply_preset_if_current_at(agent, file_path, store_path, preset_id, None)
+}
+
+pub fn apply_preset_if_current_at(
+    agent: PromptTargetAgent,
+    file_path: &Path,
+    store_path: &Path,
+    preset_id: Option<&str>,
+    expected: Option<&PromptPreset>,
+) -> anyhow::Result<AgentPromptStatus> {
+    let _lock = crate::settings::lock_json_file(store_path)?;
+    let snapshot = read_store_text(store_path)?;
+    let mut store = parse_store_text(store_path, &snapshot)?;
     let existing = crate::computer_use::read_text(file_path)?;
+    let before = existing.as_deref().unwrap_or_default();
 
-    match preset_id {
-        Some(raw_id) => {
-            let target_id = raw_id.trim();
-            let preset = store
-                .presets
-                .iter()
-                .find(|item| item.id == target_id)
-                .with_context(|| format!("未找到系统提示词预设：{target_id}"))?
-                .clone();
-            if preset.content.trim().is_empty() {
-                bail!("系统提示词预设「{}」内容为空，无法应用", preset.name);
-            }
-
-            let before_str = existing.as_deref().unwrap_or("");
-            let after = sync_prompt_block(before_str, Some(&preset.content));
-            match existing.as_deref() {
-                Some(before) => {
-                    if after != before {
-                        crate::computer_use::write_with_backup(file_path, Some(before), &after)?;
-                    }
-                }
-                None => {
-                    crate::settings::atomic_write(file_path, after.as_bytes()).with_context(
-                        || format!("无法写入 {} 提示词文件 {}", agent.label(), file_path.display()),
-                    )?;
-                }
-            }
-
-            store
-                .active_by_agent
-                .insert(agent.id().to_string(), preset.id.clone());
-            save_store_at(store_path, &store)?;
+    let (after, update_library) = if let Some(id) = preset_id.map(str::trim) {
+        check_preset(&store, id, expected)?;
+        let preset = store.presets.iter().find(|item| item.id == id)
+            .with_context(|| format!("未找到系统提示词预设：{id}"))?;
+        if preset.content.trim().is_empty() {
+            bail!("系统提示词预设「{}」内容为空，无法应用", preset.name);
         }
-        None => {
-            if let Some(before) = existing.as_deref() {
-                if extract_managed_block(before).is_some() {
-                    let after = sync_prompt_block(before, None);
-                    if after != before {
-                        crate::computer_use::write_with_backup(file_path, Some(before), &after)?;
-                    }
-                }
-            }
+        let after = checked_prompt_block(before, Some(&preset.content))?;
+        store.active_by_agent.insert(agent.id().to_owned(), preset.id.clone());
+        (after, true)
+    } else {
+        let after = if managed_blocks(before)?.is_empty() {
+            before.to_owned()
+        } else {
+            checked_prompt_block(before, None)?
+        };
+        (after, store.active_by_agent.remove(agent.id()).is_some())
+    };
 
-            if store.active_by_agent.remove(agent.id()).is_some() {
-                save_store_at(store_path, &store)?;
-            }
-        }
+    if after != before {
+        crate::computer_use::write_with_backup(file_path, existing.as_deref(), &after)?;
     }
-
+    let commit = || -> anyhow::Result<()> {
+        anyhow::ensure!(read_store_text(store_path)? == snapshot, "应用时预设库已被其他程序修改");
+        if update_library {
+            save_store_locked(store_path, &store)?;
+        }
+        Ok(())
+    };
+    if let Err(error) = commit() {
+        if after != before {
+            anyhow::ensure!(
+                fs::read(file_path).is_ok_and(|bytes| bytes == after.as_bytes()),
+                "预设库写入失败：{error:#}；提示词文件另有变化，请核对文件和备份"
+            );
+            let rollback = match existing {
+                Some(original) => crate::settings::atomic_write(file_path, original.as_bytes()),
+                None => fs::remove_file(file_path).map_err(anyhow::Error::from),
+            };
+            rollback.with_context(|| format!("预设库写入失败：{error:#}；恢复提示词文件失败，请核对备份"))?;
+        }
+        return Err(error);
+    }
     Ok(inspect_agent_status_at(agent, file_path, &store))
 }
 
@@ -516,7 +581,7 @@ pub fn import_agent_prompt_as_preset_at(
             file_path.display()
         )
     })?;
-    let stripped = strip_managed_block(&raw);
+    let stripped = without_managed_blocks(&raw, managed_blocks(&raw)?);
     if stripped.trim().is_empty() {
         bail!("{} 的提示词文件中没有可导入的用户内容", agent.label());
     }
@@ -539,13 +604,47 @@ pub fn import_agent_prompt_as_preset_at(
     )
 }
 
-fn find_managed_block_range(existing: &str) -> Option<(usize, usize, usize, usize)> {
-    let start = existing.find(PROMPT_BLOCK_START)?;
-    let inner_start = start + PROMPT_BLOCK_START.len();
-    let rel_end = existing[inner_start..].find(PROMPT_BLOCK_END)?;
-    let inner_end = inner_start + rel_end;
-    let end = inner_end + PROMPT_BLOCK_END.len();
-    Some((start, inner_start, inner_end, end))
+struct ManagedBlock {
+    outer: std::ops::Range<usize>,
+    body: std::ops::Range<usize>,
+}
+
+// Markdown 围栏必须由同一字符且至少同样长的独占行关闭。缩进代码、
+// 围栏内示例和行内提到的标记都属于用户正文。
+fn managed_blocks(existing: &str) -> anyhow::Result<Vec<ManagedBlock>> {
+    let mut blocks = Vec::new();
+    let mut open = None;
+    let mut fence: Option<(char, usize)> = None;
+    let mut offset = 0;
+    for raw in existing.split_inclusive('\n') {
+        let start = offset;
+        offset += raw.len();
+        let line = raw.trim_start_matches(' ');
+        if raw.len() - line.len() >= 4 {
+            continue;
+        }
+        let line = line.trim_end();
+        if let Some((marker, len)) = fence {
+            if line.len() >= len && line.chars().all(|ch| ch == marker) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(marker @ ('`' | '~')) = line.chars().next() {
+            let len = line.chars().take_while(|ch| *ch == marker).count();
+            if len >= 3 && (marker == '~' || !line[len..].contains(marker)) {
+                fence = Some((marker, len));
+            }
+        } else if line == PROMPT_BLOCK_START {
+            anyhow::ensure!(open.is_none(), "提示词托管段落存在嵌套标记，请先修复");
+            open = Some((start, offset));
+        } else if line == PROMPT_BLOCK_END {
+            let (outer, inner) = open.take().context("提示词托管段落缺少起始标记，请先修复")?;
+            blocks.push(ManagedBlock { outer: outer..offset, body: inner..start });
+        }
+    }
+    anyhow::ensure!(open.is_none(), "提示词托管段落缺少结束标记，请先修复");
+    Ok(blocks)
 }
 
 fn normalize_tags(tags: Vec<String>) -> Vec<String> {

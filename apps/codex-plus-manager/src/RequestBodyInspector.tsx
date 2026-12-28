@@ -15,9 +15,10 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { AppSelect, type AppSelectOption } from "./AppSelect";
 import { t, tf } from "@/i18n";
-import { errorText } from "@/lib/utils";
+import { errorText, tryWriteClipboardText } from "@/lib/utils";
 import { appConfirm } from "./app-dialog";
 import { maskAccountName } from "./gateway-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { CREDENTIAL_MASK, canDisplayRequestHeader, maskRequestText, requestPathLabel } from "./request-log-privacy";
 import "./RequestBodyInspector.css";
 
@@ -66,6 +67,7 @@ export type RequestBodyInspectorPoolItem = {
 
 export type RequestBodyInspectorProps = {
   requestId: string;
+  refreshKey?: string;
   pool?: RequestBodyInspectorPoolItem[];
   onReplayed?: () => void;
 };
@@ -460,6 +462,7 @@ function initialDraftFromCapture(capture: RequestBodyCapture | null): string {
 
 export function RequestBodyInspector({
   requestId,
+  refreshKey,
   pool,
   onReplayed,
 }: RequestBodyInspectorProps) {
@@ -470,7 +473,9 @@ export function RequestBodyInspector({
   const [rawMode, setRawMode] = useState(false);
   const [showBody, setShowBody] = useState(false);
   const [headersOpen, setHeadersOpen] = useState(false);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [copyResult, setCopyResult] = useState<{ key: string; ok: boolean } | null>(null);
+  const copyAttempt = useRef(0);
+  const copiedKey = copyResult?.ok ? copyResult.key : null;
 
   // 转换对比状态
   const [diffPair, setDiffPair] = useState<DiffPair>("request");
@@ -484,6 +489,9 @@ export function RequestBodyInspector({
   const [bodyDraft, setBodyDraft] = useState("");
   const [initialBodyText, setInitialBodyText] = useState("");
   const activeRequest = useRef<string | null>(null);
+  const loadedRequest = useRef<string | null>(null);
+  const draftReady = useRef(false);
+  const targetReady = useRef(false);
   const [replayState, setReplayState] = useState<"idle" | "confirming" | "sending">("idle");
   const replaying = replayState !== "idle";
   const [replayError, setReplayError] = useState("");
@@ -492,14 +500,22 @@ export function RequestBodyInspector({
   useEffect(() => {
     let cancelled = false;
     activeRequest.current = requestId;
-    setReplayState("idle");
-    setActiveTab("inbound");
-    setShowBody(false);
-    setReplayMode("gateway");
-    setLoading(true);
-    setLoadError("");
-    setReplayError("");
-    setReplayResult(null);
+    if (loadedRequest.current !== requestId) {
+      loadedRequest.current = requestId;
+      draftReady.current = false;
+      targetReady.current = false;
+      setCapture(null);
+      setReplayState("idle");
+      setActiveTab("inbound");
+      setShowBody(false);
+      copyAttempt.current++;
+      setCopyResult(null);
+      setReplayMode("gateway");
+      setLoading(true);
+      setLoadError("");
+      setReplayError("");
+      setReplayResult(null);
+    }
 
     invoke<GetCaptureResponse>("request_inspect_request", {
       action: "getCapture",
@@ -508,11 +524,20 @@ export function RequestBodyInspector({
       .then((res) => {
         if (cancelled) return;
         const next = res?.capture ?? null;
+        if (next && next.id !== requestId) return;
+        setLoadError("");
         setCapture(next);
-        // 仅在加载记录时初始化，供应商池轮询不能改写用户选定的目标。
-        setSelectedRelayId(next?.relayId || "");
-        setSelectedModelOption(next?.upstreamModel || next?.model || CUSTOM_MODEL_VALUE);
-        setCustomModel("");
+        // 分片追加、请求结束或手动刷新只更新快照，保留重放草稿、目标和当前页签。
+        if (!next) return;
+        // 入站阶段尚未选出上游，收到首次路由后再补齐。用户已选的对照站优先。
+        if (!targetReady.current) {
+          targetReady.current = Boolean(next.relayId);
+          setSelectedRelayId(next.relayId || "");
+          setSelectedModelOption(next.upstreamModel || next.model || CUSTOM_MODEL_VALUE);
+          setCustomModel("");
+        }
+        if (draftReady.current) return;
+        draftReady.current = true;
         const draft = initialDraftFromCapture(next);
         setBodyDraft(draft);
         setInitialBodyText(draft);
@@ -530,20 +555,21 @@ export function RequestBodyInspector({
       cancelled = true;
       activeRequest.current = null;
     };
-  }, [requestId]);
+  }, [requestId, refreshKey]);
 
-  const copyText = useCallback((key: string, text: string) => {
+  const copyText = useCallback(async (key: string, text: string) => {
     if (!text) return;
-    navigator.clipboard?.writeText(text).then(
-      () => {
-        setCopiedKey(key);
-        window.setTimeout(() => {
-          setCopiedKey((current) => (current === key ? null : current));
-        }, 1600);
-      },
-      () => {},
-    );
-  }, []);
+    const attempt = ++copyAttempt.current;
+    const result = { key, ok: await tryWriteClipboardText(text) };
+    if (activeRequest.current !== requestId || attempt !== copyAttempt.current) return;
+    setCopyResult(result);
+    if (result.ok) {
+      window.setTimeout(() => setCopyResult((current) => current === result ? null : current), 1600);
+    }
+  }, [requestId]);
+  const copyFailure = (key: string) => copyResult?.key === key && !copyResult.ok
+    ? <span className="rbi-badge rbi-badge-warn" role="alert">{t("复制失败，请检查剪贴板权限。")}</span>
+    : null;
 
   const stageBody = useMemo((): CapturedBody | null => {
     if (!capture) return null;
@@ -684,6 +710,7 @@ export function RequestBodyInspector({
   );
 
   const handleProviderChange = (relayId: string) => {
+    targetReady.current = true;
     setSelectedRelayId(relayId);
     const provider = (pool ?? []).find((item) => item.id === relayId);
     if (!provider) return;
@@ -726,6 +753,8 @@ export function RequestBodyInspector({
       if (!confirmed || activeRequest.current !== requestId) return;
       setReplayState("sending");
       setReplayError("");
+      copyAttempt.current++;
+      setCopyResult(null);
       setReplayResult(null);
       const res = await invoke<ReplayResponse>("request_inspect_request", {
         action: "replay",
@@ -750,9 +779,9 @@ export function RequestBodyInspector({
     event.stopPropagation();
   };
 
-  if (loading) {
+  if (loading || (capture && capture.id !== requestId)) {
     return (
-      <div className="rbi-root rbi-empty" onClick={stopBubble}>
+      <div aria-busy="true" className="rbi-root rbi-empty" onClick={stopBubble}>
         <Loader2 aria-hidden="true" className="rbi-spin h-3.5 w-3.5" />
         <span>{t("正在读取抓包报文…")}</span>
       </div>
@@ -802,7 +831,7 @@ export function RequestBodyInspector({
       onClick={stopBubble}
     >
       <div className="rbi-header">
-        <div className="rbi-tabs" role="tablist">
+        <div aria-label={t("请求报文检查与重放")} className="rbi-tabs" onKeyDown={onTabListKeyDown} role="tablist">
           {tabs.map((tab) => (
             <button
               aria-selected={activeTab === tab.id}
@@ -811,6 +840,7 @@ export function RequestBodyInspector({
               key={tab.id}
               onClick={() => { setActiveTab(tab.id); setShowBody(false); setRawMode(false); }}
               role="tab"
+              tabIndex={activeTab === tab.id ? 0 : -1}
               type="button"
             >
               <span>{tab.label}</span>
@@ -899,6 +929,7 @@ export function RequestBodyInspector({
                   {copiedKey === `body-${activeTab}` ? t("已复制") : t("复制")}
                 </button>
               ) : null}
+              {showBody && copyFailure(`body-${activeTab}`)}
             </div>
           </div>
 
@@ -1126,7 +1157,7 @@ export function RequestBodyInspector({
                   ) : (
                     <input
                       className="rbi-input"
-                      onChange={(event) => setSelectedRelayId(event.target.value)}
+                      onChange={(event) => handleProviderChange(event.target.value)}
                       placeholder={t("输入供应商 ID")}
                       type="text"
                       value={maskRequestText(selectedRelayId)}
@@ -1150,7 +1181,7 @@ export function RequestBodyInspector({
                     {customSelected ? (
                       <input
                         className="rbi-input"
-                        onChange={(event) => { setSelectedModelOption(CUSTOM_MODEL_VALUE); setCustomModel(event.target.value); }}
+                        onChange={(event) => { targetReady.current = true; setSelectedModelOption(CUSTOM_MODEL_VALUE); setCustomModel(event.target.value); }}
                         placeholder={maskRequestText(capture.upstreamModel || t("上游模型"))}
                         type="text"
                         value={maskRequestText(modelInput)}
@@ -1269,6 +1300,7 @@ export function RequestBodyInspector({
                     )}
                     {copiedKey === "replay-res" ? t("已复制") : t("复制响应")}
                   </button>
+                  {copyFailure("replay-res")}
                 </div>
               </div>
               <pre className="rbi-code rbi-code-replay">

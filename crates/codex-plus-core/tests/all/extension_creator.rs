@@ -58,6 +58,30 @@ fn write(id: &str, files: &[(&str, &str)]) -> ExtensionWrite {
 }
 
 #[tokio::test]
+async fn write_resource_only_extensions_does_not_invent_a_page_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let service = creator(&temp);
+    for (id, args) in [
+        ("skill", json!({"id":"skill","name":"Skill","skills":["skills/demo"],"files":{"skills/demo/SKILL.md":"# Example"}})),
+        ("manager", json!({"id":"manager","name":"Manager","manager":{"page":"panel.html","title":"Panel"},"files":{"panel.html":"<p>Panel</p>"}})),
+    ] {
+        let (error, result) = call_in_thread(&service, id, "codexpp_extension_write", args).await;
+        assert!(!error && result["written"]["manifestError"].is_null(), "{result}");
+        assert_eq!(result["extension"]["status"], "not_loaded", "{result}");
+        let package = service.manager.read_extension_package(id).unwrap();
+        assert_eq!(package["manifest"]["renderer"], json!([]));
+    }
+    // 增量编辑也要用安装端的资源检查，不能用缺少包内命令的候选覆盖已有面板。
+    let (failed, message) = call_in_thread(&service, "manager", "codexpp_extension_write", json!({
+        "mcpServers": {"demo": {"command": "${extensionDir}/bin/missing"}},
+        "files": {"panel.html": "<p>Changed</p>"}
+    })).await;
+    assert!(failed && message.as_str().unwrap().contains("bin/missing"), "{message}");
+    let (title, html) = service.manager.extension_manager_page("user:manager").unwrap();
+    assert_eq!((title.as_str(), html.as_str()), ("Panel", "<p>Panel</p>"));
+}
+
+#[tokio::test]
 async fn mcp_handshake_lists_tools_and_ignores_notifications() {
     let temp = tempfile::tempdir().unwrap();
     let creator = creator(&temp);
@@ -562,6 +586,35 @@ async fn conversation_configuration_uses_current_target_and_preserves_other_thre
 }
 
 #[test]
+fn package_write_switches_complete_trees_and_keeps_failed_updates_retryable() {
+    let temp = tempfile::tempdir().unwrap();
+    let manager = creator(&temp).manager;
+    let root = manager.user_dir();
+    let broken = write("demo", &[("renderer.js", "// first"), ("z", "file"), ("z/code.js", "")]);
+    assert!(manager.write_extension_package(&broken).is_err());
+    assert!(!root.join("demo").exists());
+    let mut old = write("demo", &[("renderer.js", "// v1"), ("z", "file"), ("keep.txt", "untouched")]);
+    old.version = "1.0.0".into();
+    manager.write_extension_package(&old).unwrap();
+    let mut update = write("demo", &[("renderer.js", "// v2"), ("z/code.js", "")]);
+    update.version = "2.0.0".into();
+    assert!(manager.write_extension_package(&update).is_err());
+    let package = root.join("demo");
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v1");
+    assert_eq!(manager.read_extension_package("demo").unwrap()["manifest"]["version"], "1.0.0");
+    update.files.remove("z/code.js");
+    update.renderer = vec!["missing.js".into()];
+    assert!(manager.write_extension_package(&update).is_err());
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v1");
+    update.renderer = vec!["renderer.js".into()];
+    manager.write_extension_package(&update).unwrap();
+    assert_eq!(fs::read_to_string(package.join("renderer.js")).unwrap(), "// v2");
+    assert_eq!(fs::read_to_string(package.join("keep.txt")).unwrap(), "untouched");
+    assert_eq!(manager.read_extension_package("demo").unwrap()["manifest"]["version"], "2.0.0");
+    assert_eq!(fs::read_dir(root).unwrap().count(), 1, "暂存目录应当已经清理");
+}
+
+#[test]
 fn full_package_replacement_revokes_omitted_capabilities() {
     let temp = tempfile::tempdir().unwrap();
     let manager = creator(&temp).manager;
@@ -670,7 +723,7 @@ async fn extension_declared_tools_are_listed_and_callable() {
             ],
             "files": [
                 {"path": "tools/add.mjs", "content": "export default ({ a, b }, { extension, tool }) => `${extension}/${tool}: ${a + b}`;"},
-                {"path": "tools/rich.mjs", "content": "export default async () => ({ content: [{ type: 'text', text: '第一段' }, { type: 'text', text: '第二段' }] });"},
+                {"path": "tools/rich.mjs", "content": "export default async () => ({ content: [{ type: 'text', text: 'x'.repeat(512 * 1024) }, { type: 'text', text: '第二段' }] });"},
                 {"path": "tools/boom.mjs", "content": "export default () => { throw new Error('坏工具'); };"},
                 {"path": "tools/history.mjs", "content": "export default async (args, { sessionQuery }) => sessionQuery.readTitle('no-such-session-0000').then((title) => 'OK:' + title, (error) => 'ERR:' + error.message);"}
             ]
@@ -694,6 +747,7 @@ async fn extension_declared_tools_are_listed_and_callable() {
     assert_eq!(response["result"]["isError"], false);
     assert_eq!(response["result"]["content"][0]["text"], "calc/add: 5");
     let rich = handle_request(&creator, json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "calc__rich", "arguments": {}}})).await.unwrap();
+    assert_eq!(rich["result"]["content"][0]["text"].as_str().unwrap().len(), 512 * 1024);
     assert_eq!(rich["result"]["content"][1]["text"], "第二段");
     let (error, message) = call(&creator, "calc__boom", json!({})).await;
     assert!(error && message.as_str().unwrap().contains("坏工具"), "{message}");

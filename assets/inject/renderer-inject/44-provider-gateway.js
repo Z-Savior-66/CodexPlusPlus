@@ -74,19 +74,31 @@
   }
 
   /** 本地服务命令的返回（CommandResult 里平铺了 GatewayPayload）。没带 payload 的结果不覆盖现有列表。 */
-  function codexPlusGatewayApplyResult(result, { keepSelection = true } = {}) {
+  function codexPlusGatewayApplyResult(result, { keepSelection = true, submittedDraft = null } = {}) {
     const state = codexPlusGatewayPageState;
     if (result?.gateway && Array.isArray(result.pool)) {
+      const previous = codexPlusGatewaySelected();
+      const draft = state.dirty && state.draft !== submittedDraft ? state.draft : null;
       state.payload = result;
+      codexPlusProviderEditingApi.syncProviderBalancePool(result.pool);
       state.signature = codexPlusGatewaySignature(result);
+      if (state.isNew) return;
       const ids = codexPlusGatewayVisibleEntries().map((entry) => entry.id);
-      const keep = keepSelection && ids.includes(state.selectedId) ? state.selectedId : ids[0] || "";
-      if (!state.isNew) codexPlusGatewaySelect(keep);
+      const keep = keepSelection && ids.includes(state.selectedId);
+      codexPlusGatewaySelect(keep ? state.selectedId : ids[0] || "");
+      if (keep && draft && state.draft) {
+        // 启停、换 Key 等操作只更新池子，不提交当前表单。保留开始操作前和等待期间的编辑。
+        const baseline = submittedDraft || (previous && codexPlusGatewayModel.providerDraftFromEntry(previous));
+        if (baseline) {
+          state.draft = codexPlusProviderRebaseDraft(state.draft, baseline, draft);
+          state.dirty = true;
+        }
+      }
     }
   }
 
   /**
-   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus（行上那个标签的 state / 文案），
+   * 页面显示用到的东西没变就不重绘。状态只放算好的 memberStatus 和手动停用的 Key 标识，
    * 不放原始 health / activity：冷却剩余毫秒、请求计数每轮都在变，放进来会每 5 秒整页重绘。
    */
   function codexPlusGatewaySignature(payload) {
@@ -97,11 +109,12 @@
         const status = payload?.health ? codexPlusGatewayModel.memberStatus(payload, entry.id, now) : null;
         return [entry.id, entry.name, entry.baseUrl, entry.protocol, entry.enabled,
           entry.models, entry.keys, entry.modelWindows, entry.contextWindow, entry.quota, entry.resetCredits, entry.credentials,
-          entry.account, entry.plan, entry.balanceApi, entry.activeKeyId, entry.keyCount,
+          entry.account, entry.accountRevision, entry.plan, entry.balanceApi, entry.balanceRevision, entry.activeKeyId, entry.keyCount,
           api.usableResetCardCount(entry, now), api.unified.codexProviderQuotaRows(entry).map(({ quota }) =>
             quota?.windows.map((window) => codexPlusGatewayModel.quotaWindowFresh(quota, window, now, entry.subscriptionPolicy?.maxAgeSeconds))),
           status ? [status.state, status.text, status.args] : null];
       }),
+      (payload?.health?.keys || []).filter((key) => key.manuallyDisabled).map((key) => [key.relayId, key.keyId]),
       payload?.gateway?.bindings?.codex?.enabled,
       payload?.gateway?.bindings?.codex?.model,
       payload?.gateway?.bindings?.codex?.poolExclude,
@@ -127,14 +140,48 @@
   /** 执行一条会改动池子的命令：成功后用返回的最新池子刷新，并提示生效方式。 */
   async function codexPlusGatewayMutate(command, args, { busy = "save", success = "" } = {}) {
     const state = codexPlusGatewayPageState;
+    const creating = command === "create_gateway_provider";
+    const before = creating ? new Set(codexPlusGatewayEntries().map((entry) => entry.id)) : null;
+    // 单模型窗口编辑已显式确认放弃原草稿，仍要保留确认之后的输入。
+    const submitted = creating || command === "update_gateway_provider" || command === "save_gateway_provider_windows" ? state.draft : null;
+    const selectedId = state.selectedId;
     state.busy = busy;
     renderCodexPlusProviderPage();
     const result = await codexPlusGatewayCall(command, args);
-    state.busy = "";
     const ok = result?.status === "ok" || result?.status === "warning";
+    let payload = result;
+    // 创建可能已成功，但管理器在回读池子时失败。只重读，不能重复提交创建请求。
+    if (ok && creating && (!result.gateway || !Array.isArray(result.pool))) {
+      try {
+        const refreshed = await codexPlusGatewayCall("load_gateway");
+        if (refreshed?.status === "ok") payload = refreshed;
+      } catch {}
+    }
+    state.busy = "";
     if (ok) {
-      state.isNew = false;
-      codexPlusGatewayApplyResult(result);
+      if (command === "set_gateway_key_temporarily_disabled" && state.payload && result.health) {
+        // 临时启停只更新内存状态，重新选择供应商会覆盖表单里的未保存修改。
+        state.payload = { ...state.payload, health: result.health };
+        state.signature = codexPlusGatewaySignature(state.payload);
+      } else {
+        const submittedDraft = state.selectedId === selectedId ? submitted : null;
+        if (creating && submittedDraft && state.isNew) {
+          const additions = payload.gateway && Array.isArray(payload.pool) ? payload.pool.filter((entry) => !before.has(entry.id)) : [];
+          const matches = additions.length > 1 ? additions.filter((entry) => entry.name === args.input.name) : additions;
+          if (matches.length !== 1) {
+            state.dirty = state.draft !== submittedDraft;
+            state.draft = { ...state.draft, keys: "" };
+            codexPlusGatewayApplyResult(payload);
+            codexPlusGatewaySetStatus("已添加，但无法确认新条目。请复制后续修改，返回列表核对。", "warn");
+            renderCodexPlusProviderPage();
+            return result;
+          }
+          state.selectedId = matches[0].id;
+          state.isNew = false;
+        }
+        codexPlusGatewayApplyResult(payload, { submittedDraft });
+        if (submittedDraft && state.dirty) success = "上次提交已保存，后续修改仍待保存。";
+      }
       codexPlusGatewaySetStatus(`${success || result.message || "已保存。"} 已打开的对话下一条请求就用新的共享供应商。`, "ok");
       showToast(success || "共享供应商已更新", { type: "success" });
     } else {
@@ -167,13 +214,7 @@
     // providerDraftFromEntry 带着原价格、代理与开关：update_provider_in 会无条件写价格，必须原样回传。
     const input = codexPlusGatewayModel.providerInput(draft);
     if (state.isNew) {
-      const before = new Set(codexPlusGatewayEntries().map((entry) => entry.id));
-      const result = await codexPlusGatewayMutate("create_gateway_provider", { input, source: "custom", skipAgents: null }, { success: `已添加「${input.name}」。` });
-      const created = result?.pool?.find((entry) => !before.has(entry.id));
-      if (created) {
-        codexPlusGatewaySelect(created.id);
-        renderCodexPlusProviderPage();
-      }
+      await codexPlusGatewayMutate("create_gateway_provider", { input, source: "custom", skipAgents: null }, { success: `已添加「${input.name}」。` });
       return;
     }
     await codexPlusGatewayMutate("update_gateway_provider", { id: state.selectedId, input }, { success: `已保存「${input.name}」。` });
@@ -509,9 +550,17 @@
     }
     const draft = state.draft;
     const keys = entry?.keys || [];
-    const keyRows = keys.map((key) => `<div class="codex-plus-provider-key"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>
+    const healthKeys = state.payload?.health?.keys || [];
+    const keyRows = keys.map((key) => {
+      const keyHealth = healthKeys.find(
+        (item) => item.relayId === entry.id && (item.keyId === key.id || (keys.length === 1 && item.keyId === "primary")),
+      );
+      const tempDisabled = Boolean(keyHealth?.manuallyDisabled);
+      return `<div class="codex-plus-provider-key" data-temp-disabled="${tempDisabled ? "true" : "false"}"><label>${escapeHtml(key.id)}</label><code>${escapeHtml(key.masked)}</code>${tempDisabled ? '<span class="codex-plus-provider-key-badge">临时停用</span>' : ""}
+        <button type="button" data-codex-gateway-key-temp-toggle="${escapeHtml(key.id)}" data-temp-disabled="${tempDisabled ? "true" : "false"}" title="${tempDisabled ? "重新启用这个 Key" : "临时停用这个 Key（仅存内存，重启后自动恢复）"}" ${busy ? "disabled" : ""}>${tempDisabled ? "重新启用" : "临时停用"}</button>
         <button type="button" data-codex-gateway-key-replace="${escapeHtml(key.id)}">替换</button>
-        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`).join("");
+        ${keys.length > 1 ? `<button type="button" data-codex-gateway-key-delete="${escapeHtml(key.id)}">删除</button>` : ""}</div>`;
+    }).join("");
     const fetched = state.fetchedModels.length
       ? `上游有 ${state.fetchedModels.length} 个模型：${escapeHtml(state.fetchedModels.slice(0, 12).join("、"))}${state.fetchedModels.length > 12 ? "…" : ""} <button type="button" class="codex-plus-provider-link" data-codex-gateway-action="fill-models">全部填入</button>`
       : "";
@@ -522,7 +571,7 @@
         codexPlusProviderLine("接口地址", `<input type="text" class="codex-plus-provider-input" data-codex-gateway-field="baseUrl" value="${escapeHtml(draft.baseUrl)}" placeholder="https://example.com/v1" spellcheck="false">`),
       ].join(""))}
       ${codexPlusProviderCard("API Key", state.isNew
-        ? codexPlusProviderLine("Key", `<textarea class="codex-plus-provider-input codex-plus-provider-code" rows="2" data-codex-gateway-field="keys" placeholder="一行一个，多个 Key 自动轮换" spellcheck="false" autocomplete="off">${escapeHtml(draft.keys)}</textarea>`, "", true)
+        ? codexPlusProviderLine("Key", `<textarea class="codex-plus-provider-input codex-plus-provider-code" rows="2" data-codex-gateway-field="keys" ${state.busy === "save" ? "readonly" : ""} placeholder="一行一个，多个 Key 自动轮换" spellcheck="false" autocomplete="off">${escapeHtml(draft.keys)}</textarea>`, "", true)
         : `${keyRows || '<div class="codex-plus-provider-help">没有已保存的 Key。</div>'}
             <div class="codex-plus-provider-key-add"><input type="password" class="codex-plus-provider-input" data-codex-gateway-new-key="true" placeholder="sk-..." autocomplete="off" spellcheck="false">
             <button type="button" class="codex-plus-action-button" data-codex-gateway-action="add-key" ${busy ? "disabled" : ""}>添加 Key</button></div>`,
@@ -602,6 +651,17 @@
       const label = removeAccount.dataset.label || "";
       const answer = await codexPlusAsk({ title: "移除账号？", message: `从「${entry.name}」移除账号「${label}」。`, options: [{ value: "remove", label: "移除" }] });
       if (answer) await codexPlusGatewayMutate("remove_gateway_provider_account", { id: entry.id, credentialId: removeAccount.dataset.codexGatewayAccountRemove }, { success: `已移除「${label}」。` });
+      return true;
+    }
+    const tempToggleKey = target.closest("[data-codex-gateway-key-temp-toggle]");
+    if (tempToggleKey && entry) {
+      if (tempToggleKey.disabled) return true;
+      const keyId = tempToggleKey.dataset.codexGatewayKeyTempToggle;
+      const disabled = tempToggleKey.dataset.tempDisabled !== "true";
+      await codexPlusGatewayMutate("set_gateway_key_temporarily_disabled", { relayId: entry.id, keyId, disabled }, {
+        busy: `key-temp:${keyId}`,
+        success: disabled ? "已临时停用该 Key（重启后自动恢复）。" : "已重新启用该 Key。",
+      });
       return true;
     }
     const replaceKey = target.closest("[data-codex-gateway-key-replace]");
@@ -750,6 +810,10 @@
     const args = value.startsWith("account:")
       ? { kind: "account", accountRef: value.slice("account:".length) }
       : { kind: value === "local" || value === "api" ? value : "none", accountRef: null };
+    if (args.kind === "account") {
+      const account = state.login?.accounts?.find(item => item.id === args.accountRef);
+      if (account?.accountRevision) args.accountRevision = account.accountRevision;
+    }
     state.loginBusy = true;
     state.loginRestartError = "";
     renderCodexPlusProviderPage();
@@ -867,10 +931,14 @@
     if (state.loginBusy || state.loginRestarting || document.hidden) return;
     void codexPlusGatewayCall("get_native_auth_state").then((result) => {
       if (result?.status !== "ok" || state.loginBusy || state.loginRestarting) return;
-      const pick = (login) => JSON.stringify([login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint, login?.drift, login?.restartBlockedReason, login?.actualLabel, (login?.accounts || []).map((account) => account.id)]);
+      // 菜单打开时保留列表和账号版本的同一份快照，防止主账号晋升后沿用旧菜单项。
+      if (document.querySelector(".codex-plus-provider-menu-popover")) return;
+      const pick = (login) => JSON.stringify([
+        login?.selection, login?.localLogin, login?.localLoginBlockedReason, login?.localLoginLaunchHint,
+        login?.drift, login?.restartBlockedReason, login?.actualLabel, login?.accounts,
+      ]);
       if (pick(result) === pick(state.login)) return;
       codexPlusLoginIdentityApplyState(result, { initializeBaseline: true });
-      if (document.querySelector(".codex-plus-provider-menu-popover")) return;
       renderCodexPlusProviderPage();
     });
   }

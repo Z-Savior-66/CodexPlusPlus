@@ -5,11 +5,14 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 
 const source = fs.readFileSync(require.resolve("./renderer-inject/46-service-settings.js"), "utf8");
+const backend = fs.readFileSync(require.resolve("./renderer-inject/40-backend-settings.js"), "utf8");
+const backendWrites = backend.slice(backend.indexOf("  async function setBackendSetting("),
+  backend.indexOf("  function syncCodexPlusBackendToggleButtons("));
 
 function harness({ settings = {}, windows = false, respond } = {}) {
   const posts = [];
   const toasts = [];
-  let reloads = 0;
+  let persisted = { ...settings };
   const context = vm.createContext({
     window: {},
     console,
@@ -20,28 +23,44 @@ function harness({ settings = {}, windows = false, respond } = {}) {
     clearTimeout: () => {},
     escapeHtml: (value) => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
     codexPlusBackendSettings: settings,
+    codexPlusBackendSettingsLoaded: true,
     codexPlusBackendSettingsSeq: 0,
     codexPlusIsWindowsPlatform: windows,
     codexPlusIsMacPlatform: false,
     postJson: async (path, payload) => {
       posts.push([path, JSON.parse(JSON.stringify(payload))]);
-      return respond ? respond(path, payload) : { status: "ok" };
+      if (respond) return respond(path, payload);
+      if (path !== "/settings/set") return { status: "ok" };
+      // 与后端设置投影一致，写入回执仅返回密钥的配置状态。
+      const { dictation, codexAppStepwiseApiKey, ...patch } = payload;
+      if (dictation) {
+        const { apiKey, ...fields } = dictation;
+        patch.dictation = { ...persisted.dictation, ...fields };
+        if (apiKey !== undefined) patch.dictation.apiKeyConfigured = !!apiKey.trim();
+      }
+      if (codexAppStepwiseApiKey !== undefined) {
+        patch.codexAppStepwiseApiKeyConfigured = !!codexAppStepwiseApiKey.trim();
+      }
+      persisted = { ...persisted, ...patch };
+      return persisted;
     },
     showToast: (message) => toasts.push(message),
-    loadBackendSettings: async () => { reloads += 1; },
     emitCodexPlusSettingsChanged: () => {},
     codexPlusAsk: async () => ({ value: "clear", text: null }),
     openCodexPlusPage: () => {},
   });
+  vm.runInContext(backendWrites, context);
   vm.runInContext(source, context);
-  return { context, posts, toasts, reloads: () => reloads, settings: () => vm.runInContext("codexPlusBackendSettings", context) };
+  return { context, posts, toasts, settings: () => vm.runInContext("codexPlusBackendSettings", context) };
 }
 
-/** 只带一个 data-* 属性的假输入框，够 closest / getAttribute / hasAttribute 用。 */
-function field(attr, key, value) {
+/** 凭据随所在表单显示的地址提交。 */
+function field(attr, key, value, address = "") {
   const node = {
     value,
-    closest: (selector) => (selector.includes(`[${attr}]`) ? node : null),
+    closest: (selector) => selector === "[data-codex-plus-service-section]"
+      ? { querySelector: () => address === null ? null : { value: address } }
+      : (selector.includes(`[${attr}]`) ? node : null),
     getAttribute: (name) => (name === attr ? key : null),
     hasAttribute: (name) => name === attr,
   };
@@ -72,7 +91,7 @@ async function runServiceSettingsTests() {
     assert.equal(context.renderCodexPlusServiceSettingsAfterGroup("pet"), "");
   }
 
-  // 2. 填了 Key 只发 Key 本身；页面只记「已配置」，输入框清空。留空不写。
+  // 2. 填了 Key 只发 Key 和持有地址；页面只记「已配置」，输入框清空。留空不写。
   {
     const h = harness({ settings: { dictation: { enabled: true, provider: "api", model: "m" } } });
     const empty = field("data-codex-plus-dictation-secret", "apiKey", "   ");
@@ -83,9 +102,55 @@ async function runServiceSettingsTests() {
     assert.equal(h.context.handleCodexPlusServiceSettingsChange(secret), true);
     await flush();
     assert.equal(secret.value, "");
-    assert.deepEqual(h.posts, [["/settings/set", { dictation: { apiKey: "sk-new" } }]]);
+    assert.deepEqual(h.posts, [["/settings/set", { dictation: { apiKey: "sk-new", expectedBaseUrl: "" } }]]);
     assert.equal(h.settings().dictation.apiKeyConfigured, true);
     assert.equal("apiKey" in h.settings().dictation, false, "本地副本不留 Key");
+  }
+
+  // 当前窗口表单的服务地址可能落后于其他窗口的保存结果。凭据提交携带实际看到的地址。
+  {
+    const address = "https://first.example.test/v1";
+    const h = harness({ settings: {
+      dictation: { provider: "api", baseUrl: "https://second.example.test/v1" },
+      codexAppStepwiseBaseUrl: "https://second.example.test/v1",
+    } });
+    for (const input of [
+      field("data-codex-plus-dictation-secret", "apiKey", "voice-fixture", address),
+      field("data-codex-plus-stepwise-field", "codexAppStepwiseApiKeyEnv", "SUGGESTIONS_FIXTURE", address),
+      field("data-codex-plus-stepwise-secret", "codexAppStepwiseApiKey", "detached-fixture", null),
+    ]) {
+      h.context.handleCodexPlusServiceSettingsChange(input);
+      await flush();
+    }
+    assert.equal(h.posts.length, 2);
+    assert.match(h.toasts.at(-1), /地址已变更/);
+    assert.equal(h.posts[0][1].dictation.expectedBaseUrl, address);
+    assert.equal(h.posts[1][1].codexAppStepwiseExpectedBaseUrl, address);
+  }
+
+  // 地址输入框失焦后马上填写密钥，须等地址回执再提交这一把密钥。
+  {
+    const address = "https://next.example.test/v1";
+    let finishAddress;
+    const h = harness({
+      settings: { codexAppStepwiseBaseUrl: "https://first.example.test/v1" },
+      respond: (_path, payload) => payload.codexAppStepwiseBaseUrl
+        ? new Promise((resolve) => { finishAddress = resolve; })
+        : { codexAppStepwiseBaseUrl: address, codexAppStepwiseApiKeyConfigured: true },
+    });
+    const change = h.context.handleCodexPlusServiceSettingsChange;
+    change(field("data-codex-plus-stepwise-field", "codexAppStepwiseBaseUrl", address));
+    change(field("data-codex-plus-stepwise-secret", "codexAppStepwiseApiKey", "key-fixture", address));
+    await flush();
+    assert.deepEqual(h.posts, [["/settings/set", { codexAppStepwiseBaseUrl: address }]]);
+    finishAddress({ codexAppStepwiseBaseUrl: address, codexAppStepwiseApiKeyConfigured: false });
+    await flush();
+    assert.equal(h.posts.length, 2);
+    assert.deepEqual(h.posts[1], ["/settings/set", {
+      codexAppStepwiseApiKey: "key-fixture", codexAppStepwiseExpectedBaseUrl: address,
+    }]);
+    assert.equal(h.settings().codexAppStepwiseApiKeyConfigured, true);
+    assert.deepEqual(h.toasts, []);
   }
 
   // 3. 普通字段只发这一项（不带 enabled），下一步建议的 Key 写进自己的字段。
@@ -96,11 +161,13 @@ async function runServiceSettingsTests() {
     await flush();
     assert.deepEqual(h.posts, [
       ["/settings/set", { dictation: { model: "whisper-1" } }],
-      ["/settings/set", { codexAppStepwiseApiKey: "sk-step" }],
+      ["/settings/set", { codexAppStepwiseApiKey: "sk-step", codexAppStepwiseExpectedBaseUrl: "" }],
     ]);
     assert.equal(h.settings().codexAppStepwiseApiKeyConfigured, true);
     assert.equal(h.settings().codexAppStepwiseApiKey, undefined);
+    assert.equal(h.settings().dictation.model, "whisper-1");
     assert.equal(h.settings().dictation.enabled, false);
+    assert.deepEqual(h.toasts, []);
   }
 
   // 4. 数值按后端范围收口，输入框也改成收口后的值。
@@ -119,14 +186,14 @@ async function runServiceSettingsTests() {
     ]);
   }
 
-  // 5. 写失败：提示原因并重新读后端设置，页面回到真实值。
+  // 5. 写失败：提示原因，回到该字段最后确认的值。
   {
     const h = harness({ settings: { codexAppStepwiseModel: "a" }, respond: () => ({ status: "failed", message: "设置已被其他窗口修改" }) });
     h.context.handleCodexPlusServiceSettingsChange(field("data-codex-plus-stepwise-field", "codexAppStepwiseModel", "b"));
     await flush();
     await flush();
     assert.deepEqual(h.toasts, ["保存失败：设置已被其他窗口修改"]);
-    assert.equal(h.reloads(), 1);
+    assert.equal(h.settings().codexAppStepwiseModel, "a");
   }
 
   // 6. 选预设只改端点、模型与 provider；从 SenseVoice 切「自定义」会切回 api 并清掉本地占位地址。
@@ -145,13 +212,10 @@ async function runServiceSettingsTests() {
     assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { provider: "api", baseUrl: "", model: "" } }]);
 
     // 清除 API Key：codexPlusAsk 返回 { value: "clear", text: null } 时确实发出清空请求。
-    const clearButton = {
-      closest: (selector) => (selector.includes("data-codex-plus-dictation-secret-clear") ? clearButton : null),
-      hasAttribute: (name) => name === "data-codex-plus-dictation-secret-clear",
-    };
+    const clearButton = field("data-codex-plus-dictation-secret-clear", "apiKey", "");
     assert.equal(h.context.handleCodexPlusServiceSettingsClick(clearButton), true);
     await flush();
-    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { apiKey: "" } }]);
+    assert.deepEqual(h.posts.at(-1), ["/settings/set", { dictation: { apiKey: "", expectedBaseUrl: "" } }]);
   }
 
   // 7. 原生浏览器状态：只读，文案与管理器一致；读失败显示检测失败。

@@ -112,8 +112,10 @@ pub const TAKEOVER_FAILURE_BACKOFF_SECONDS: f64 = 30.0;
 pub const RESTART_STOP_WAIT_TIMEOUT_MS: u64 = 5_000;
 pub(crate) const RESTART_STOP_WAIT_INTERVAL_MS: u64 = 100;
 /// 「等旧启动器退出」轮询退避的上限。
+#[cfg(any(windows, test))]
 const LAUNCHER_WAIT_BACKOFF_MAX_MS: u64 = 1_000;
 /// 强制结束后，再等多久确认残留实例已经消失。
+#[cfg(any(windows, target_os = "linux", test))]
 const LAUNCHER_FORCE_KILL_GRACE_MS: u64 = 2_000;
 pub const WATCHER_RUN_NAME: &str = "CodexPlusPlusWatcher";
 pub const WATCHER_RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -516,6 +518,64 @@ pub enum ProcessInstanceState {
     Unknown,
 }
 
+/// 同一次内核查询给出父进程和微秒级出生时间，供 macOS 上按代际停止应用使用。
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MacosProcessIdentity {
+    pub birth_micros: u64,
+    pub parent_pid: u32,
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_process_identity(pid: u32) -> std::io::Result<Option<MacosProcessIdentity>> {
+    use std::io::{Error, ErrorKind};
+    let pid = i32::try_from(pid)
+        .ok()
+        .filter(|pid| *pid > 1)
+        .ok_or_else(|| Error::new(ErrorKind::InvalidInput, "无效的应用进程号"))?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as i32;
+    // SAFETY: 缓冲区的类型与 PROC_PIDTBSDINFO 一致，只在内核返回完整结构体后读取。
+    let read = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, info.as_mut_ptr().cast(), size) };
+    if read <= 0 {
+        let error = Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(None)
+        } else {
+            Err(error)
+        };
+    }
+    if read != size {
+        return Err(Error::new(ErrorKind::InvalidData, "读取进程身份不完整"));
+    }
+    let info = unsafe { info.assume_init() };
+    if info.pbi_pid != pid as u32 || info.pbi_uid != unsafe { libc::geteuid() } {
+        return Err(Error::new(ErrorKind::PermissionDenied, "无法确认进程归属"));
+    }
+    if info.pbi_start_tvsec == 0 || info.pbi_start_tvusec >= 1_000_000 {
+        return Err(Error::new(ErrorKind::InvalidData, "无法确认进程启动时间"));
+    }
+    Ok(Some(MacosProcessIdentity {
+        birth_micros: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        parent_pid: info.pbi_ppid,
+    }))
+}
+
+/// 按 PID 取得应用对象，再核对代际。相同 bundle 的其它运行副本不会收到退出事件。
+#[cfg(target_os = "macos")]
+pub(crate) fn quit_macos_application(pid: u32, birth_micros: u64) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let Some(app) =
+            objc2_app_kit::NSRunningApplication::runningApplicationWithProcessIdentifier(pid as i32)
+        else {
+            return false;
+        };
+        !app.isTerminated()
+            && matches!(macos_process_identity(pid), Ok(Some(info)) if info.birth_micros == birth_micros)
+            && app.terminate()
+    })
+}
+
 #[cfg(windows)]
 pub fn inspect_process_instance(process_id: u32) -> ProcessInstanceState {
     if process_id == 0 {
@@ -627,11 +687,142 @@ mod process_identity_tests {
     use super::*;
 
     #[test]
+    fn linux_main_stop_excludes_multi_data_even_on_the_requested_debug_port() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("codex-multi");
+        let path = root.join("long name").join("user-data");
+        std::fs::create_dir_all(&path).unwrap();
+        let selected = path.canonicalize().unwrap();
+        let port = "--remote-debugging-port=9533".to_string();
+        assert!(linux_main_arguments_match(std::slice::from_ref(&port), 9533, None).unwrap());
+        for args in [
+            vec![port.clone(), format!("--user-data-dir={}", path.display())],
+            vec![port.clone(), "--user-data-dir".into(), path.display().to_string()],
+        ] {
+            assert!(!linux_main_arguments_match(&args, 9533, None).unwrap());
+            assert!(linux_main_arguments_match(&args, 9533, Some(&selected)).unwrap());
+            assert!(check_main_data_dir(Some(&selected), std::slice::from_ref(&root)).is_err());
+        }
+        let invalid = vec![port.clone(), "--user-data-dir".into()];
+        assert!(linux_main_arguments_match(&invalid, 9533, None).is_err());
+        assert!(!linux_main_arguments_match(&[port, "--type=renderer".into()], 9533, None).unwrap());
+    }
+
+    #[test]
+    fn linux_main_stop_waits_for_verified_exit_after_force() {
+        use std::cell::Cell;
+        for (forced_exit, expected) in [(false, false), (true, true)] {
+            let alive = Cell::new(true);
+            let mut requested = Vec::new();
+            let result = stop_linux_main_with(
+                || Ok(alive.get()),
+                |force| {
+                    requested.push(force);
+                    if force && forced_exit {
+                        alive.set(false);
+                    }
+                    Ok(())
+                },
+                Duration::ZERO,
+                Duration::ZERO,
+            );
+            assert_eq!(result.is_ok(), expected);
+            assert_eq!(requested, [false, true]);
+        }
+        let unknown = stop_linux_main_with(
+            || anyhow::bail!("unknown"),
+            |_| panic!("unknown identity must never receive a signal"),
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!(unknown.is_err());
+        let error = stop_linux_main_with(
+            || Ok(true),
+            |force| {
+                anyhow::ensure!(!force, "force failed");
+                Ok(())
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert_eq!(error.unwrap_err().to_string(), "force failed");
+    }
+
+    #[test]
     fn parses_ps_elapsed_time_formats() {
         assert_eq!(parse_ps_elapsed_seconds("03:04"), Some(184));
         assert_eq!(parse_ps_elapsed_seconds("02:03:04"), Some(7_384));
         assert_eq!(parse_ps_elapsed_seconds("2-02:03:04"), Some(180_184));
         assert_eq!(parse_ps_elapsed_seconds("invalid"), None);
+    }
+
+    #[test]
+    fn macos_main_process_selection_checks_user_data_before_debug_port_or_spki() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("isolated profile");
+        std::fs::create_dir(&data).unwrap();
+        let canonical = data.canonicalize().unwrap();
+        for mut args in [
+            vec![format!("--user-data-dir={}", data.display())],
+            vec!["--user-data-dir".to_string(), data.to_string_lossy().to_string()],
+        ] {
+            assert!(macos_main_from_arguments(17, 100, &args, None).unwrap().is_none());
+            args.extend([
+                "--remote-debugging-port".to_owned(),
+                "9229".to_owned(),
+                "--ignore-certificate-errors-spki-list=abc=".to_owned(),
+            ]);
+            assert!(macos_main_from_arguments(17, 100, &args, None).unwrap().is_none());
+            let process = macos_main_from_arguments(17, 100, &args, Some(&canonical))
+                .unwrap()
+                .unwrap();
+            assert_eq!(process.debug_port, Some(9229));
+            assert_eq!(process.compat_spki.as_deref(), Some("abc="));
+            assert!(
+                process
+                    .owns_debug_listener(9229, |_| true, |_| Some((17, 100)))
+                    .unwrap()
+            );
+            for owner in [None, Some((18, 100)), Some((17, 101))] {
+                assert!(process.owns_debug_listener(9229, |_| true, |_| owner).is_err());
+            }
+            assert!(
+                process
+                    .owns_debug_listener(9300, |_| panic!(), |_| panic!())
+                    .is_err()
+            );
+            assert_ne!(
+                process,
+                macos_main_from_arguments(17, 101, &args, Some(&canonical))
+                    .unwrap()
+                    .unwrap()
+            );
+        }
+        let main = macos_main_from_arguments(18, 101, &[], None).unwrap().unwrap();
+        assert_eq!(main.debug_port, None);
+        assert!(main.compat_spki.is_none());
+        assert!(
+            !main
+                .owns_debug_listener(9229, |_| panic!(), |_| panic!())
+                .unwrap()
+        );
+        for args in [
+            vec!["--type=renderer".to_owned()],
+            vec!["--type".to_owned(), "gpu-process".to_owned()],
+        ] {
+            assert!(macos_main_from_arguments(19, 100, &args, None).unwrap().is_none());
+        }
+        for args in [
+            vec!["--user-data-dir".to_owned()],
+            vec!["--user-data-dir=".to_owned()],
+            vec!["--user-data-dir=relative".to_owned()],
+            vec![
+                "--remote-debugging-port=9229".to_owned(),
+                "--remote-debugging-port=9300".to_owned(),
+            ],
+        ] {
+            assert!(macos_main_from_arguments(20, 100, &args, None).is_err());
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -696,6 +887,9 @@ mod process_identity_tests {
             "  65 /Applications/Codex++.app/Contents/MacOS/CodexPlusPlus",
             // 包内 CLI 的 bundle id 也在 com.openai.codex.* 下，但它不是桌面主进程。
             "  66 /Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex app-server --listen stdio://",
+            "  67 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir=/tmp/worker",
+            "  68 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --user-data-dir /tmp/worker",
+            "  69 /Applications/ChatGPT.app/Contents/MacOS/ChatGPT --type=renderer",
         ];
         let identifiers = |app_dir: &Path| match app_dir.to_string_lossy().as_ref() {
             "/Applications/ChatGPT.app" => Some("com.openai.codex".to_string()),
@@ -2092,6 +2286,7 @@ pub(crate) fn debug_port_from_command_line(command_line: &str) -> Option<u16> {
 ///
 /// 抽成纯函数是为了能在 macOS 上测「多开不允许退回、主实例允许退回」这条关键分支
 /// （Windows 分支本身在本机不编译）。
+#[cfg(any(windows, test))]
 fn select_stop_targets(
     port_matched: Vec<u32>,
     all_codex: impl FnOnce() -> Vec<u32>,
@@ -2503,7 +2698,7 @@ pub fn find_macos_codex_processes_without_debug_port() -> Vec<u32> {
 
 /// 外部启动的判据：主进程参数里没有调试端口。Codex++ 拉起的主实例和多开实例
 /// 都带各自的端口，不会落进这个集合，按它结束不会误杀多开。
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn macos_codex_process_ids_without_debug_port_with<'a>(
     process_lines: impl IntoIterator<Item = &'a str>,
     bundle_identifier: impl Fn(&Path) -> Option<String>,
@@ -2511,27 +2706,338 @@ fn macos_codex_process_ids_without_debug_port_with<'a>(
     macos_codex_process_ids_with(
         process_lines
             .into_iter()
-            .filter(|line| !line.contains("--remote-debugging-port")),
+            .filter(|line| !line.contains("--remote-debugging-port")
+                && !line.contains("--user-data-dir") && !line.contains(" --type")),
         bundle_identifier,
     )
 }
 
-/// macOS：结束主 Codex 并等待退出（「停止 Codex」与重启共用）。
-///
-/// 按端口匹配到就只结束那几个；一个都没匹配到时，退回结束没带调试端口的主进程——
-/// 那是外部启动的 Codex，只按端口找会认为「没在运行」而停不掉它。
-#[cfg(target_os = "macos")]
-pub fn stop_main_codex_processes_and_wait(debug_port: u16) {
-    if !find_macos_codex_processes_for_debug_port(debug_port).is_empty() {
-        stop_codex_processes_for_debug_port_and_wait(debug_port);
-        return;
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct MacosMainProcess {
+    pub pid: u32,
+    pub birth_micros: u64,
+    pub debug_port: Option<u16>,
+    pub compat_spki: Option<String>,
+    user_data_dir: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MacosMainProcess {
+    /// CDP 可用却无法证实监听者时，不能据此复用或重启当前进程。
+    pub(crate) fn owns_debug_listener(
+        &self,
+        requested: u16,
+        available: impl FnOnce(u16) -> bool,
+        owner: impl FnOnce(u16) -> Option<(u32, u64)>,
+    ) -> anyhow::Result<bool> {
+        let Some(port) = self.debug_port else {
+            return Ok(false);
+        };
+        anyhow::ensure!(port == requested, "Codex 主实例调试端口已变化，已取消重启");
+        if !available(port) {
+            return Ok(false);
+        }
+        anyhow::ensure!(
+            owner(port) == Some((self.pid, self.birth_micros)),
+            "无法确认 Codex 主实例调试端口的归属，已取消重启"
+        );
+        Ok(true)
     }
-    terminate_macos_processes_and_wait(
-        find_macos_codex_processes_without_debug_port(),
-        find_macos_codex_processes_without_debug_port,
-        RESTART_STOP_WAIT_TIMEOUT_MS,
-        RESTART_STOP_WAIT_INTERVAL_MS,
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn desktop_argument<'a>(args: &'a [String], name: &str) -> anyhow::Result<Option<&'a str>> {
+    let mut found = None;
+    for (index, arg) in args.iter().enumerate() {
+        let value = if arg == name {
+            args.get(index + 1).map(String::as_str).unwrap_or_default()
+        } else if let Some(value) = arg.strip_prefix(name).and_then(|rest| rest.strip_prefix('=')) {
+            value
+        } else {
+            continue;
+        };
+        anyhow::ensure!(
+            found.is_none() && !value.is_empty() && !value.starts_with("--"),
+            "无法确认 Codex 启动参数 {name}"
+        );
+        found = Some(value);
+    }
+    Ok(found)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn desktop_user_data_dir(args: &[String]) -> anyhow::Result<Option<PathBuf>> {
+    let Some(value) = desktop_argument(args, "--user-data-dir")? else {
+        return Ok(None);
+    };
+    let path = Path::new(value);
+    anyhow::ensure!(path.is_absolute(), "无法确认 Codex 数据目录");
+    match path.canonicalize() {
+        Ok(path) => Ok(Some(path)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(path.to_owned())),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_main_from_arguments(
+    pid: u32,
+    birth_micros: u64,
+    args: &[String],
+    expected_user_data: Option<&Path>,
+) -> anyhow::Result<Option<MacosMainProcess>> {
+    if args
+        .iter()
+        .any(|arg| arg == "--type" || arg.starts_with("--type="))
+    {
+        return Ok(None);
+    }
+    let user_data_dir = desktop_user_data_dir(args)?;
+    if user_data_dir.as_deref() != expected_user_data {
+        return Ok(None);
+    }
+    let debug_port = desktop_argument(args, "--remote-debugging-port")?
+        .map(str::parse::<u16>)
+        .transpose()?;
+    anyhow::ensure!(debug_port != Some(0), "无法确认 Codex 调试端口");
+    let compat_spki = desktop_argument(args, "--ignore-certificate-errors-spki-list")?.map(str::to_owned);
+    Ok(Some(MacosMainProcess {
+        pid,
+        birth_micros,
+        debug_port,
+        compat_spki,
+        user_data_dir,
+    }))
+}
+
+/// 按当前用户、实际可执行文件和原始 argv 选择唯一主实例。隔离实例与主实例使用同一 .app。
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_main_process(
+    app_dir: &Path,
+    extra_args: &[String],
+) -> anyhow::Result<Option<MacosMainProcess>> {
+    let executable = crate::app_paths::build_codex_executable(app_dir).canonicalize()?;
+    let expected = desktop_user_data_dir(extra_args)?;
+    let mut main = None;
+    for pid in crate::multi_worker::macos_process_ids_for_image(&executable)? {
+        let Some(info) = macos_process_identity(pid)? else {
+            continue;
+        };
+        let arguments = crate::multi_worker::macos_process_arguments(pid)?;
+        anyhow::ensure!(
+            arguments.first().is_some_and(|image| Path::new(image)
+                .canonicalize()
+                .is_ok_and(|path| path == executable)),
+            "无法确认 Codex 主程序路径"
+        );
+        let Some(candidate) =
+            macos_main_from_arguments(pid, info.birth_micros, &arguments[1..], expected.as_deref())?
+        else {
+            continue;
+        };
+        anyhow::ensure!(
+            macos_process_identity(pid)?
+                .is_some_and(|current| current.birth_micros == candidate.birth_micros),
+            "核验期间 Codex 进程已更换"
+        );
+        anyhow::ensure!(main.is_none(), "多个 Codex 进程使用同一数据目录，无法确认主实例");
+        main = Some(candidate);
+    }
+    Ok(main)
+}
+
+#[cfg(target_os = "macos")]
+impl MacosMainProcess {
+    pub(crate) fn request_quit(&self, app_dir: &Path, args: &[String]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            macos_main_process(app_dir, args)?.as_ref() == Some(self),
+            "Codex 主实例已更换，已取消退出"
+        );
+        anyhow::ensure!(
+            quit_macos_application(self.pid, self.birth_micros),
+            "无法请求 Codex 主实例退出"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn exited(&self) -> anyhow::Result<bool> {
+        Ok(macos_process_identity(self.pid)?.is_none_or(|info| info.birth_micros != self.birth_micros))
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn check_main_data_dir(data: Option<&Path>, excluded: &[PathBuf]) -> anyhow::Result<()> {
+    if let Some(data) = data {
+        anyhow::ensure!(
+            !excluded.iter().any(|root| {
+                data.starts_with(root) || root.canonicalize().is_ok_and(|root| data.starts_with(root))
+            }),
+            "所选数据目录属于多开实例，已取消退出"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_main_arguments_match(
+    args: &[String],
+    debug_port: u16,
+    expected_user_data: Option<&Path>,
+) -> anyhow::Result<bool> {
+    if args.iter().any(|arg| arg == "--type" || arg.starts_with("--type=")) {
+        return Ok(false);
+    }
+    // 端口可被多开复用。没有显式主目录时，只能选择未传数据目录的进程。
+    if desktop_user_data_dir(args)?.as_deref() != expected_user_data {
+        return Ok(false);
+    }
+    let port = desktop_argument(args, "--remote-debugging-port")?
+        .map(str::parse::<u16>)
+        .transpose()?;
+    Ok(port == Some(debug_port) && debug_port != 0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_main_process(
+    executable: &Path,
+    debug_port: u16,
+    expected_user_data: Option<&Path>,
+) -> anyhow::Result<Option<(u32, u64)>> {
+    use crate::multi_worker::{linux_process_arguments, linux_process_lifetime};
+    use std::os::unix::fs::MetadataExt;
+
+    let uid = current_uid();
+    let mut main = None;
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if metadata.uid() != uid {
+            continue;
+        }
+        let image = match std::fs::read_link(entry.path().join("exe")) {
+            Ok(image) => image,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            // 其它不可调试的同用户进程不应阻止退出，目标身份不明时由上层核对托管会话。
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if image != executable {
+            continue;
+        }
+        let Some((birth, false)) = linux_process_lifetime(pid)? else {
+            continue;
+        };
+        let arguments = linux_process_arguments(pid)?;
+        anyhow::ensure!(!arguments.is_empty(), "无法确认 Codex 启动参数");
+        if !linux_main_arguments_match(&arguments[1..], debug_port, expected_user_data)? {
+            continue;
+        }
+        anyhow::ensure!(
+            linux_process_lifetime(pid)? == Some((birth, false))
+                && std::fs::read_link(entry.path().join("exe"))? == executable,
+            "核验期间 Codex 进程已更换"
+        );
+        anyhow::ensure!(main.is_none(), "多个 Codex 进程使用同一数据目录，无法确认主实例");
+        main = Some((pid, birth));
+    }
+    Ok(main)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn stop_linux_main_with(
+    mut alive: impl FnMut() -> anyhow::Result<bool>,
+    mut send_signal: impl FnMut(bool) -> anyhow::Result<()>,
+    graceful: Duration,
+    forced: Duration,
+) -> anyhow::Result<()> {
+    for (force, timeout) in [(false, graceful), (true, forced)] {
+        if !alive()? {
+            return Ok(());
+        }
+        if let Err(error) = send_signal(force) {
+            return if alive()? { Err(error) } else { Ok(()) };
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while alive()? {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(RESTART_STOP_WAIT_INTERVAL_MS));
+        }
+    }
+    anyhow::ensure!(!alive()?, "Codex 进程尚未退出");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+pub fn stop_main_codex_processes_and_wait(
+    app_dir: &Path,
+    debug_port: u16,
+    extra_args: &[String],
+    excluded_user_data_roots: &[PathBuf],
+) -> anyhow::Result<usize> {
+    let executable = crate::app_paths::build_codex_executable(app_dir).canonicalize()?;
+    let expected = desktop_user_data_dir(extra_args)?;
+    check_main_data_dir(expected.as_deref(), excluded_user_data_roots)?;
+    let find = || linux_main_process(&executable, debug_port, expected.as_deref());
+    let Some((pid, birth)) = find()? else {
+        return Ok(0);
+    };
+    stop_linux_main_with(
+        || Ok(crate::multi_worker::linux_process_lifetime(pid)? == Some((birth, false))),
+        |force| {
+            anyhow::ensure!(find()? == Some((pid, birth)), "Codex 主实例已更换，已取消退出");
+            let status = Command::new("kill")
+                .arg(if force { "-9" } else { "-15" })
+                .arg(pid.to_string())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()?;
+            anyhow::ensure!(status.success(), "无法请求 Codex 主实例退出");
+            Ok(())
+        },
+        Duration::from_millis(RESTART_STOP_WAIT_TIMEOUT_MS),
+        Duration::from_millis(LAUNCHER_FORCE_KILL_GRACE_MS),
+    )?;
+    anyhow::ensure!(find()?.is_none(), "Codex 主实例已经重开，已停止重启");
+    Ok(1)
+}
+
+/// 管理器停止和重启共用。只允许已选中的主实例退出，端口相同的多开进程也不属于主实例。
+#[cfg(target_os = "macos")]
+pub fn stop_main_codex_processes_and_wait(
+    app_dir: &Path,
+    debug_port: u16,
+    extra_args: &[String],
+    excluded_user_data_roots: &[PathBuf],
+) -> anyhow::Result<usize> {
+    let Some(main) = macos_main_process(app_dir, extra_args)? else {
+        return Ok(0);
+    };
+    check_main_data_dir(main.user_data_dir.as_deref(), excluded_user_data_roots)?;
+    anyhow::ensure!(
+        main.debug_port.is_none_or(|port| port == debug_port),
+        "Codex 主实例调试端口已变化，已取消退出"
     );
+    main.request_quit(app_dir, extra_args)?;
+    let deadline = std::time::Instant::now() + Duration::from_millis(RESTART_STOP_WAIT_TIMEOUT_MS);
+    while !main.exited()? {
+        anyhow::ensure!(std::time::Instant::now() < deadline, "Codex 进程尚未退出");
+        std::thread::sleep(Duration::from_millis(RESTART_STOP_WAIT_INTERVAL_MS));
+    }
+    anyhow::ensure!(
+        macos_main_process(app_dir, extra_args)?.is_none(),
+        "Codex 主实例已经重开，已停止重启"
+    );
+    Ok(1)
 }
 
 #[cfg(target_os = "macos")]
@@ -2539,7 +3045,7 @@ fn macos_codex_process_ids<'a>(process_lines: impl IntoIterator<Item = &'a str>)
     macos_codex_process_ids_with(process_lines, read_macos_bundle_identifier)
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 fn macos_codex_process_ids_with<'a>(
     process_lines: impl IntoIterator<Item = &'a str>,
     bundle_identifier: impl Fn(&Path) -> Option<String>,

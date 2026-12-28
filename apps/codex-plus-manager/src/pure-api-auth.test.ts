@@ -3,13 +3,16 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
-import { modelSlugFromRowName, suffixWindowString } from "./model-metadata.ts";
-import { independentProxyEnabled, setIndependentProxyConfigured, requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, normalizeRelayModelRoutes } from "./model-routes.ts";
+import { modelSlugFromRowName, retainModelMetadataForSlugs, suffixWindowString } from "./model-metadata.ts";
+import { modelWindowRowsFromProfile, serializeModelWindowRows } from "./model-windows.ts";
+import { serializeRelayHeaders } from "./relay-headers.ts";
+import { setIndependentProxyConfigured, requiresLocalForwarding, normalizeRelayModelRoutes } from "./model-routes.ts";
 import { sessionProviderForProtocol } from "./relay-session.ts";
 import { aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile } from "./aggregate-members.ts";
 import { relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey } from "./provider-api-keys.ts";
 import { resolveProviderName, tomlSectionStringValue } from "./provider-name.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
+import { tomlSyntaxLines as tomlStructureMask } from "./context-config-text.ts";
 
 // 执行 App 中实际使用的配置 helper，避免把另一份实现复制进测试。
 const source = readAppSource() + "\n" + readFileSync(new URL("./relay-profile-editing.ts", import.meta.url), "utf8")
@@ -26,11 +29,10 @@ const names = new Set([
   "setTomlSectionBoolKey", "setTomlSectionStringKey", "setTomlSectionRawKey", "removeTomlSectionKey",
   "tomlString", "ensureTrailingNewline", "joinTomlSections", "splitTomlRootAndTables",
   "normalizeRelaySessionProvider", "relaySessionProviderFromConfig", "relaySessionProvider",
-  "relayEditorMode",
+  "relayEditorMode", "relayDraftWithModelRows",
   "isAggregateRelayProfile",
   "tomlQuotedValue", "tomlDottedKeyPath", "tomlKeyPathName", "codexProviderSectionName",
   "tomlKeyAssignment", "tomlInlineComment",
-  "tomlStructureMask",
 ]);
 const helpers = app.statements.filter((node) =>
   ts.isFunctionDeclaration(node) && node.name && names.has(node.name.text));
@@ -40,9 +42,11 @@ const code = ts.transpileModule(helpers.map((node) => node.getText(app).replace(
 }).outputText;
 const context = vm.createContext({
   exports: {},
+  tomlStructureMask,
   PROTOCOL_PROXY_BASE_URL: "http://127.0.0.1:57321/v1",
   CHAT_UPSTREAM_BASE_URL_KEY: "codex_plus_chat_base_url",
-  requestCompatibilityEnabled, stripImageGenerationToolEnabled, stripResponsesImageDetailEnabled, stripResponsesOutputEncryptedContentEnabled, imageCompressEnabled, zstdRequestCompressionEnabled, pureApiImageGenerationEnabled, independentProxyEnabled, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,
+  requiresLocalForwarding, normalizeRelayModelRoutes, sessionProviderForProtocol, modelSlugFromRowName, suffixWindowString,
+  retainModelMetadataForSlugs, serializeModelWindowRows, serializeRelayHeaders,
   aggregateMemberCandidates, isAggregateProfile, isOfficialLoginMemberProfile,
   relayProfileWithUpdatedApiKey, resolveProviderName, tomlSectionStringValue,
 });
@@ -64,6 +68,37 @@ test("new pure API files use explicit provider auth without requiring official l
   assert.match(generated.configContents, /requires_openai_auth = false/);
   assert.match(generated.configContents, /experimental_bearer_token = "fixture-provider-key"/);
   assert.equal(JSON.parse(generated.authContents).OPENAI_API_KEY, "fixture-provider-key");
+});
+
+test("Responses 图片处理对新建、编辑和关闭后的配置使用同一转发规则", () => {
+  for (const mode of ["strip", "vlm"]) {
+    const source = profile();
+    const modelVlm = JSON.stringify({ "another-model": mode });
+    const generated = context.withGeneratedRelayFiles({ ...source, modelVlm });
+    const edited = context.applyRelayProfilePatchToFiles(source, { modelVlm });
+    for (const configured of [generated, edited]) {
+      assert.equal(context.codexBaseUrlFromConfig(configured.configContents), context.PROTOCOL_PROXY_BASE_URL);
+      assert.equal(configured.upstreamBaseUrl, source.baseUrl);
+      const restored = context.applyRelayProfilePatchToFiles(configured, { modelVlm: "{}" });
+      assert.equal(context.codexBaseUrlFromConfig(restored.configContents), source.baseUrl);
+    }
+  }
+});
+
+test("供应商编辑器仅改名保存后仍按列表外模型的图片规则转发", () => {
+  for (const mode of ["strip", "vlm"]) {
+    const original = context.withGeneratedRelayFiles({
+      ...profile(), modelList: "other", modelMetadata: "", modelVlm: JSON.stringify({ fixture: mode }),
+    });
+    const rows = modelWindowRowsFromProfile(original.modelList, "{}", original.modelVlm);
+    const renamed = context.applyRelayProfilePatchToFiles(original, { name: "renamed" });
+    const saved = context.relayDraftWithModelRows(renamed, rows);
+    assert.equal(saved.name, "renamed");
+    assert.equal(saved.modelList, "other");
+    assert.equal(saved.modelVlm, original.modelVlm);
+    assert.equal(requiresLocalForwarding(saved), true);
+    assert.equal(context.codexBaseUrlFromConfig(saved.configContents), context.PROTOCOL_PROXY_BASE_URL);
+  }
 });
 
 test("independent proxy keeps generated and edited Responses configs local without losing upstream or other draft fields", () => {

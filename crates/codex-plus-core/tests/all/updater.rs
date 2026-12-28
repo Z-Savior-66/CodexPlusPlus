@@ -266,6 +266,13 @@ fn downloaded_installer_requires_complete_marker_with_matching_size() {
     // 没留下半截的临时文件。
     assert!(!dir.path().join("pkg.dmg.part").exists());
 
+    // 两个通道即便使用同名附件也不能跨版本复用。
+    let mut other = release.clone();
+    other.version = "v1.1.0-beta.1".into();
+    assert!(codex_plus_core::update::downloaded_installer(&other, dir.path()).is_none());
+    std::fs::write(dir.path().join("pkg.dmg.complete"), "6\nhttps://example.test/pkg.dmg").unwrap();
+    assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_some());
+
     // 安装包被改过（大小对不上）就不算下好，点「安装」时会重新下载。
     std::fs::write(&path, b"abc").unwrap();
     assert!(codex_plus_core::update::downloaded_installer(&release, dir.path()).is_none());
@@ -299,6 +306,7 @@ fn downloaded_installer_does_not_reuse_same_name_from_another_source() {
 
     // 旧标记只有字节数，无法证明来自哪个更新源。
     std::fs::write(path.with_extension("exe.complete"), "6").unwrap();
+    assert!(codex_plus_core::update::downloaded_installer(&upstream, dir.path()).is_none());
     assert!(codex_plus_core::update::downloaded_installer(&fork, dir.path()).is_none());
 
     assert_eq!(download_asset_to(&fork, b"ghijkl", dir.path()).unwrap(), path);
@@ -346,4 +354,61 @@ fn prune_installed_installers_removes_versions_not_newer_than_current() {
     // 目录不存在或版本号非法时什么都不做。
     assert!(codex_plus_core::update::prune_installed_installers(&dir.path().join("missing"), "2.6.7").is_empty());
     assert!(codex_plus_core::update::prune_installed_installers(dir.path(), "dev").is_empty());
+}
+
+#[test]
+fn prune_installed_installers_compares_full_versions_and_keeps_uncertain_names() {
+    use codex_plus_core::update::prune_installed_installers;
+
+    let dir = tempfile::tempdir().unwrap();
+    let removed = [
+        "CodexPlusPlus-2.10.0-beta.1-windows-arm64-setup.exe",
+        "CodexPlusPlus-2.10.0-beta.2-linux-x86_64.pkg.tar.zst",
+        "CodexPlusPlus_v2.10.0-beta.2_x64.dmg",
+        "CodexPlusPlus-2.9.9-macos-universal.dmg",
+        "CodexPlusPlus_2.9.9-setup.exe",
+        "CodexPlusPlus-2.9.9-x86_64.AppImage",
+    ];
+    let kept = [
+        "CodexPlusPlus-2.10.0-beta.10-macos-universal.dmg",
+        "CodexPlusPlus-2.10.0-rc.1-windows-x64-setup.exe",
+        "CodexPlusPlus-2.10.0-linux-amd64.deb",
+        "CodexPlusPlus-2.10.1-macos-universal.dmg",
+        "CodexPlusPlus-2.10.0-beta-2-linux-x86_64.rpm",
+        "CodexPlusPlus-2.9.1-beta..1-macos-universal.dmg",
+        "CodexPlusPlus-2.9.1.2-macos-universal.dmg",
+        "CodexPlusPlus-2.9.1-unknown-variant.dmg",
+        "CodexPlusPlus-2.9.1-macos-universal.extra.dmg",
+        "CodexPlusPlus-2.9.1-windows-unknown-setup.exe",
+        "OtherApp-2.9.1-macos-universal.dmg",
+    ];
+    for name in removed.iter().chain(&kept) {
+        std::fs::write(dir.path().join(name), b"x").unwrap();
+        std::fs::write(dir.path().join(format!("{name}.complete")), b"1").unwrap();
+    }
+
+    assert!(prune_installed_installers(dir.path(), "2.10.0-").is_empty());
+    let pruned = prune_installed_installers(dir.path(), "v2.10.0-beta.2");
+    assert_eq!(pruned.len(), removed.len());
+    for name in removed.iter().chain(&kept) {
+        let keep = kept.contains(name);
+        assert_eq!(dir.path().join(name).exists(), keep, "{name}");
+        assert_eq!(
+            dir.path().join(format!("{name}.complete")).exists(),
+            keep,
+            "{name}"
+        );
+    }
+    let pruned = prune_installed_installers(dir.path(), "2.10.0-beta-2");
+    assert!(
+        pruned.contains(
+            &dir.path()
+                .join("CodexPlusPlus-2.10.0-beta-2-linux-x86_64.rpm")
+        )
+    );
+    assert!(
+        dir.path()
+            .join("CodexPlusPlus-2.10.0-linux-amd64.deb")
+            .exists()
+    );
 }

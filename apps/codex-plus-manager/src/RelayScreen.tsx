@@ -40,7 +40,7 @@ import { Button } from "@/components/ui/button";
 import { Avatar, Switch, makeRun, type Run } from "./gateway-ui";
 import { useGatewayPayload } from "./hub-shared";
 import { publishGatewayPayload, refreshGateway } from "./gateway-store";
-import { importCandidates, isDirectProxy, type GatewayResult, type ProviderDraft } from "./gateway-model";
+import { importCandidates, isDirectProxy, parseMaxOutputTokens, providerRelayOptions, type GatewayResult, type ProviderDraft } from "./gateway-model";
 import { entriesForPage } from "./provider-owner";
 import { useShowOtherAgents } from "./ProviderOwner";
 import { Menu, MenuItem, PageHeader } from "./ManagementPages";
@@ -489,7 +489,7 @@ export function RelayScreen({
   /** Codex 经本地服务时在直连列表点了某家供应商的「使用」：直接静默断开并切到该直连供应商。 */
   onSwitchDirectFromGateway?: (profileId: string) => void;
   /** 直连模式下点击某个 ChatGPT 账号的「使用」：把该账号写入 Codex 登录态并切到官方直连。 */
-  onSwitchChatgptDirect?: (accountRef: string, accountName: string) => void;
+  onSwitchChatgptDirect?: (accountRef: string, accountName: string, accountRevision?: string) => void;
   /** 从 Claude 等页点「在 Codex 里编辑」跳过来时直接打开对应供应商的编辑页。 */
   initialEditRelayId?: string | null;
   onConsumedEditRelay?: () => void;
@@ -539,8 +539,8 @@ export function RelayScreen({
   const detailPoolEntry = !isNewProfile && detailProfile
     ? (gatewayPayload?.pool ?? []).find((entry) => entry.linkedCodexRelay === detailProfile.id || entry.source === `codex:${detailProfile.id}`) ?? null
     : null;
-  const saveRelaySettings = async (next: BackendSettings) => {
-    return actions.saveSettingsValue(next, true);
+  const saveRelaySettings = async (next: BackendSettings, expectedRevision?: string) => {
+    return actions.saveSettingsValue(next, true, expectedRevision);
   };
   const [catalogBusy, setCatalogBusy] = useState(false);
   const checkManagedCatalog = async () => {
@@ -685,14 +685,9 @@ export function RelayScreen({
         customHeaders: (draft.customHeaders ?? [])
           .filter((row) => row.key.trim())
           .map((row) => ({ key: row.key.trim(), value: row.value })),
-        stripImageGenerationTool: draft.stripImageGenerationTool,
-        stripResponsesImageDetail: draft.stripResponsesImageDetail,
-        stripResponsesOutputEncryptedContent: draft.stripResponsesOutputEncryptedContent,
-        imageCompress: draft.imageCompress,
-        zstdRequestCompression: draft.zstdRequestCompression,
-        disableToolSearch: draft.disableToolSearch,
-        multiAgent: draft.multiAgent === "v1" || draft.multiAgent === "v2" ? draft.multiAgent : "",
-        compactionModel: draft.compactionModel?.trim() || "",
+        ...providerRelayOptions(draft),
+        // 直连引用由 GatewayProvider.adopt_relay_windows 读取这个兼容字段。
+        anthropicMaxTokens: parseMaxOutputTokens(draft.maxOutputTokens ?? "") ?? 0,
       },
       { allowGenerateFiles: true },
     );
@@ -936,7 +931,7 @@ export function RelayScreen({
         activeOfficialDirect,
         localLoginEnabled: normalized.chatgptCompatEnabled === true,
       }) ? (
-        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={(next) => void saveRelaySettings(next)} />
+        <NativeAuthControl form={normalized} onImportAuthJson={openPasteAuthJson} onSave={saveRelaySettings} />
       ) : null}
       <SkydiveControl
         chatgptCompatEnabled={normalized.chatgptCompatEnabled === true}
@@ -1319,7 +1314,7 @@ function SortableRelayProfileCard({
               <span title={isAggregateRelayProfile(profile) ? t("聚合供应商会在真实对话中轮转成员，请测试成员供应商") : t("发送 hi 测试")}>{t("测试")}</span>
             </MenuItem>
             <MenuItem
-              disabled={!multiLaunchSupported(profile) || actions.multiLaunchPending === profile.id}
+              disabled={!multiLaunchSupported(profile) || !!actions.multiLaunchPending}
               onClick={() => { if (multiLaunchSupported(profile)) void actions.launchMultiInstance(profile); }}
             >
               <span title={isAggregateRelayProfile(profile)

@@ -6,7 +6,7 @@ import test from "node:test";
 
 const fragmentDir = path.resolve(import.meta.dirname, "../../../assets/inject/renderer-inject");
 
-function loadShardExports() {
+function loadShardExports(overrides: Record<string, unknown> = {}) {
   const source = readFileSync(path.join(fragmentDir, "83-quota-auto-continue.js"), "utf8");
   const timers = new Map<number, { fn: () => void; delay: number }>();
   let nextTimerId = 1;
@@ -38,6 +38,7 @@ function loadShardExports() {
       toasts.push({ message, options });
     },
     postJson: async () => ({ status: "ok", source: "relay", state: "unknown", observedAtMs: null, resetAtMs: null }),
+    ...overrides,
   };
   const exported = new Function(
     "scope",
@@ -47,6 +48,7 @@ function loadShardExports() {
       evaluateCodexRateLimits,
       quotaAutoContinueChipId,
       quotaAutoContinueStorageKey,
+      quotaAutoContinueController,
     };}`,
   )(scope);
   return { ...exported, timers, toasts };
@@ -742,54 +744,68 @@ test("轮询出错时退避且不抛出异常打断调用方", async () => {
   assert.equal(delays.at(-1), 30000);
 });
 
-test("发送通道只允许 turn/start（未加载先 thread/resume），绝不调用 turn/steer", async () => {
-  const source = readFileSync(path.join(fragmentDir, "83-quota-auto-continue.js"), "utf8");
-  const rpcCalls: Array<{ method: string; params: unknown }> = [];
-  let threadStatus = "notLoaded";
-  let executionState: { activeTurnId?: string; inProgress?: boolean } = {};
-  const fakeClient = {
-    getHostId: async () => "local",
-    sendRequest: async (method: string, params: unknown) => {
-      rpcCalls.push({ method, params });
-      return { ok: true };
-    },
-    getThreadExecutionState: async () => executionState,
-  };
-  const win: Record<string, unknown> = {
-    setTimeout: () => 1,
-    clearTimeout: () => {},
-    addEventListener() {},
-    removeEventListener() {},
-  };
-  const scope: Record<string, unknown> = {
-    window: win,
-    globalThis: win,
-    document: { body: null, getElementById: () => null },
-    navigator: {},
-    localStorage: createMemoryStorage(),
-    setTimeout: win.setTimeout,
-    clearTimeout: win.clearTimeout,
-    codexPlusSettings: () => ({ quotaAutoContinue: true }),
-    codexPlusL: (zh: string) => zh,
-    codexPlusInjectionStillCurrent: () => true,
-    codexPlusAppServerClient: async () => fakeClient,
-    codexPlusRemoteConversation: async () => ({ id: "t1", hostId: "local", threadAccess: "owner", requests: [] }),
-    codexPlusRemoteReadThread: async () => ({ id: "t1", status: { type: threadStatus }, canAcceptDirectInput: true }),
-  };
-  const sendContinue = new Function("scope", `with (scope) {\n${source}\nreturn quotaAutoContinueSendContinue;}`)(scope);
-
-  // 未加载时：先 thread/resume 再 turn/start
-  await sendContinue("t1", "额度已恢复，请从刚才中断的地方继续。");
-  assert.deepEqual(rpcCalls.map((c) => c.method), ["thread/resume", "turn/start"]);
-  assert.equal(rpcCalls.some((c) => c.method === "turn/steer"), false);
-
-  // 运行中时：直接拒绝，绝不调用 turn/steer 或 turn/start
-  rpcCalls.length = 0;
-  threadStatus = "idle";
-  executionState = { activeTurnId: "running-turn", inProgress: true };
-  await assert.rejects(() => sendContinue("t1", "额度已恢复，请从刚才中断的地方继续。"), /正在运行/);
-  assert.equal(rpcCalls.length, 0);
-});
+for (const mode of ["resume", "running", "cancel", "reselect", "pause", "newTurn", "errorChanged"] as const) {
+  test(`发送通道在执行状态返回后重新核对选中记录与失败轮次：${mode}`, async () => {
+    const failedAt = 1_750_000_000_000;
+    const turn = { id: "failed-turn", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: failedAt };
+    const rpcCalls: string[] = [];
+    const storage = createMemoryStorage();
+    let executionChecks = 0;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => { release = resolve; });
+    let checking!: () => void;
+    const ready = new Promise<void>((resolve) => { checking = resolve; });
+    const fakeClient = {
+      getHostId: async () => "local",
+      sendRequest: async (method: string) => {
+        rpcCalls.push(method);
+        return { ok: true };
+      },
+      getThreadExecutionState: async () => {
+        executionChecks += 1;
+        if (executionChecks === 2) {
+          checking();
+          await blocked;
+          if (mode === "running") return { activeTurnId: "busy", inProgress: true };
+        }
+        return {};
+      },
+    };
+    const shard = loadShardExports({
+      localStorage: storage,
+      codexPlusSettings: () => ({ quotaAutoContinue: true }),
+      codexPlusAppServerClient: async () => fakeClient,
+      codexPlusRemoteConversation: async () => ({ id: "t1", hostId: "local", threadAccess: "owner", requests: [] }),
+      codexPlusRemoteReadThread: async () => ({
+        id: "t1", status: { type: mode === "resume" ? "notLoaded" : "idle" },
+        canAcceptDirectInput: true, updatedAt: failedAt, turns: [turn],
+      }),
+      postJson: async () => ({ status: "ok", source: "relay", state: "available", observedAtMs: failedAt + 1 }),
+    });
+    const controller = shard.quotaAutoContinueController;
+    controller.setSelected("t1", true);
+    const original = controller.getEntry("t1");
+    const tick = controller.tick();
+    await ready;
+    if (mode === "cancel" || mode === "reselect") controller.setSelected("t1", false);
+    if (mode === "reselect") {
+      controller.setSelected("t1", true);
+      assert.notEqual(controller.getEntry("t1").selectionId, original.selectionId);
+    }
+    if (mode === "pause") {
+      const state = controller.loadState();
+      state.selected.t1.stopped = true;
+      storage.setItem(shard.quotaAutoContinueStorageKey, JSON.stringify(state));
+    }
+    if (mode === "newTurn") turn.id = "later-turn";
+    if (mode === "errorChanged") turn.error.codexErrorInfo = "internalServerError";
+    release();
+    await tick;
+    assert.deepEqual(rpcCalls, mode === "resume" ? ["thread/resume", "turn/start"] : []);
+    assert.deepEqual(controller.loadState().handledTurnIds, mode === "resume" ? ["failed-turn"] : []);
+    assert.equal(shard.toasts.length, mode === "resume" ? 1 : 0);
+  });
+}
 
 test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项的打勾状态实时同步", () => {
   const source = readFileSync(path.join(fragmentDir, "83-quota-auto-continue.js"), "utf8");
@@ -851,7 +867,8 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
     codexPlusSettings: () => ({ quotaAutoContinue: true }),
     codexPlusL: (zh: string) => zh,
     codexPlusInjectionStillCurrent: () => true,
-    currentSessionRef: () => ({ session_id: "t-ui", title: "演示会话" }),
+    currentSessionRef: () => ({ session_id: "t-ui", host_id: "local", title: "演示会话" }),
+    sessionRefFromRow: (row: any) => row.ref,
   };
   const api = new Function("scope", `with (scope) {\n${source}\nreturn {
     controller: quotaAutoContinueController,
@@ -863,11 +880,22 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
 
   // 1. 缓存的菜单项在外部切换选中态后打勾同步刷新
   const menuContainer = makeNode("div");
-  const cleanup = api.renderRow({ container: menuContainer, session_id: "t-ui", title: "演示会话", close() {} });
+  const row = { isConnected: true, ref: { session_id: "t-ui", host_id: "local" } };
+  const cleanup = api.renderRow({ container: menuContainer, row, ...row.ref, title: "演示会话", close() {} });
   const menuButton = menuContainer.children[0];
   assert.equal(menuButton.getAttribute("aria-checked"), "false");
   api.controller.setSelected("t-ui", true, "演示会话");
   assert.equal(menuButton.getAttribute("aria-checked"), "true", "菜单元素缓存后外部改选中态也必须同步打勾");
+  row.ref.host_id = "remote";
+  menuButton.click();
+  assert.equal(api.controller.isSelected("t-ui"), true, "复用为同 ID 的远程行后不得改变本机勾选");
+  const remoteMenu = makeNode("div");
+  api.renderRow({ container: remoteMenu, row, ...row.ref });
+  assert.equal(remoteMenu.hidden, true);
+  row.ref = { host_id: "local", session_id: "another" };
+  menuButton.click();
+  assert.equal(api.controller.isSelected("t-ui"), true, "旧菜单不可改动原会话");
+  assert.equal(api.controller.isSelected("another"), false, "新会话需要重新打开菜单");
   cleanup();
 
   // 2. 浮标存在 81 浮标时自动抬高避免重叠，并携带 data-codex-plus-ext
@@ -878,6 +906,66 @@ test("浮标带 data-codex-plus-ext 且不与 81 浮标重叠；缓存菜单项�
   assert.equal(chip.getAttribute("data-codex-plus-ext"), "quota-auto-continue");
   assert.equal(chip.style.display, "inline-flex");
   assert.equal(chip.style.bottom, "192px", "81 浮标显示时必须抬高避免重叠");
+  scope.currentSessionRef = () => ({ session_id: "t-ui", host_id: "remote" });
+  chip.querySelector("[data-codex-plus-quota-continue-action]").click();
+  api.renderChip();
+  assert.equal(api.controller.isSelected("t-ui"), true);
+  assert.equal(chip.style.display, "none");
+});
+
+test("额度查询期间改模型、切路由或恢复会话才确认模型时，重新查额并绑定发送模型", async () => {
+  for (const mode of ["changed", "resumed", "staleAfterResume", "rerouted", "available", "unstable",
+    "duringExecution", "duringHistory", "changedBeforeResume", "changedAfterResume"]) {
+    let model = mode === "resumed" ? "" : "model-a";
+    let loaded = !["resumed", "staleAfterResume", "changedBeforeResume", "changedAfterResume"].includes(mode);
+    const backend = { activeRelayId: "first" };
+    const checked: string[] = [];
+    const sent: string[] = [];
+    const failedAt = 1_750_000_000_000;
+    const client = {
+      getHostId: () => "local",
+      getThreadExecutionState: async () => {
+        if (checked.length && mode === "duringExecution") model = "model-b";
+        return {};
+      },
+      sendRequest: async (method: string, params: { model?: string }) => {
+        if (method === "thread/resume") {
+          loaded = true;
+          if (mode === "changedBeforeResume" || mode === "changedAfterResume") return { model: "model-a" };
+          if (mode !== "staleAfterResume") model = "model-b";
+          return { model: "model-b" };
+        }
+        if (method === "turn/start") sent.push(params.model || "");
+        return {};
+      },
+    };
+    const { quotaAutoContinueController: controller } = loadShardExports({
+      codexPlusSettings: () => ({ quotaAutoContinue: true }),
+      codexPlusBackendSettings: backend,
+      codexPlusAppServerClient: async () => client,
+      codexPlusRemoteConversation: async () => ({ hostId: "local", latestThreadSettings: { model } }),
+      codexPlusRemoteReadThread: async (_client: unknown, _id: string, includeTurns: boolean) => {
+        if (includeTurns && checked.length && ["duringHistory", "changedAfterResume"].includes(mode)) model = "model-b";
+        return {
+          id: "t1", status: { type: loaded ? "idle" : "notLoaded" }, updatedAt: failedAt,
+          turns: [{ id: "failed", status: "failed", error: { codexErrorInfo: "usageLimitExceeded" }, completedAtMs: failedAt }],
+        };
+      },
+      postJson: async (_route: string, payload: { model: string }) => {
+        checked.push(payload.model);
+        if (mode === "rerouted") backend.activeRelayId = "second";
+        else if (["changed", "available", "unstable", "changedBeforeResume"].includes(mode)) model = mode === "unstable" && checked.length > 1 ? "model-c" : "model-b";
+        const available = checked.length === 1 || mode === "available" || mode === "unstable";
+        return { status: "ok", source: "gateway", state: available ? "available" : "limited", observedAtMs: failedAt + 1 };
+      },
+    });
+    controller.setSelected("t1", true);
+    await controller.tick();
+    assert.deepEqual(checked, [mode === "resumed" ? "" : "model-a", mode === "rerouted" ? "model-a" : "model-b"], mode);
+    assert.deepEqual(sent, mode === "available" ? ["model-b"] : [], mode);
+    assert.deepEqual(controller.loadState().handledTurnIds, mode === "available" ? ["failed"] : [], mode);
+    assert.equal(controller.getEntry("t1").consecutiveAutoContinues, mode === "available" ? 1 : 0, mode);
+  }
 });
 
 const quotaError = { codexErrorInfo: "usageLimitExceeded" };

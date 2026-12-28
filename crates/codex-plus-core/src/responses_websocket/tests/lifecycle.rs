@@ -1,6 +1,79 @@
 use super::*;
 
 #[tokio::test]
+async fn gateway_ws_rechecks_key_after_handshake_and_refunds_unsent_generation() {
+    if isolated("lifecycle::gateway_ws_rechecks_key_after_handshake_and_refunds_unsent_generation")
+        .await
+    {
+        return;
+    }
+    use crate::gateway::key_pool::{self, KeyLimitState, KeyLimits};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut relay = profile(listener.local_addr().unwrap());
+    relay["apiKeys"] = json!([
+        {"id":"handshake-a","name":"A","apiKey":"fixture-a"},
+        {"id":"handshake-b","name":"B","apiKey":"fixture-b"}
+    ]);
+    relay["activeApiKeyId"] = json!("handshake-a");
+    let fixture = Fixture::new(relay.clone());
+    fixture.gateway(relay);
+    let gateway = GatewayStore::default().load().unwrap();
+    let keys = key_pool::expand_keys(&gateway.provider("ws-test").unwrap().relay);
+    assert_eq!(keys[0].key.key_id, "handshake-a");
+    let upstream = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut first =
+            tokio_tungstenite::accept_hdr_async(socket, |request: &http::Request<()>, response| {
+                assert_eq!(request.headers()["authorization"], "Bearer fixture-a");
+                key_pool::set_key_manually_disabled("ws-test", "handshake-a", true);
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        assert!(!matches!(
+            first.next().await,
+            Some(Ok(Message::Text(_) | Message::Binary(_)))
+        ));
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut second =
+            tokio_tungstenite::accept_hdr_async(socket, |request: &http::Request<()>, response| {
+                assert_eq!(request.headers()["authorization"], "Bearer fixture-b");
+                Ok(response)
+            })
+            .await
+            .unwrap();
+        assert_eq!(next(&mut second).await["type"], "response.create");
+        send(&mut second, completed("handshake-fallback", "")).await;
+        let _ = second.next().await;
+    });
+    let (url, task) = helper(1).await;
+    let mut ws = client(
+        &format!("{url}/gw/codex/v1/responses"),
+        &[("authorization", "Bearer local-test".into())],
+    )
+    .await;
+    send(&mut ws, create("")).await;
+    assert_eq!(next(&mut ws).await["type"], "response.completed");
+    ws.close(None).await.unwrap();
+    drop(ws);
+    finish(task).await;
+    finish(upstream).await;
+    let limits = KeyLimits {
+        rpm: Some(1),
+        concurrency: Some(1),
+    };
+    let now = std::time::Instant::now();
+    assert_eq!(
+        key_pool::limit_state(&keys[0].key, limits, now),
+        KeyLimitState::Free
+    );
+    assert!(matches!(
+        key_pool::limit_state(&keys[1].key, limits, now),
+        KeyLimitState::Full { retry_in: Some(_) }
+    ));
+}
+
+#[tokio::test]
 async fn gateway_ws_temporary_key_failover_preserves_sticky_key() {
     if isolated("lifecycle::gateway_ws_temporary_key_failover_preserves_sticky_key").await {
         return;
@@ -185,7 +258,7 @@ async fn ws_retains_observed_usage_when_terminal_delivery_fails() {
     drop(peer);
     let mut downstream = WebSocketStream::from_raw_socket(local, Role::Server, None).await;
     assert!(
-        forward_response_event(&mut downstream, "", &mut response, &terminal.to_string(), true)
+        forward_response_event(&mut downstream, "", &mut response, &terminal, true)
             .await
             .is_err()
     );
@@ -277,6 +350,7 @@ async fn continuation_after_auth_change(
             relay: "auth-test".into(),
             model: "test".into(),
             key: None,
+            standalone_truncation: false,
         }),
     };
     let result = REQUEST

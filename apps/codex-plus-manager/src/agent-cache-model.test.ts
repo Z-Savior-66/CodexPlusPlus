@@ -1,19 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { cacheApps, cacheCleanupSummary, cacheSelection, type CacheGroup } from "./agent-cache-model.ts";
+import { cacheApps, cacheCleanupSummary, cacheSelection, restoreCacheSelection, type CacheGroup } from "./agent-cache-model.ts";
 
 const group = (id: string, patch: Partial<CacheGroup> = {}): CacheGroup => ({
   id, app: "Codex", kind: "cache", path: `/test/${id}`, totalBytes: 100,
   eligibleBytes: 60, eligibleFiles: 2, skippedFiles: 1, cleanable: true, ...patch,
 });
 
-test("recommended excludes logs while all includes only eligible cleanable groups", () => {
+test("recommended excludes logs and undo backups while all includes only eligible cleanable groups", () => {
   const groups = [group("cache"), group("logs", { kind: "logs" }),
+    group("undo", { app: "Codex++", kind: "backup" }),
     group("update", { kind: "update" }), group("temporary", { kind: "temporary", cleanable: false }),
     group("recent", { eligibleFiles: 0, eligibleBytes: 0 })];
   assert.deepEqual(cacheSelection(groups, "recommended"), ["cache", "update"]);
-  assert.deepEqual(cacheSelection(groups, "all"), ["cache", "logs", "update"]);
+  assert.deepEqual(cacheSelection(groups, "all"), ["cache", "logs", "undo", "update"]);
   assert.deepEqual(cacheSelection([], "all"), []);
+});
+
+test("重新扫描只保留仍可清理的原目录，序号重排不扩大手动勾选的范围", () => {
+  const chosen = [group("0"), group("1", { kind: "logs" }), group("2"), group("3")];
+  const next = [
+    group("0", { path: "/test/new" }),
+    group("1", { path: "/test/0", app: "Claude" }),
+    group("2", { path: "/test/1", kind: "logs" }),
+    group("3", { path: "/test/2", eligibleFiles: 0 }),
+    group("4", { path: "/test/3", cleanable: false }),
+    group("5", { path: "/test/0", kind: "logs" }),
+  ];
+  assert.deepEqual(restoreCacheSelection(next, chosen), ["2"]);
+  assert.deepEqual(restoreCacheSelection(next, []), []);
 });
 
 test("app cards aggregate total and cleanable sizes separately, including statistics-only files", () => {

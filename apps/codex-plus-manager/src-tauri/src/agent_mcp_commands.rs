@@ -72,7 +72,7 @@ pub async fn load_agent_mcp(agent: String) -> Result<CommandResult<AgentMcpPaylo
     })
 }
 
-/// 写入（`toml_body` 有值）或移除（为空）一条 MCP 服务器；写前自动备份。
+/// 写入或移除一条 MCP 服务器。单独切换启停时由后端直接修改该 Agent 的原生条目。
 #[tauri::command]
 pub async fn save_agent_mcp(
     window: tauri::WebviewWindow,
@@ -80,6 +80,9 @@ pub async fn save_agent_mcp(
     id: String,
     toml_body: Option<String>,
     config_path: String,
+    enabled: Option<bool>,
+    toggle_only: Option<bool>,
+    create_only: Option<bool>,
 ) -> Result<CommandResult<AgentMcpPayload>, String> {
     if window.label() != crate::MAIN_WINDOW_LABEL {
         return Err("请从管理器主窗口操作。".into());
@@ -93,15 +96,36 @@ pub async fn save_agent_mcp(
             path == std::path::Path::new(&config_path),
             "配置位置已更改，请刷新后重试。"
         );
-        let backup = agent_mcp::save_at(agent, &path, &id, toml_body.as_deref())?;
-        let config = agent_mcp::load_at(agent, &path)?;
-        Ok::<_, anyhow::Error>((name, backup, config))
+        let write = || {
+            if toggle_only == Some(true) {
+                let enabled = enabled.ok_or_else(|| anyhow::anyhow!("缺少 MCP 启停状态"))?;
+                return agent_mcp::set_enabled_at(agent, &path, &id, enabled);
+            }
+            let mut change = agent_mcp::McpUpdate::read_at(agent, &path)?;
+            if let Some(mut body) = toml_body {
+                if let Some(enabled) = enabled {
+                    body = codex_plus_core::mcp_config::set_mcp_body_enabled(&body, enabled)?;
+                }
+                change.set_from_editor(&id, &body, create_only == Some(true))?;
+            } else {
+                change.set(&id, None)?;
+            }
+            change.commit()
+        };
+        let outcome = write();
+        let config = agent_mcp::load_at(agent, &path);
+        match outcome {
+            Ok(backup) => Ok::<_, anyhow::Error>((name, Ok(backup), Some(config?))),
+            Err(error) => Ok((name, Err(error), config.ok())),
+        }
     })
     .await
     .map_err(|e| e.to_string())?;
     Ok(match result {
-        Ok((name, backup, config)) => {
-            let message = if writing {
+        Ok((name, Ok(backup), config)) => {
+            let message = if toggle_only == Some(true) && enabled == Some(false) {
+                format!("已在 {name} 停用 {server}。")
+            } else if writing || toggle_only == Some(true) {
                 format!("已把 {server} 写入 {name}。")
             } else {
                 format!("已从 {name} 移除 {server}。")
@@ -109,11 +133,18 @@ pub async fn save_agent_mcp(
             ok(
                 &message,
                 AgentMcpPayload {
-                    config: Some(config),
+                    config,
                     backup_path: backup.map(|path| path.to_string_lossy().into_owned()),
                 },
             )
         }
+        Ok((_, Err(error), config)) => failed(
+            &format!("保存 MCP 配置失败：{error:#}"),
+            AgentMcpPayload {
+                config,
+                backup_path: None,
+            },
+        ),
         Err(error) => failed(
             &format!("保存 MCP 配置失败：{error:#}"),
             AgentMcpPayload::default(),

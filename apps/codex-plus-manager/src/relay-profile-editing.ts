@@ -5,6 +5,8 @@
  */
 
 import { imageCompressionForProtocol } from "./compat-toggle-options.ts";
+import { tomlSyntaxLines as tomlStructureMask } from "./context-config-text.ts";
+export { tomlStructureMask };
 import type {
   AggregateMode,
   AggregateRelayProfile,
@@ -22,18 +24,13 @@ import { aggregateMemberCandidates, isAggregateProfile, normalizeAggregateDefaul
 import { isAggregateRelayProfile, profileRequiresLocalProxy } from "./relay-local-proxy.ts";
 import { clampAggregateRoutePriority, normalizeAggregateRoutes, validateAggregateRoutes } from "./aggregate-routes";
 import { modelSlugFromRowName, suffixWindowString } from "./model-metadata";
+import { serializeModelVlm } from "./model-windows";
 import {
   findRelayModelRouteIssue,
-  independentProxyEnabled,
+  imagePreprocessingEnabled,
   normalizeRelayModelRoutes,
   PROTOCOL_PROXY_BASE_URL,
-  pureApiImageGenerationEnabled,
-  requestCompatibilityEnabled,
-  stripImageGenerationToolEnabled,
-  stripResponsesImageDetailEnabled,
-  stripResponsesOutputEncryptedContentEnabled,
-  imageCompressEnabled,
-  zstdRequestCompressionEnabled,
+  requiresLocalForwarding,
 } from "./model-routes";
 import { relayProfileWithNormalizedApiKeys, relayProfileWithUpdatedApiKey } from "./provider-api-keys";
 import { resolveProviderName } from "./provider-name";
@@ -81,18 +78,10 @@ export function withGeneratedRelayFiles(profile: RelayProfile): RelayProfile {
 }
 
 export function buildRelayConfigToml(
-  profile: Pick<RelayProfile, "id" | "model" | "baseUrl" | "upstreamBaseUrl" | "apiKey" | "protocol" | "sessionProvider" | "relayMode" | "officialMixApiKey" | "webSearchHistoryCompat" | "localCompactionPromptAtEnd" | "strictResponsesReasoning" | "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "zstdRequestCompression" | "pureApiImageGeneration" | "modelMetadata">,
+  profile: Pick<RelayProfile, "id" | "model" | "baseUrl" | "upstreamBaseUrl" | "apiKey" | "protocol" | "sessionProvider" | "relayMode" | "officialMixApiKey" | "webSearchHistoryCompat" | "localCompactionPromptAtEnd" | "strictResponsesReasoning" | "stripImageGenerationTool" | "stripResponsesImageDetail" | "stripResponsesOutputEncryptedContent" | "imageCompress" | "zstdRequestCompression" | "pureApiImageGeneration" | "modelMetadata" | "modelVlm">,
   options: { includeBearerToken: boolean; requiresOpenAiAuth?: boolean },
 ): string {
-  const searchHistoryCompat = profile.webSearchHistoryCompat === true
-    && profile.protocol === "responses"
-    && profile.relayMode !== "aggregate"
-    && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  const localCompaction = profile.localCompactionPromptAtEnd === true
-    && (profile.protocol === "responses" || profile.protocol === "chatCompletions")
-    && profile.relayMode !== "aggregate"
-    && (profile.relayMode !== "official" || profile.officialMixApiKey);
-  const baseUrl = profile.protocol !== "responses" || independentProxyEnabled(profile) || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(profile) || stripImageGenerationToolEnabled(profile) || stripResponsesImageDetailEnabled(profile) || stripResponsesOutputEncryptedContentEnabled(profile) || imageCompressEnabled(profile) || zstdRequestCompressionEnabled(profile) || pureApiImageGenerationEnabled(profile)
+  const baseUrl = profile.protocol !== "responses" || requiresLocalForwarding(profile)
     ? PROTOCOL_PROXY_BASE_URL
     : profile.baseUrl.trim();
   const apiKey = profile.apiKey.trim();
@@ -252,16 +241,8 @@ export function applyRelayProfilePatchToFiles(
   if ("upstreamBaseUrl" in patch) {
     next.baseUrl = patch.upstreamBaseUrl || "";
   }
-  if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch) {
-    const searchHistoryCompat = next.webSearchHistoryCompat === true
-      && next.protocol === "responses"
-      && next.relayMode !== "aggregate"
-      && (next.relayMode !== "official" || next.officialMixApiKey);
-    const localCompaction = next.localCompactionPromptAtEnd === true
-      && (next.protocol === "responses" || next.protocol === "chatCompletions")
-      && next.relayMode !== "aggregate"
-      && (next.relayMode !== "official" || next.officialMixApiKey);
-    const baseUrlForConfig = next.protocol !== "responses" || independentProxyEnabled(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0 || searchHistoryCompat || localCompaction || requestCompatibilityEnabled(next) || stripImageGenerationToolEnabled(next) || stripResponsesImageDetailEnabled(next) || stripResponsesOutputEncryptedContentEnabled(next) || imageCompressEnabled(next) || zstdRequestCompressionEnabled(next) || pureApiImageGenerationEnabled(next)
+  if ("baseUrl" in patch || "upstreamBaseUrl" in patch || "protocol" in patch || "modelRoutes" in patch || "webSearchHistoryCompat" in patch || "localCompactionPromptAtEnd" in patch || "strictResponsesReasoning" in patch || "stripImageGenerationTool" in patch || "stripResponsesImageDetail" in patch || "stripResponsesOutputEncryptedContent" in patch || "imageCompress" in patch || "zstdRequestCompression" in patch || "pureApiImageGeneration" in patch || "modelMetadata" in patch || "modelVlm" in patch) {
+    const baseUrlForConfig = next.protocol !== "responses" || requiresLocalForwarding(next) || normalizeRelayModelRoutes(next.modelRoutes).length > 0
       ? PROTOCOL_PROXY_BASE_URL
       : next.upstreamBaseUrl || next.baseUrl;
     next.configContents = setCodexProviderStringKey(next.configContents, "base_url", baseUrlForConfig, {
@@ -383,38 +364,6 @@ export function rootTomlStringValue(contents: string, key: string): string {
     if (value !== null) return value;
   }
   return "";
-}
-
-export function tomlStructureMask(lines: string[]): boolean[] {
-  // 提示词里的伪表头/赋值只是字符串正文，不能参与 provider 鉴权读写。
-  let multiline: string | null = null;
-  return lines.map((line) => {
-    const structural = multiline === null;
-    for (let index = 0; index < line.length; index += 1) {
-      if (multiline !== null) {
-        if (multiline === '"' && line[index] === "\\") {
-          index += 1;
-        } else if (line[index] === multiline) {
-          let end = index;
-          while (line[end] === multiline) end += 1;
-          if (end - index >= 3) multiline = null;
-          index = end - 1;
-        }
-      } else if (line[index] === "#") {
-        break;
-      } else if (line[index] === '"' || line[index] === "'") {
-        if (line[index + 1] === line[index] && line[index + 2] === line[index]) {
-          multiline = line[index];
-          index += 2;
-        } else {
-          const quoted = tomlQuotedValue(line, index);
-          if (!quoted) break;
-          index = quoted.end - 1;
-        }
-      }
-    }
-    return structural;
-  });
 }
 
 export function tomlSectionName(line: string): string | null {
@@ -923,7 +872,17 @@ export function updateRelayProfile(settings: BackendSettings, id: string, patch:
     ...settings,
     relayProfiles: settings.relayProfiles.map((profile) => {
       if (profile.id !== id) return profile;
-      return deriveRelayProfileFromFiles({ ...profile, ...patch });
+      const next = { ...profile, ...patch };
+      // Codex 注入页只编辑模型名和窗口。提交时再与原列表比对，避免改名途中误删图片规则。
+      if (profile.modelVlm && next.modelVlm === profile.modelVlm && next.modelList !== profile.modelList) {
+        const rows = (next.modelList || "").split("\n").map((model) => ({ model }));
+        const modelVlm = serializeModelVlm(rows, profile);
+        if (imagePreprocessingEnabled(next) !== imagePreprocessingEnabled({ ...next, modelVlm })) {
+          return applyRelayProfilePatchToFiles(next, { modelVlm });
+        }
+        next.modelVlm = modelVlm;
+      }
+      return deriveRelayProfileFromFiles(next);
     }),
   });
 }
@@ -959,6 +918,9 @@ export function createRelayProfile(settings: BackendSettings): RelayProfile {
     vlmApiKey: "",
     vlmModel: "",
     vlmBaseUrl: "",
+    vlmProviderId: "",
+    vlmProtocol: "",
+    vlmImageEncoding: "",
     imageCompress: false,
     zstdRequestCompression: false,
     compactionModel: "",
@@ -1007,6 +969,9 @@ export function createAggregateRelayProfile(settings: BackendSettings): RelayPro
       vlmApiKey: "",
       vlmModel: "",
       vlmBaseUrl: "",
+      vlmProviderId: "",
+      vlmProtocol: "",
+      vlmImageEncoding: "",
       imageCompress: false,
     zstdRequestCompression: false,
     compactionModel: "",
@@ -1445,10 +1410,10 @@ export function normalizeAnthropicThinkingMode(value: string | undefined): strin
   return "";
 }
 
-/** Anthropic 的 `max_tokens` 兜底值：空/非法按 0（用内置 8192），上限 200000。 */
-export function normalizeAnthropicMaxTokens(value: number | undefined): number {
+/** 该字段兼容直连引用的聚合最大输出；直连 Anthropic 仍使用自己的上限。 */
+export function normalizeAnthropicMaxTokens(value: number | undefined, protocol = "anthropicMessages"): number {
   if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return 0;
-  return Math.min(200000, Math.round(value));
+  return Math.min(protocol === "anthropicMessages" ? 200_000 : 2_000_000, Math.round(value));
 }
 
 export function hydrateAggregateRelayProfile(profile: RelayProfile, aggregate: AggregateRelayProfile | undefined): RelayProfile {
@@ -1565,7 +1530,7 @@ export function normalizeRelayProfile(profile: RelayProfile, defaultContextSelec
     disableToolSearch: profile.disableToolSearch === true,
     pureApiImageGeneration: profile.pureApiImageGeneration === true,
     anthropicAuthHeader: normalizeAnthropicAuthHeader(profile.anthropicAuthHeader),
-    anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens),
+    anthropicMaxTokens: normalizeAnthropicMaxTokens(profile.anthropicMaxTokens, profile.protocol),
     anthropicPromptCache: profile.anthropicPromptCache !== false,
     anthropicImpersonateClaudeCode: profile.anthropicImpersonateClaudeCode === true,
     anthropicThinkingMode: normalizeAnthropicThinkingMode(profile.anthropicThinkingMode),

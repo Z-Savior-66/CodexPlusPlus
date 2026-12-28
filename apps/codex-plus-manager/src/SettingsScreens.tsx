@@ -1,7 +1,7 @@
 // 设置页：整体设置、关于与更新、Codex 设置与安装维护、网关共用服务设置。
 import { appConfirm } from "./app-dialog";
 import { invoke } from "@tauri-apps/api/core";
-import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Search, Upload, X } from "lucide-react";
+import { AlertTriangle, Copy, Download, Info, Github, ExternalLink, Play, MessageCircle, RefreshCw, Upload } from "lucide-react";
 import { useEffect, useMemo, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { Label } from "@/components/ui/label";
 import { webSearchSettingsIssue, type WebSearchSettings } from "./web-search-settings";
@@ -16,10 +16,11 @@ import { DisplaySettings } from "./DisplaySettings";
 import { diagnosticFacts, filterLogEntries, formatLogTime, parseLogText } from "./log-view-model";
 import { TopbarActions } from "./TopbarActions";
 import { ReleaseNotes } from "./ReleaseNotes";
+import { hasUpdateAsset } from "./update-notification";
 import { Menu, MenuItem } from "./ManagementPages";
 import { getLanguage, t, tf } from "@/i18n";
 import type { ThemePreference } from "./theme-mode";
-import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSection, CxStatusIcon } from "./cx-layout";
+import { CxBadge, CxCard, CxEmpty, CxFilters, CxRow, CxSearch, CxSection, CxStatusIcon } from "./cx-layout";
 import type {
   Actions,
   AutoTakeoverResult,
@@ -272,13 +273,20 @@ export function RequestRetrySettings({
   onFormChange: (value: BackendSettings) => void;
 }) {
   const [retryStatusInput, setRetryStatusInput] = useState("");
-  const setRetryStatusCodes = (codes: number[]) =>
-    onFormChange({ ...form, protocolProxyAutoRetryStatusCodes: normalizeRetryStatusCodes(codes) });
-  const addRetryStatusCodes = () => {
-    const next = retryStatusInput.split(/[,，\s]+/).map(Number);
-    if (!normalizeRetryStatusCodes(next).length) return;
-    setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...next]);
-    setRetryStatusInput("");
+  const [retryStatusError, setRetryStatusError] = useState<{ message: string; common: boolean } | null>(null);
+  const setRetryStatusCodes = (codes: number[]) => {
+    setRetryStatusError(null);
+    onFormChange({ ...form, protocolProxyAutoRetryStatusCodes: codes });
+  };
+  const addRetryStatusCodes = (common = false) => {
+    const update = retryStatusCodeUpdate(form.protocolProxyAutoRetryStatusCodes,
+      common ? COMMON_RETRY_STATUS_CODES.join(",") : retryStatusInput);
+    if ("error" in update) {
+      setRetryStatusError({ message: update.error, common });
+      return;
+    }
+    setRetryStatusCodes(update.codes);
+    if (!common) setRetryStatusInput("");
   };
   const retry = form.protocolProxyAutoRetry;
   const nonTransientRetryCodes = nonTransientRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes);
@@ -390,6 +398,7 @@ export function RequestRetrySettings({
               <div className="gw-retry-codes" role="group" aria-label={t("重试的 HTTP 状态码")}>
                 {form.protocolProxyAutoRetryStatusCodes.map((status) => (
                   <button
+                    aria-label={tf("移除 {0}", [status])}
                     className="gw-chip gw-retry-code"
                     key={status}
                     onClick={() => setRetryStatusCodes(form.protocolProxyAutoRetryStatusCodes.filter((item) => item !== status))}
@@ -400,11 +409,17 @@ export function RequestRetrySettings({
                   </button>
                 ))}
                 <input
+                  aria-describedby={retryStatusError && !retryStatusError.common ? "gw-retry-error" : undefined}
+                  aria-invalid={retryStatusError != null && !retryStatusError.common}
                   aria-label={t("输入状态码后回车")}
                   className="gw-retry-input"
                   inputMode="numeric"
-                  onChange={(event) => setRetryStatusInput(event.currentTarget.value)}
+                  onChange={(event) => {
+                    setRetryStatusInput(event.currentTarget.value);
+                    setRetryStatusError(null);
+                  }}
                   onKeyDown={(event) => {
+                    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
                       addRetryStatusCodes();
@@ -413,9 +428,14 @@ export function RequestRetrySettings({
                   placeholder={t("加状态码，回车")}
                   value={retryStatusInput}
                 />
+                <button className="cx-secondary" disabled={!retryStatusInput.trim()} onClick={() => addRetryStatusCodes()} type="button">
+                  {t("添加")}
+                </button>
                 <button
                   className="cx-secondary"
-                  onClick={() => setRetryStatusCodes([...form.protocolProxyAutoRetryStatusCodes, ...COMMON_RETRY_STATUS_CODES])}
+                  disabled={COMMON_RETRY_STATUS_CODES.every((code) => form.protocolProxyAutoRetryStatusCodes.includes(code))}
+                  aria-describedby={retryStatusError?.common ? "gw-retry-error" : undefined}
+                  onClick={() => addRetryStatusCodes(true)}
                   type="button"
                 >
                   {t("填入常用")}
@@ -430,6 +450,7 @@ export function RequestRetrySettings({
                   </button>
                 ) : null}
               </div>
+              {retryStatusError ? <p className="field-hint cx-set-error" id="gw-retry-error" role="alert">{retryStatusError.message}</p> : null}
               {nonTransientRetryCodes.length > 0 ? (
                 <div className="hint-line enhance-service-note" data-retry-caution="non-transient-4xx" role="note">
                   <AlertTriangle aria-hidden="true" size={14} />
@@ -567,7 +588,7 @@ export function MaintenanceScreen({
         {/* 「登录时」的两个子选项只在开启登录打开后出现；「打开时启动 Codex」对手动打开也生效，单独一行。 */}
         <CxCard className="cx-set-switches">
           <CxRow
-            detail={t("登录系统后打开 Codex++")}
+            detail={watcher?.enabled ? t("登录系统后打开 Codex++") : t("开启后可设置登录时自动启动 Codex 或最小化到托盘。")}
             title={t("登录时自动打开")}
             tooltip={t("开启后注册系统登录项，关闭时移除；是否自动启动 Codex 由下面的独立开关决定。")}
           >
@@ -743,6 +764,7 @@ export function AboutScreen({
   actions: Actions;
 }) {
   const version = overview?.current_version ?? update?.currentVersion ?? "-";
+  const portableUrl = update?.portableReleaseUrl;
   const openUrl = (url: string) => void actions.openExternalUrl(url);
   const shown = (id: string) => sections.includes(id);
   return (
@@ -753,33 +775,39 @@ export function AboutScreen({
             {/* 一行摘要 + 一个操作：有新版本时主按钮是「安装」（已在后台下好）或「下载并安装」，检查更新退到旁边。 */}
             {(() => {
               const latest = update?.updateAvailable ? update.latestVersion ?? "" : "";
-              const download = latest && updateDownload?.version === latest ? updateDownload : null;
-              const ready = Boolean(latest) && (update?.downloaded === true || download?.state === "ready");
+              const installable = Boolean(latest) && hasUpdateAsset(update);
+              const download = installable && updateDownload?.version === latest ? updateDownload : null;
+              const ready = installable && (update?.downloaded === true || download?.state === "ready");
               const downloading = !ready && download?.state === "downloading";
-              const detail = latest
-                ? ready
+              const detail = () => {
+                if (!latest) return update?.latestVersion ? t("已是最新版本") : t("尚未检查更新");
+                if (portableUrl) return t("当前是 Windows 便携版，请前往发布页查看可用的更新方式。");
+                if (!installable) return t("此版本暂未提供适用于当前系统的安装包。");
+                if (ready) return update?.autoRestart
                   ? t("新版本已下载，点「安装」更新；安装时 Codex++ 会关闭并自动重启")
-                  : downloading
-                    ? download?.percent != null
-                      ? tf("正在后台下载 {0}%，下完不会自动安装", [Math.round(download.percent)])
-                      : t("正在后台下载，下完不会自动安装")
-                    : download?.state === "failed"
-                      ? t("后台下载没成功，点「下载并安装」重试")
-                      : t("从 GitHub Release 下载安装包更新")
-                : update?.latestVersion
-                  ? t("已是最新版本")
-                  : t("尚未检查更新");
+                  : t("新版本已下载，点「安装」后 Codex++ 会关闭。请完成安装后重新打开 Codex++。");
+                if (downloading) return download?.percent != null
+                  ? tf("正在后台下载 {0}%，下完不会自动安装", [Math.round(download.percent)])
+                  : t("正在后台下载，下完不会自动安装");
+                return download?.state === "failed"
+                  ? t("后台下载没成功，点「下载并安装」重试")
+                  : t("从 GitHub Release 下载安装包更新");
+              };
               return (
                 <CxRow
                   badges={latest ? <><CxBadge tone="ok">{ready ? tf("{0} 已下载", [latest]) : tf("有新版本 {0}", [latest])}</CxBadge>{update?.prerelease ? <CxBadge tone="warn">Beta</CxBadge> : null}</> : null}
-                  detail={<>{detail}{latest && update?.assetName ? ` · ${update.assetName}` : ""}</>}
+                  detail={<>{detail()}{installable && update?.assetName ? ` · ${update.assetName}` : ""}</>}
                   icon={<img alt="" src={APP_LOGO_URL} />}
                   title={`Codex++ ${version}`}
                   tooltip={download?.state === "failed" ? download.message : undefined}
                 >
                   <button className="cx-secondary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.checkUpdate()} type="button"><RefreshCw />{t("检查更新")}</button>
-                  {latest ? (
-                    <button className="cx-primary" disabled={updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
+                  {latest && portableUrl ? (
+                    <button className="cx-primary" disabled={updateSettingsPending} onClick={() => openUrl(portableUrl)} type="button">
+                      <Download />{t("前往发布页")}
+                    </button>
+                  ) : latest ? (
+                    <button className="cx-primary" disabled={!installable || updateSettingsPending || updateInstallProgress.active} onClick={() => void actions.performUpdate()} type="button">
                       <Download />
                       {updateInstallProgress.active ? t("正在安装…") : ready ? t("安装") : t("下载并安装")}
                     </button>
@@ -795,13 +823,13 @@ export function AboutScreen({
             >
               <Switch label={t("启动时自动检查更新")} on={form.updateAutoCheck !== false} onToggle={() => onFormChange({ ...form, updateAutoCheck: form.updateAutoCheck === false })} />
             </CxRow>
-            <CxRow
+            {!portableUrl ? <CxRow
               detail={t("在后台把安装包下好，但不安装；点「安装」才更新")}
               title={t("有可用更新时自动下载")}
               tooltip={t("检查到新版本后，在后台下载安装包并校验，下好后这里和侧栏会提示「安装」。不会自动安装，也不会重启 Codex++。")}
             >
               <Switch label={t("有可用更新时自动下载")} on={form.updateAutoDownload !== false} onToggle={() => onFormChange({ ...form, updateAutoDownload: form.updateAutoDownload === false })} />
-            </CxRow>
+            </CxRow> : null}
             <CxRow
               detail={t("稳定通道仅推送正式版本；预发布通道可提前体验 Beta / RC 测试版")}
               title={t("更新通道")}
@@ -818,7 +846,7 @@ export function AboutScreen({
                 value={form.updateChannel === "beta" ? "beta" : "stable"}
               />
             </CxRow>
-            <CxRow
+            {!portableUrl ? <CxRow
               detail={t("留空使用 GitHub 官方直连；填 https:// 镜像前缀或含 {url} 模板可加速下载。安装包始终对照官方 SHA256SUMS.txt 校验，不通过将拒绝安装")}
               title={t("安装包下载源（可选）")}
             >
@@ -831,7 +859,7 @@ export function AboutScreen({
                 spellCheck={false}
                 value={form.updateDownloadMirror ?? ""}
               />
-            </CxRow>
+            </CxRow> : null}
             {update?.updateAvailable && update.releaseSummary ? (
               <details className="app-update-notes cx-set-disclosure">
                 <summary>{tf("{0} 更新说明", [update.latestVersion ?? ""])}</summary>
@@ -839,7 +867,7 @@ export function AboutScreen({
               </details>
             ) : null}
           </CxCard>
-          <TaskProgressBox completedTitle={t("上次更新结果")} progress={updateInstallProgress} title={t("安装包更新进度")} />
+          {!portableUrl ? <TaskProgressBox completedTitle={t("上次更新结果")} progress={updateInstallProgress} title={t("安装包更新进度")} /> : null}
         </CxSection>
       </div> : null}
       {shown("app-settings-about") ? <div className="cx-set-group" id="app-settings-about">
@@ -1100,7 +1128,7 @@ export function GlobalSettingsScreen({
             <CxRow detail={t("包含供应商 API Key 等敏感信息，请妥善保管")} title={t("导出完整配置")}>
               <button className="cx-secondary" onClick={() => void actions.exportSettings()} type="button"><Upload />{t("导出")}</button>
             </CxRow>
-            <CxRow detail={t("读入为草稿，检查无误后自动保存")} title={t("导入配置草稿")} tooltip={t("导出文件包含供应商 API Key 等敏感信息；导入会先读入当前草稿，随后自动保存。")}>
+            <CxRow detail={t("预览替换范围，确认后导入")} title={t("导入配置备份")}>
               <button className="cx-secondary" onClick={() => void actions.importSettings()} type="button"><Download />{t("导入")}</button>
             </CxRow>
           </CxCard>
@@ -1164,15 +1192,7 @@ function LogsPanel({ logs, actions }: { logs: LogsResult | null; actions: Action
           onChange={(value) => setErrorsOnly(value === "errors")}
           value={errorsOnly ? "errors" : "all"}
         />
-        <label className="cx-search cx-log-search">
-          <Search aria-hidden="true" />
-          <input aria-label={t("搜索日志")} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("搜索事件名或内容")} value={query} />
-          {query ? (
-            <button aria-label={t("清除搜索")} className="cx-search-clear" onClick={() => setQuery("")} type="button">
-              <X aria-hidden="true" />
-            </button>
-          ) : null}
-        </label>
+        <CxSearch ariaLabel={t("搜索日志")} className="cx-search cx-log-search" onQuery={setQuery} placeholder={t("搜索事件名或内容")} query={query} />
       </div>
       <CxCard className="cx-log-card">
         {shown.slice(0, limit).map((entry) => (
@@ -1236,16 +1256,46 @@ function DiagnosticsPanel({ diagnostics, actions }: { diagnostics: DiagnosticsRe
   );
 }
 
-/** 打开设置页时滚到指定分组（例如启动时提示更新 → 版本与更新），滚完清掉。 */
-export function AppSettingsFocus({ focus, onDone }: { focus: string | null; onDone: () => void }) {
+/** 深链按分组 id 定位，搜索则按当前语言的设置项名称定位。 */
+export function AppSettingsFocus({ focus, onDone, watcherReady }: {
+  focus: string | { label: string } | null;
+  onDone: () => void;
+  watcherReady: boolean;
+}) {
   useEffect(() => {
     if (!focus) return;
+    const startupOption = typeof focus !== "string"
+      && (focus.label === t("登录时自动启动 Codex") || focus.label === t("启动时自动最小化"));
+    if (startupOption && !watcherReady) return;
     const frame = window.requestAnimationFrame(() => {
-      document.getElementById(focus)?.scrollIntoView({ block: "start" });
+      if (typeof focus === "string") {
+        document.getElementById(focus)?.scrollIntoView({ block: "start" });
+      } else if (focus.label === t("界面语言")) {
+        // 语言控件在设置侧栏底部，直接打开选单，仍由用户选择语言。
+        const language = document.querySelector<HTMLButtonElement>(".cx-side-lang .app-select-trigger");
+        language?.focus({ preventScroll: true });
+        if (language?.getAttribute("aria-expanded") === "false") language.click();
+      } else {
+        const titles = [...document.querySelectorAll<HTMLElement>('.screen[data-settings-mode] :is(.cx-row-title > strong, .cx-section-head h2, .cx-set-disclosure > summary)')];
+        const findTitle = (label: string) => titles.find(node => node.firstChild?.textContent?.trim() === label);
+        // 登录项未启用时子选项尚未渲染，定位到说明如何启用它们的开关。
+        const title = findTitle(focus.label) ?? (startupOption ? findTitle(t("登录时自动打开")) : undefined);
+        if (title) {
+          const disclosure = title.closest("details");
+          if (disclosure) disclosure.open = true;
+          const target = title.closest<HTMLElement>(".cx-row") ?? title;
+          target.scrollIntoView({ block: "center" });
+          const control = target.querySelector<HTMLElement>("input:enabled, button:enabled, textarea:enabled")
+            ?? disclosure?.querySelector<HTMLTextAreaElement>("textarea:enabled");
+          control?.focus({ preventScroll: true });
+          const highlight = { backgroundColor: "hsl(var(--foreground) / 0.09)" };
+          target.animate([highlight, { ...highlight, offset: 0.7 }, { backgroundColor: "transparent" }], 1600);
+        }
+      }
       onDone();
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [focus, onDone]);
+  }, [focus, onDone, watcherReady]);
   return null;
 }
 
@@ -1263,6 +1313,19 @@ function formatBytes(bytes: number) {
 
 /** 「填入常用」：限流与常见的服务端/网关瞬时错误。 */
 const COMMON_RETRY_STATUS_CODES = [429, 500, 502, 503, 504];
+
+/** 自动保存前整批校验。超出上限时直接排序截断，会把已有的较大状态码挤掉。 */
+export function retryStatusCodeUpdate(current: number[], input: string): { codes: number[] } | { error: string } {
+  const parts = input.split(/[,，\s]+/).filter(Boolean);
+  if (!parts.length || parts.some((part) => !/^[45]\d{2}$/.test(part))) {
+    return { error: t("请输入 400 到 599 的三位状态码，多个用逗号或空格分隔。") };
+  }
+  const merged = new Set([...current, ...parts.map(Number)]);
+  if (merged.size === current.length) return { error: t("这些状态码已添加。") };
+  const codes = normalizeRetryStatusCodes([...merged]);
+  if (codes.length < merged.size) return { error: t("最多可添加 20 个状态码，请先移除部分已有项。") };
+  return { codes };
+}
 
 /** 非瞬时 4xx 状态码：重试通常无法恢复，容易消耗预算并导致客户端超时（#3952）。 */
 export const NON_TRANSIENT_RETRY_STATUS_CODES = [400, 403, 404, 422] as const;

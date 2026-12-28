@@ -19,6 +19,7 @@ mod dsh_plugin_commands;
 mod dynamic_route_commands;
 mod extension_community_commands;
 mod extension_curation_commands;
+mod extension_panel;
 mod extension_publish_commands;
 mod fingerprint_commands;
 mod gateway_commands;
@@ -132,8 +133,8 @@ pub fn run_extension_creator_mcp(args: &[std::ffi::OsString]) -> anyhow::Result<
 }
 
 /// 卸载清理：把走网关的 Agent 恢复成直连（见 [`gateway_commands::restore_for_uninstall`]）。
-pub fn restore_gateway_for_uninstall() {
-    gateway_commands::restore_for_uninstall();
+pub fn restore_gateway_for_uninstall() -> anyhow::Result<()> {
+    gateway_commands::restore_for_uninstall()
 }
 
 /// Computer Use 诊断入口。只给命令行与排障使用，不经过 GUI，也不注册到路由。
@@ -366,6 +367,11 @@ pub fn run() {
     let start_codex_at_login = autostart && codex_plus_core::watcher::watcher_start_codex();
     let start_codex_on_open = !autostart && codex_plus_core::watcher::watcher_start_codex_on_open();
     let app_result = tauri::Builder::default()
+        .manage(extension_panel::PanelDocuments::default())
+        .register_uri_scheme_protocol("cpp-panel", |context, request| {
+            context.app_handle().state::<extension_panel::PanelDocuments>()
+                .serve(context.webview_label(), &request)
+        })
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             // 必须先于自动启动 Codex 和供应商配置恢复，否则新会话仍会拉起旧版拓展工具。
@@ -392,7 +398,10 @@ pub fn run() {
             // Codex 钩子的分发条目里写的是程序绝对路径：程序换了位置（更新、换安装目录）后
             // 旧条目会指向不存在的路径，启动时按当前程序与拓展同步一次。没有拓展钩子时只读不写。
             tauri::async_runtime::spawn_blocking(|| {
-                codex_plus_core::extension_hooks::sync_default(&commands::default_user_script_manager());
+                let report = codex_plus_core::extension_hooks::sync_default(&commands::default_user_script_manager());
+                if report["error"].is_string() {
+                    codex_plus_core::user_scripts::notify_user_scripts_changed(false);
+                }
             });
             codex_plus_core::settings::set_external_settings_change_listener(
                 || {
@@ -427,6 +436,10 @@ pub fn run() {
             cu_pip::start(app.handle().clone());
             commands::start_weixin_connect_from_saved_settings();
             // 远程控制（默认关闭）：打开过就随管理器启动。
+            let remote_app = app.handle().clone();
+            codex_plus_core::remote_control::on_bridge_change(move || {
+                let _ = remote_app.emit_to(MAIN_WINDOW_LABEL, "codex-plus-remote-control-changed", ());
+            });
             remote_control_commands::start_from_saved_state_in_background();
             commands::resume_existing_codex_background(
                 app.handle().clone(),
@@ -610,8 +623,11 @@ pub fn run() {
             gateway_commands::save_gateway_port,
             gateway_commands::save_gateway_subagent_model_policy,
             gateway_commands::save_gateway_context_preset,
+            gateway_commands::save_gateway_native_model_default,
             gateway_commands::save_gateway_subscription_reset_priority,
             gateway_commands::reset_gateway_key_health,
+            gateway_commands::reset_all_gateway_key_health,
+            gateway_commands::set_gateway_key_temporarily_disabled,
             gateway_commands::create_gateway_provider,
             gateway_commands::update_gateway_provider,
             gateway_commands::get_native_auth_state,
@@ -620,6 +636,7 @@ pub fn run() {
             gateway_commands::set_codex_login_identity,
             gateway_commands::add_gateway_provider_key,
             gateway_commands::remove_gateway_provider_account,
+            gateway_commands::save_gateway_credentials,
             gateway_commands::set_gateway_provider_rotation,
             gateway_commands::set_gateway_credential_settings,
             gateway_commands::set_gateway_credential_order,
@@ -759,6 +776,7 @@ pub fn run() {
             commands::set_extension_config,
             commands::update_extension_config_live,
             commands::extension_manager_page,
+            extension_panel::discard_extension_panel,
             commands::extension_manager_asset,
             commands::extension_page_call,
             commands::extension_manager_backend_call,

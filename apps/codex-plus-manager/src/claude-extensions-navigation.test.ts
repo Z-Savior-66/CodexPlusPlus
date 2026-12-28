@@ -4,6 +4,7 @@ import test from "node:test";
 import vm from "node:vm";
 import ts from "typescript";
 import { pageVisibleForTool } from "./page-groups.ts";
+import { rebaseSettingsEdits, rebaseSettingsReceipt } from "./settings-rebase.ts";
 import {
   claudeParts,
   extensionEnabledForHost,
@@ -14,6 +15,7 @@ import {
 } from "./extension-host-model.ts";
 import { defaultMarketSort, parseMarketTime, sortMarketScripts } from "./script-market-model.ts";
 import { installedExtensions, extensionImages } from "./extension-ecosystem-model.ts";
+import { matchesManagementQuery } from "./management-model.ts";
 import { readAppSource } from "./app-source.test-helper.ts";
 
 const text = readAppSource();
@@ -199,7 +201,7 @@ function extensionHarness() {
     },
     useMemo: (compute: () => unknown) => compute(),
     useEffect: () => undefined,
-    claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost,
+    claudeParts, extensionEnabledForHost, extensionHostForTool, extensionsForHost, extensionStateForHost, matchesManagementQuery,
     defaultMarketSort, parseMarketTime, sortMarketScripts, installedExtensions, extensionImages,
     githubAvatar: (repo: string) => repo,
     formatMarketUpdatedAt: (value: string) => value,
@@ -321,6 +323,31 @@ test("Claude 页只显示已声明适配的本地包，并按 Claude 开关排�
   assert.deepEqual(h.calls, [["openClaude"]]);
 });
 
+test("本地搜索按本地化名称、作者和内置项筛选，空状态与匹配项互斥", () => {
+  const h = extensionHarness();
+  const props = extensionScreenProps(h, "codex");
+  Object.assign(props.settings.user_scripts.scripts[0].package, {
+    author: "Demo Studio", locales: { zh: { title: "专注时钟", description: "休息提醒" } },
+  });
+  Object.assign(props.settings.user_scripts.builtins[0], { name: "轮次回退", key: "builtin:turn-rewind", description: "" });
+  const render = () => elements(h.render("UserScriptsScreen", props));
+  const filters = render().find((node) => node.type === "CxFilters")!;
+  filters.props.onChange("local");
+  const search = (value: string) => {
+    filters.props.trailing.props.onQuery(value);
+    return render();
+  };
+  const local = search("Studio 专注时钟 休息");
+  assert.equal(local.filter((node) => node.type === h.context.ScriptRow).length, 1);
+  assert.ok(!local.some((node) => node.type === "BuiltinExtensionsSummary"));
+  const builtin = search("轮次");
+  assert.equal(builtin.find((node) => node.type === "BuiltinExtensionsSummary")?.props.builtins.length, 1);
+  assert.ok(!builtin.some((node) => node.props.className === "ext-market-empty"));
+  const empty = search("no-such-extension");
+  assert.ok(!empty.some((node) => node.type === "BuiltinExtensionsSummary"));
+  assert.ok(empty.some((node) => node.props.className === "ext-market-empty"));
+});
+
 test("切换回 Codex 保留原市场和本地列表，包括只声明旧能力的拓展", () => {
   const h = extensionHarness();
   let props = extensionScreenProps(h, "codex");
@@ -369,6 +396,31 @@ test("总开关读取和写入当前宿主，不复用另一个宿主的设置",
       enable.props.onClick();
       assert.deepEqual(h.calls.at(-1), ["setUserScriptsEnabled", true, "codex"]);
     }
+  }
+});
+
+test("清单读取失败时两个宿主都显示错误和重试，禁用整体与单项开关", () => {
+  for (const host of ["codex", "claude"] as const) {
+    const h = extensionHarness();
+    const props = extensionScreenProps(h, host);
+    const inventory = { ...props.settings.user_scripts, error: "模拟读取错误" };
+    const nodes = elements(h.render("UserScriptsScreen", { ...props, settings: { user_scripts: inventory } }));
+    const control = nodes.find((node) => node.type === "MenuItem" && elementText(node).startsWith("启用"));
+    assert.equal(control?.props.disabled, true);
+    assert.equal(control?.props.checked, undefined);
+    const banner = nodes.find((node) => node.type === "CxBanner" && node.props.detail === inventory.error);
+    assert.ok(banner);
+    const retry = elements(banner.props.children).find((node) => node.type === "button");
+    assert.ok(retry);
+    retry.props.onClick();
+    assert.deepEqual(h.calls, [["refreshUserScriptInventory"]]);
+    const row = elements(h.render("ScriptRow", {
+      host, script: inventory.scripts[1], globalEnabled: undefined, actions: h.actions,
+    }));
+    assert.equal(row.find((node) => node.type === "input")?.props.disabled, true);
+    const state = row.find((node) => node.props["data-state"] === "unknown");
+    assert.ok(state);
+    assert.equal(elementText(state), "状态待确认");
   }
 });
 
@@ -439,14 +491,17 @@ test("Codex 行保留加载失败详情和自己的单项开关", () => {
 
 type ActionResult = {
   status: string;
-  settings: { revision: number; claudeAppExtensions: boolean; theme: string };
+  settings: { revision: number; claudeAppExtensions: boolean; theme: string; relayProfiles: { id: string; authContents: string }[] };
   user_scripts: { enabled: boolean; claude_enabled: boolean; scripts: Array<Record<string, unknown>> };
 };
 
 function extensionActionResult(enabled: boolean, status = "ok"): ActionResult {
   return {
     status,
-    settings: { revision: 8, claudeAppExtensions: enabled, theme: "saved-theme" },
+    settings: {
+      revision: 8, claudeAppExtensions: enabled, theme: "saved-theme",
+      relayProfiles: [{ id: "profile", authContents: "rotated" }],
+    },
     user_scripts: {
       enabled: false,
       claude_enabled: enabled,
@@ -462,6 +517,7 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
     revision: 7,
     claudeAppExtensions: false,
     theme: "unsaved-theme",
+    relayProfiles: [{ id: "profile", authContents: "previous" }],
     customDraft: { keep: "unsaved provider settings" },
   };
   const originalMemo = { status: "ok", extensions: false, appPath: "/test/Claude.app", voiceInput: true };
@@ -476,6 +532,10 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
   };
   const context = vm.createContext({
     t: (value: string) => value,
+    inventorySequence: { current: 0 },
+    settingsRef: { current: { settings: { revision: 7, theme: "saved-theme", relayProfiles: draft.relayProfiles } } },
+    normalizeSettings: (value: unknown) => value,
+    rebaseSettingsReceipt,
     run: async (operation: () => Promise<unknown>) => operation(),
     call: async (command: string, payload: Record<string, unknown>) => {
       requests.push({ command, payload: structuredClone(payload) });
@@ -498,7 +558,7 @@ function extensionActionHarness(result: ActionResult | null, reloadStatus?: stri
     refreshUserScriptInventory: async () => { events.push("refresh"); },
     showResultNotice: () => { events.push("notice"); },
   });
-  const actionNames = ["setUserScriptsEnabled", "setUserScriptEnabled"];
+  const actionNames = ["extensionChangeSaved", "setUserScriptsEnabled", "setUserScriptEnabled"];
   vm.runInContext(transpile([
     functionSource("isSuccessStatus"),
     functionSource("syncMarketInstalledState"),
@@ -535,7 +595,7 @@ test("Codex 单项开关直接采用热重载结果，不重复扫描或覆盖�
   }
 });
 
-test("Claude 总开关传递 host 并只同步相关设置字段及补丁版缓存", async () => {
+test("Claude 总开关保留草稿，跟随新登录和版本并同步补丁版缓存", async () => {
   for (const enabled of [true, false]) {
     const result = extensionActionResult(enabled);
     const h = extensionActionHarness(result);
@@ -554,6 +614,7 @@ test("Claude 总开关传递 host 并只同步相关设置字段及补丁版缓�
     });
     assert.equal(h.state.form.revision, result.settings.revision);
     assert.equal(h.state.form.claudeAppExtensions, enabled);
+    assert.equal(h.state.form.relayProfiles[0].authContents, "rotated");
     assert.equal(h.state.form.theme, "unsaved-theme");
     assert.equal(h.state.form.customDraft, h.draft.customDraft);
     assert.equal(h.draft.revision, 7, "不得原地覆盖原始表单草稿");
@@ -641,6 +702,7 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     // #2937：记下使用模式也由后端单独写入，表单要跟上，否则下一次整份保存会写回旧值。
     managerAgentFocus: "enhance",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-b" },
+    relayProfiles: [{ id: "p", authContents: "rotated" }],
   };
   const draft = {
     revision: 3,
@@ -656,6 +718,7 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
     claudeAppAutoTakeover: false,
     managerAgentFocus: "",
     nativeAuthSelection: { mode: "account", accountRef: "fixture-a" },
+    relayProfiles: [{ id: "p", authContents: "prior" }],
     theme: "unsaved-theme",
     providerDraft: { model: "unsaved-model" },
   };
@@ -671,6 +734,10 @@ test("后台设置变更事件同步 Claude 和 Computer Use 字段及 revision�
   let form = draft;
   const context = vm.createContext({
     BACKEND_SETTINGS_CHANGED_EVENT: eventName,
+    settingsRequestSeqRef: { current: 0 },
+    settingsRef: { current: { settings: { ...draft, theme: "saved-theme", providerDraft: { model: "saved-model" } } } },
+    isSuccessStatus: (status: string) => status === "ok",
+    rebaseSettingsEdits,
     window: {
       addEventListener: (name: string, handler: () => void) => listeners.set(name, handler),
       removeEventListener: (name: string, handler: () => void) => {

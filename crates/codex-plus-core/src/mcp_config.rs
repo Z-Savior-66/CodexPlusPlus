@@ -29,7 +29,7 @@ use toml_edit::{Array, DocumentMut, InlineTable, Item, Table, Value as TomlValue
 
 /// 表单直接支持的键。其余键一律进 `extra_toml` 原样保留，
 /// 免得用户手写的 oauth / scopes 之类被表单一存就抹掉。
-const FORM_KEYS: [&str; 9] = [
+const FORM_KEYS: [&str; 10] = [
     "command",
     "args",
     "env",
@@ -39,11 +39,27 @@ const FORM_KEYS: [&str; 9] = [
     "bearer_token",
     "startup_timeout_sec",
     "enabled",
+    "disabled",
+];
+
+// JSON 和一键链接共同支持的高级配置。只透传明确支持的键，未知字段不能随外部链接写入配置。
+pub(crate) const MCP_EXTRA_FIELDS: &[&str] = &[
+    "enabled_tools",
+    "disabled_tools",
+    "tools",
+    "tool_timeout_sec",
+    "default_tools_approval_mode",
+    "required",
+    "startup_timeout_ms",
+    "env_vars",
+    "env_http_headers",
+    "bearer_token_env_var",
+    "scopes",
+    "oauth_resource",
 ];
 
 /// JSON 里出现就丢掉的键，附带说明用于 warning。
-const DROPPED_JSON_KEYS: [(&str, &str); 3] = [
-    ("type", "codex 由 url 是否存在推断传输方式"),
+const DROPPED_JSON_KEYS: [(&str, &str); 2] = [
     ("description", "codex 不读这个字段"),
     ("disabled", "codex 用 enabled 表达启停"),
 ];
@@ -89,6 +105,94 @@ pub struct McpServerForm {
 
 fn default_true() -> bool {
     true
+}
+
+/// Claude 和通用 JSON 适配器无法表示的字段。显式传输类型由适配器自己转换。
+pub(crate) fn json_unsupported_fields(form: &McpServerForm) -> anyhow::Result<Vec<String>> {
+    let extra: toml::Table = form.extra_toml.parse().context("MCP 高级配置格式无效")?;
+    let mut fields = extra
+        .keys()
+        .filter(|key| *key != "type")
+        .cloned()
+        .collect::<Vec<_>>();
+    if !form.cwd.is_empty() {
+        fields.push("cwd".into());
+    }
+    if !form.startup_timeout_sec.is_empty() {
+        fields.push("startup_timeout_sec".into());
+    }
+    if form.transport == McpTransport::Http {
+        if !form.args.is_empty() {
+            fields.push("args".into());
+        }
+        if !form.env.is_empty() {
+            fields.push("env".into());
+        }
+    } else {
+        if !form.http_headers.is_empty() {
+            fields.push("http_headers".into());
+        }
+        if !form.bearer_token.is_empty() {
+            fields.push("bearer_token".into());
+        }
+    }
+    Ok(fields)
+}
+
+/// 表单切换模式允许未完成的草稿，实际写入时只接受一个与声明类型一致的启动入口。
+pub(crate) fn validate_mcp_transport(table: &dyn toml_edit::TableLike) -> anyhow::Result<()> {
+    for key in ["enabled", "disabled"] {
+        if table.get(key).is_some_and(|item| !item.is_bool()) {
+            anyhow::bail!("MCP 的 {key} 必须是布尔值");
+        }
+    }
+    let field = |key: &str| {
+        table
+            .get(key)
+            .map(|item| {
+                item.as_str()
+                    .with_context(|| format!("MCP 的 {key} 必须是字符串"))
+            })
+            .transpose()
+    };
+    validate_transport_fields(field("command")?, field("url")?, field("type")?)
+}
+
+pub(crate) fn is_sse_transport(table: &dyn toml_edit::TableLike) -> bool {
+    table
+        .get("type")
+        .and_then(Item::as_str)
+        .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("sse"))
+}
+
+pub(crate) fn validate_codex_transport(table: &dyn toml_edit::TableLike) -> anyhow::Result<()> {
+    validate_mcp_transport(table)?;
+    anyhow::ensure!(!is_sse_transport(table), "Codex 无法无损写入 SSE 服务");
+    Ok(())
+}
+
+fn validate_transport_fields(
+    command: Option<&str>,
+    url: Option<&str>,
+    declared: Option<&str>,
+) -> anyhow::Result<()> {
+    let remote = match (command, url) {
+        (Some(_), Some(_)) => anyhow::bail!("MCP 条目不能同时包含 command 和 url"),
+        (Some(value), None) if !value.trim().is_empty() => false,
+        (None, Some(value)) if !value.trim().is_empty() => true,
+        _ => anyhow::bail!("MCP 条目缺少 command 或 url，请填写非空启动命令或地址"),
+    };
+    match declared
+        .map(|value| value.trim().to_ascii_lowercase())
+        .as_deref()
+    {
+        None => Ok(()),
+        Some("stdio" | "local") if !remote => Ok(()),
+        Some(
+            "http" | "sse" | "streamable-http" | "streamable_http" | "streamablehttp" | "remote",
+        ) if remote => Ok(()),
+        _ => anyhow::bail!("MCP 传输类型不受支持或与 command、url 不匹配"),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
@@ -213,6 +317,39 @@ pub struct McpJsonImport {
     pub warnings: Vec<String>,
 }
 
+/// 旧配置也可能用 disabled。只处理服务器根表，保留子表、注释和多行字符串。
+pub(crate) fn set_server_enabled(
+    table: &mut dyn toml_edit::TableLike,
+    enabled: bool,
+) -> anyhow::Result<()> {
+    for key in ["enabled", "disabled"] {
+        if table.get(key).is_some_and(|item| !item.is_bool()) {
+            anyhow::bail!("MCP 的 {key} 必须是布尔值");
+        }
+    }
+    if !table.contains_key("enabled") && table.contains_key("disabled") {
+        // 迁移旧写法时把原键和值两侧的注释一起带过去。
+        let decor = table.key("disabled").map(|key| key.leaf_decor().clone());
+        if let Some(value) = table.remove("disabled") {
+            table.insert("enabled", value);
+            if let (Some(mut key), Some(decor)) = (table.key_mut("enabled"), decor) {
+                *key.leaf_decor_mut() = decor;
+            }
+        }
+    } else if table.contains_key("disabled") {
+        // 两个开关同时存在时也保留各自的注释，并消除相互矛盾的状态。
+        crate::managed_mcp::set_value_preserving_decor(table, "disabled", (!enabled).into());
+    }
+    crate::managed_mcp::set_value_preserving_decor(table, "enabled", enabled.into());
+    Ok(())
+}
+
+pub fn set_mcp_body_enabled(body: &str, enabled: bool) -> anyhow::Result<String> {
+    let mut doc: DocumentMut = body.parse().context("MCP 配置不是合法的 TOML")?;
+    set_server_enabled(doc.as_table_mut(), enabled)?;
+    Ok(doc.to_string())
+}
+
 /// 把 `[mcp_servers.<id>]` 的表体拆成表单字段。
 ///
 /// 表单不认识的键收进 `extra_toml`；传输方式由 `url` 是否存在推断。
@@ -229,7 +366,7 @@ pub fn parse_mcp_toml_body(body: &str) -> anyhow::Result<McpServerForm> {
         http_headers: map_field(table, "http_headers"),
         bearer_token: string_field(table, "bearer_token"),
         startup_timeout_sec: number_field(table, "startup_timeout_sec"),
-        enabled: table.get("enabled").and_then(Item::as_bool).unwrap_or(true),
+        enabled: crate::relay_config::context_entry_enabled(table),
         ..Default::default()
     };
     form.transport = if form.url.is_empty() {
@@ -353,7 +490,13 @@ pub fn parse_mcp_servers_json(json: &str) -> anyhow::Result<McpJsonImport> {
     }
 
     let mut import = McpJsonImport::default();
-    for (id, config) in servers {
+    let mut names = std::collections::BTreeMap::new();
+    for (original, config) in servers {
+        let id = original.trim().to_owned();
+        anyhow::ensure!(!id.is_empty(), "MCP 服务器 ID 不能为空");
+        if let Some(previous) = names.insert(id.clone(), original.clone()) {
+            anyhow::bail!("MCP 服务器 ID 去除首尾空白后重名：{previous:?} 和 {original:?}");
+        }
         let Value::Object(config) = config else {
             import.warnings.push(format!("已跳过 {id}：配置不是对象"));
             continue;
@@ -365,8 +508,26 @@ pub fn parse_mcp_servers_json(json: &str) -> anyhow::Result<McpJsonImport> {
     }
 
     if import.entries.is_empty() {
-        anyhow::bail!("JSON 里没有可导入的 MCP 服务器");
+        anyhow::bail!("JSON 里没有可导入的 MCP 服务器：{}", import.warnings.join("；"));
     }
+    Ok(import)
+}
+
+/// Codex 批量导入的预览与提交共用过滤结果，不能把 SSE 默认为 HTTP。
+pub fn parse_codex_mcp_servers_json(json: &str) -> anyhow::Result<McpJsonImport> {
+    let mut import = parse_mcp_servers_json(json)?;
+    let mut supported = Vec::new();
+    for entry in import.entries {
+        if crate::agent_mcp::is_sse(&entry.toml_body)? {
+            import
+                .warnings
+                .push(format!("已跳过 {}：Codex 无法无损写入 SSE 服务", entry.id));
+        } else {
+            supported.push(entry);
+        }
+    }
+    anyhow::ensure!(!supported.is_empty(), "{}", import.warnings.join("；"));
+    import.entries = supported;
     Ok(import)
 }
 
@@ -387,6 +548,18 @@ fn json_server_to_toml(
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<String> {
     let mut form = McpServerForm::default();
+    let field = |key: &str| {
+        config.get(key).map(|value| {
+            value.as_str().with_context(|| format!("{key} 必须是字符串"))
+        }).transpose()
+    };
+    let declared = field("type")?;
+    validate_transport_fields(field("command")?, field("url")?, declared)?;
+    for key in ["enabled", "disabled"] {
+        if config.get(key).is_some_and(|value| !value.is_boolean()) {
+            anyhow::bail!("{key} 必须是布尔值");
+        }
+    }
 
     for (key, description) in DROPPED_JSON_KEYS {
         if config.contains_key(key) {
@@ -433,18 +606,34 @@ fn json_server_to_toml(
         form.startup_timeout_sec = format_number(timeout);
     }
     if let Some(enabled) = config.get("enabled").and_then(Value::as_bool) {
-        form.enabled = enabled;
+        form.enabled &= enabled;
     }
+    let mut extra = toml::Table::new();
+    if let Some(kind) = declared {
+        if kind.trim().eq_ignore_ascii_case("sse") {
+            extra.insert("type".into(), toml::Value::String("sse".into()));
+        } else {
+            warnings.push(format!("{id}：已按 command 或 url 转换 type 字段"));
+        }
+    }
+    for (key, value) in config {
+        if MCP_EXTRA_FIELDS.contains(&key.as_str()) {
+            let field = toml::Value::try_from(value)
+                .with_context(|| format!("{key} 无法转换为 TOML"))?;
+            extra.insert(key.clone(), field);
+        } else if !FORM_KEYS.contains(&key.as_str()) && key != "headers" && key != "type"
+            && !DROPPED_JSON_KEYS.iter().any(|(known, _)| key == known)
+        {
+            warnings.push(format!("{id}：已忽略不支持的字段 {key}"));
+        }
+    }
+    form.extra_toml = toml::to_string(&extra)?;
 
     form.transport = if form.url.is_empty() {
         McpTransport::Stdio
     } else {
         McpTransport::Http
     };
-    if form.transport == McpTransport::Stdio && form.command.trim().is_empty() {
-        anyhow::bail!("缺少 command 或 url");
-    }
-
     build_mcp_toml_body(&form)
 }
 
@@ -683,6 +872,92 @@ client_id = "abc"
     }
 
     #[test]
+    fn switching_root_state_preserves_comments_strings_and_nested_tool_switches() {
+        use crate::relay_config::{
+            sync_live_config_context_entries, upsert_context_entry_in_common_config,
+        };
+        let original = r#"command = "example"
+# 服务器开关
+disabled = true # 历史写法
+description = """
+enabled = false
+disabled = true
+"""
+[tools.search]
+enabled = false # 工具开关
+disabled = true
+"#;
+        let enabled = set_mcp_body_enabled(original, true).unwrap();
+        assert!(enabled.contains("# 服务器开关\nenabled = true # 历史写法"));
+        assert!(enabled.contains("# 工具开关"));
+        let common = upsert_context_entry_in_common_config("", "mcp", "example", &enabled).unwrap();
+        let live = sync_live_config_context_entries("", &common).unwrap();
+        for text in [&common, &live] {
+            let doc = text.parse::<DocumentMut>().unwrap();
+            let entry = &doc["mcp_servers"]["example"];
+            assert_eq!(entry["enabled"].as_bool(), Some(true));
+            assert!(entry.get("disabled").is_none());
+            assert_eq!(
+                entry["description"].as_str(),
+                Some("enabled = false\ndisabled = true\n")
+            );
+            assert_eq!(entry["tools"]["search"]["enabled"].as_bool(), Some(false));
+            assert_eq!(entry["tools"]["search"]["disabled"].as_bool(), Some(true));
+        }
+        let disabled = set_mcp_body_enabled(&enabled, false).unwrap();
+        assert!(disabled.contains("# 服务器开关\nenabled = false # 历史写法"));
+        assert_eq!(set_mcp_body_enabled(&disabled, true).unwrap(), enabled);
+        assert!(set_mcp_body_enabled("enabled = 'no'", true).is_err());
+        let both = "enabled = false # 首选\ndisabled = true # 旧版\n";
+        assert_eq!(
+            set_mcp_body_enabled(both, true).unwrap(),
+            "enabled = true # 首选\ndisabled = false # 旧版\n"
+        );
+    }
+
+    #[test]
+    fn codex_toggle_keeps_the_managed_table_and_supports_live_only_servers() {
+        use crate::relay_config::{
+            set_mcp_enabled_in_common_config, sync_live_config_context_entries,
+        };
+        let common = r#"# 服务器说明
+[mcp_servers.example] # 表头
+command = "kept"
+enabled = true # 根开关
+notes = """
+enabled = false
+[mcp_servers.example]
+"""
+[mcp_servers.example.tools.search] # 单独限制
+enabled = false # 工具开关
+disabled = true
+"#;
+        let stale = "command = 'stale'";
+        let off = set_mcp_enabled_in_common_config(common, "example", stale, false).unwrap();
+        assert_eq!(off, common.replacen("enabled = true", "enabled = false", 1));
+        let live = sync_live_config_context_entries(common, &off).unwrap();
+        assert!(!live.contains("command ="));
+        let on = set_mcp_enabled_in_common_config(&off, "example", stale, true).unwrap();
+        assert_eq!(on, common);
+        let live = sync_live_config_context_entries(&live, &on).unwrap();
+        assert!(live.contains("# 工具开关"));
+        let doc = live.parse::<DocumentMut>().unwrap();
+        let server = &doc["mcp_servers"]["example"];
+        assert_eq!(server["command"].as_str(), Some("kept"));
+        assert_eq!(server["tools"]["search"]["enabled"].as_bool(), Some(false));
+        assert_eq!(server["tools"]["search"]["disabled"].as_bool(), Some(true));
+
+        let body = "command = 'local'\n[metadata]\nenabled = false\n";
+        let managed = set_mcp_enabled_in_common_config("", "new", body, false).unwrap();
+        let doc = managed.parse::<DocumentMut>().unwrap();
+        assert_eq!(doc["mcp_servers"]["new"]["enabled"].as_bool(), Some(false));
+        assert_eq!(
+            doc["mcp_servers"]["new"]["metadata"]["enabled"].as_bool(),
+            Some(false)
+        );
+    }
+
+    #[test]
     fn http_transport_only_writes_http_fields() {
         let body = build_mcp_toml_body(&McpServerForm {
             transport: McpTransport::Http,
@@ -787,6 +1062,112 @@ client_id = "abc"
         let single = parse_mcp_servers_json(r#"{"command":"x","args":["y"]}"#).unwrap();
         assert_eq!(single.entries.len(), 1);
         assert!(single.entries[0].toml_body.contains(r#"command = "x""#));
+    }
+
+    #[test]
+    fn mcp_inline_entries_can_be_listed_edited_disabled_and_synced() {
+        use crate::relay_config::{
+            list_context_entries_from_common_config, set_mcp_enabled_in_common_config,
+            sync_live_config_context_entries, upsert_context_entry_in_common_config,
+        };
+        for contents in [
+            "[mcp_servers]\nlocal = { command = 'old', args = ['a'], disabled = true }",
+            "mcp_servers = { local = { command = 'old', args = ['a'], disabled = true } }",
+        ] {
+            let entries = list_context_entries_from_common_config(contents).unwrap();
+            let entry = &entries.mcp_servers[0];
+            assert!(!entry.enabled);
+            assert_eq!(entry.id, "local");
+            assert_eq!(parse_mcp_toml_body(&entry.toml_body).unwrap().args, ["a"]);
+            let enabled = set_mcp_enabled_in_common_config(contents, "local", "", true).unwrap();
+            let edited = upsert_context_entry_in_common_config(
+                &enabled,
+                "mcp",
+                "local",
+                "command = 'new'\nargs = ['']\n[tools.read]\nenabled = false",
+            )
+            .unwrap();
+            let synced = sync_live_config_context_entries(contents, &edited).unwrap();
+            let doc = synced.parse::<DocumentMut>().unwrap();
+            let server = &doc["mcp_servers"]["local"];
+            assert_eq!(server["command"].as_str(), Some("new"));
+            assert_eq!(server["args"][0].as_str(), Some(""));
+            assert_eq!(server["tools"]["read"]["enabled"].as_bool(), Some(false));
+            let disabled = sync_live_config_context_entries(&synced, contents).unwrap();
+            assert!(
+                list_context_entries_from_common_config(&disabled)
+                    .unwrap()
+                    .mcp_servers
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_empty_argument_list_and_explicit_empty_arguments_round_trip() {
+        use crate::relay_config::{
+            list_context_entries_from_common_config, sync_live_config_context_entries,
+            upsert_context_entry_in_common_config,
+        };
+        let mut live = "[mcp_servers.demo]\ncommand = 'test'\nargs = ['old']".to_owned();
+        for args in [
+            vec![],
+            vec![String::new()],
+            vec!["first".to_owned(), String::new()],
+        ] {
+            let body = build_mcp_toml_body(&McpServerForm {
+                command: "test".to_owned(),
+                args: args.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+            let common = upsert_context_entry_in_common_config("", "mcp", "demo", &body).unwrap();
+            live = sync_live_config_context_entries(&live, &common).unwrap();
+            let entries = list_context_entries_from_common_config(&live).unwrap();
+            let body = &entries.mcp_servers[0].toml_body;
+            assert_eq!(parse_mcp_toml_body(body).unwrap().args, args);
+            assert_eq!(live.contains("args ="), !args.is_empty());
+        }
+    }
+
+    #[test]
+    fn mcp_json_preserves_sse_and_codex_filters_it_before_writing() {
+        let input = r#"{"mcpServers":{"events":{"type":"sse","url":"https://example.invalid"},"local":{"command":"demo"}}}"#;
+        let generic = parse_mcp_servers_json(input).unwrap();
+        let events = generic
+            .entries
+            .iter()
+            .find(|item| item.id == "events")
+            .unwrap();
+        assert!(crate::agent_mcp::is_sse(&events.toml_body).unwrap());
+        let codex = parse_codex_mcp_servers_json(input).unwrap();
+        assert_eq!(codex.entries.len(), 1);
+        assert_eq!(codex.entries[0].id, "local");
+        assert!(
+            codex
+                .warnings
+                .iter()
+                .any(|text| text.contains("events") && text.contains("SSE"))
+        );
+        assert!(
+            parse_codex_mcp_servers_json(r#"{"type":"sse","url":"https://example.invalid"}"#)
+                .is_err()
+        );
+        for body in ["args = []", "command = ' '", "url = ''", &events.toml_body] {
+            assert!(
+                crate::relay_config::upsert_context_entry_in_common_config(
+                    "", "mcp", "invalid", body
+                )
+                .is_err()
+            );
+        }
+        let duplicate = r#"{"mcpServers":{" demo ":{"command":"one"},"demo":{"command":"two"}}}"#;
+        assert!(
+            parse_mcp_servers_json(duplicate)
+                .unwrap_err()
+                .to_string()
+                .contains("重名")
+        );
     }
 
     #[test]

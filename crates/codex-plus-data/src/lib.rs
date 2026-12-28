@@ -2,6 +2,8 @@ pub mod backup;
 pub mod markdown;
 pub mod provider_sync;
 pub mod retention_state;
+mod rollout;
+mod rollout_rewrite;
 pub mod session_index_repair;
 mod session_index_scan;
 pub mod session_relocate;

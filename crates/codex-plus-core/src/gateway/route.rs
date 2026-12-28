@@ -1,7 +1,7 @@
 //! 网关的路由：Agent 绑定 → 模型名 → 候选上游（供应商 × Key）列表。
 //!
 //! 只看网关自己的共享供应商和模型组（`gateway.json`），与直连模式的供应商无关。模型名有三种写法：
-//! - 裸模型名：由自动组路由，默认按池顺序依次尝试提供该模型的供应商；
+//! - 裸模型名：Codex 显式指定的原生 ID 优先，其余由自动组或池顺序路由；
 //! - `<供应商 id>/<模型>`：只发给这个供应商；
 //! - `group/<组 id>`：按模型组的成员与模式展开，成员也可以是另一个组，或带 `*` 的通配符。
 //!
@@ -120,6 +120,10 @@ pub struct RoutePlan {
     pub(super) displaced_remembered: Option<(String, String)>,
     /// 本次请求的用途（普通对话 / 自动审批），供 `remember_answer` 按同通道核对额度冷却。
     pub(super) purpose: RequestPurpose,
+    /// 记住会话重排前的成员顺序。等待结束后按当前绑定和策略重新检查，不消耗轮换进度。
+    pub(super) dispatch_order: Vec<(String, String)>,
+    pub(super) quota_block: Option<super::quota::SubscriptionBlocked>,
+    pub(crate) dispatch_policy: key_pool::DispatchPolicy,
     pub candidates: Vec<GatewayCandidate>,
     /// 候选为空且是因为 Key 都在冷却/熔断时，最近一个恢复的等待时间。
     pub cooling: Option<Duration>,
@@ -434,7 +438,7 @@ pub fn active_auto_group(gateway: &GatewaySettings, model: &str) -> Option<Gatew
 
 /// 隐藏了成员的组（自建的、生效中的自动组）里，不再单独出现在 Agent 模型列表里的那些成员。
 /// 只算具体的模型（`<供应商 id>/<模型>` 或裸模型名），通配符和嵌套组不算。
-fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
+fn unlisted_members(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut hidden: Vec<String> = Vec::new();
     let concrete = |member: &GroupMember| {
         let model = member.model.trim();
@@ -446,7 +450,10 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
     }
     if gateway.auto_models {
         for group in auto_groups(gateway) {
-            if group.hide_members && !auto_group_settings(gateway, &group.name).hidden {
+            if group.hide_members
+                && binding.native_model_default(&group.name).is_none()
+                && !auto_group_settings(gateway, &group.name).hidden
+            {
                 hidden.extend(group.members.iter().filter_map(concrete));
             }
         }
@@ -457,7 +464,7 @@ fn unlisted_members(gateway: &GatewaySettings) -> Vec<String> {
 /// Agent 能用的全部模型：池内供应商的模型（去重，按池顺序），再加上有成员的路由组 `group/<id>`。
 pub fn pool_models(gateway: &GatewaySettings, binding: &AgentBinding) -> Vec<String> {
     let mut models: Vec<String> = Vec::new();
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for relay in binding_pool_relays(gateway, binding) {
         // 生图模型不能聊天，不进 Agent 的模型列表（在「网关设置」的生图模型里选）。
         for model in chat_models(relay) {
@@ -492,7 +499,7 @@ pub(crate) fn group_listed_for_binding(gateway: &GatewaySettings, binding: &Agen
         return false;
     }
     if binding.pool_exclude.is_empty()
-        || !expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty()
+        || !expand_group(gateway, binding, group, 0, &mut Vec::new(), GroupExpansion::default()).is_empty()
     {
         return true;
     }
@@ -500,7 +507,7 @@ pub(crate) fn group_listed_for_binding(gateway: &GatewaySettings, binding: &Agen
         pool_exclude: Vec::new(),
         ..binding.clone()
     };
-    expand_group(gateway, &unrestricted, group, 0, &mut Vec::new(), false).is_empty()
+    expand_group(gateway, &unrestricted, group, 0, &mut Vec::new(), GroupExpansion::default()).is_empty()
 }
 
 /// Codex 的模型列表：每家供应商的模型都列在它自己名下，Codex 选择器里按供应商分组时每组都完整。
@@ -601,13 +608,14 @@ pub fn codex_pinned_default_alias(gateway: &GatewaySettings, binding: &AgentBind
     let model = chat_models(relay)
         .into_iter()
         .find(|model| model.eq_ignore_ascii_case(&upstream))?;
-    (serving_count(&relays, &model) == 1
+    (binding.native_model_default(&model).is_none()
+        && serving_count(&relays, &model) == 1
         && !binding
             .declared_models()
             .iter()
             .any(|declared| declared.eq_ignore_ascii_case(&model))
         && !is_disabled_group_model(gateway, &model)
-        && !unlisted_members(gateway).contains(&model.to_ascii_lowercase())
+        && !unlisted_members(gateway, binding).contains(&model.to_ascii_lowercase())
         && !unavailable_registered_model(gateway, binding, &model)
         && model_is_routable(gateway, binding, &model))
     .then_some(model)
@@ -641,7 +649,7 @@ fn codex_pool_blocks_with_lookup(
     let mut shared: Vec<String> = Vec::new();
     let mut shared_seen: HashSet<String> = HashSet::new();
     // 隐藏了成员的组：成员不再单独列出，只能通过组来选。
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for (relay_idx, relay) in lookup.relays.iter().enumerate() {
         let mut block = Vec::new();
         // 上游列表里 `<本家 id>/<模型>` 与裸 `<模型>` 常是同一个模型的两份写法（网关类上游会
@@ -666,7 +674,8 @@ fn codex_pool_blocks_with_lookup(
                 }
                 continue;
             }
-            if lookup.serving_count(model) > 1 {
+            // 即使后来只剩一家，也要保留带前缀的入口，避免失效的裸名指向这家。
+            if lookup.serving_count(model) > 1 || binding.native_model_default(model).is_some() {
                 let pinned = if unavailable_registered_model(gateway, binding, model) {
                     let Some(pinned) = qualified_catalog_model(gateway, binding, relay, model)
                     else {
@@ -680,7 +689,8 @@ fn codex_pool_blocks_with_lookup(
                     fresh_entry(&pinned, &mut block, &mut identities);
                 }
                 if shared_seen.insert(model.to_ascii_lowercase()) {
-                    shared.push(model.clone());
+                    let native = binding.native_model_default(model);
+                    shared.push(native.map_or(model, |target| &target.selection.upstream_model).clone());
                 }
             } else if !unlisted.contains(&model.to_ascii_lowercase()) {
                 let entry = match &pinned_default {
@@ -707,11 +717,14 @@ fn codex_pool_blocks_with_lookup(
         }
         blocks.push(block);
     }
-    // 自动组：每个生效中的自动组列一份裸模型名（隐藏了的、或关了自动建组时不列）。
+    // 原生 ID 的显式绑定独立于自动建组。其余裸名只在自动组生效时列出。
     blocks.push(
         shared
             .into_iter()
-            .filter(|model| gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            .filter(|model| {
+                binding.native_model_default(model).is_some()
+                    || (gateway.auto_models && !auto_group_settings(gateway, model).hidden)
+            })
             .filter(|model| !unlisted.contains(&model.to_ascii_lowercase()))
             .filter(|model| fresh(model))
             .collect(),
@@ -873,8 +886,8 @@ pub fn model_entry_members(
         return codex_memory_target_members(gateway, binding, model);
     }
     match selected_provider(gateway, binding, model) {
-        Ok(Some((relay, upstream))) => vec![(relay.clone(), upstream)],
-        Ok(None) => expand_model(gateway, binding, model, 0, &mut Vec::new(), false),
+        Ok(Some(target)) => vec![target],
+        Ok(None) => expand_model(gateway, binding, model, 0, &mut Vec::new(), GroupExpansion::default()),
         // 这项明确选择已不可用；目录和子智能体不能把它当成别家的模型。
         Err(_) => Vec::new(),
     }
@@ -959,7 +972,7 @@ fn codex_model_route_with_lookup(
         {
             // 目录取保存顺序的首个可用成员，不跟着请求的轮换位置变化。
             group.mode = GroupMode::InOrder;
-            let members = expand_group(gateway, binding, &group, 0, &mut Vec::new(), false);
+            let members = expand_group(gateway, binding, &group, 0, &mut Vec::new(), GroupExpansion::default());
             if let Some((relay, upstream)) = members.first()
                 && let Some(index) = relays.iter().position(|candidate| candidate.id == relay.id)
             {
@@ -1002,6 +1015,10 @@ pub(crate) fn codex_model_members(
 pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) -> String {
     let (slug, _) = crate::model_suffix::parse_model_suffix(binding.model.trim());
     if !slug.trim().is_empty() {
+        // 显式绑定失效时保留请求身份，让调度给出错误，不能把默认模型悄悄改到另一家。
+        if let Some(target) = binding.native_model_default(&slug) {
+            return target.selection.upstream_model.clone();
+        }
         let selection_unavailable = unavailable_registered_model(gateway, binding, &slug);
         if selection_unavailable
             || retired_codex_model(gateway, binding, &slug)
@@ -1018,7 +1035,7 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
             {
                 return model.clone();
             }
-            let unlisted = unlisted_members(gateway);
+            let unlisted = unlisted_members(gateway, binding);
             for model in models {
                 for relay in binding_pool_relays(gateway, binding) {
                     if serves(relay, &model)
@@ -1052,6 +1069,9 @@ pub fn binding_default_model(gateway: &GatewaySettings, binding: &AgentBinding) 
 
 /// 模型名是否能在池里路由：池里的模型、`group/<id>`，或 `<供应商 id>/<任意模型>`。
 pub fn model_is_routable(gateway: &GatewaySettings, binding: &AgentBinding, model: &str) -> bool {
+    if binding.native_model_default(model).is_some() {
+        return selected_provider(gateway, binding, model).is_ok();
+    }
     if is_disabled_group_model(gateway, model) {
         return false;
     }
@@ -1068,7 +1088,7 @@ pub(super) fn codex_model_available(gateway: &GatewaySettings, binding: &AgentBi
         Err(_) => false,
         Ok(None) => {
             if let Some(group) = group_by_model(gateway, model) {
-                return !group.disabled && !expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+                return !group.disabled && !expand_group(gateway, binding, group, 0, &mut Vec::new(), GroupExpansion::default()).is_empty();
             }
             let relays = binding_pool_relays(gateway, binding);
             declared_by_any(&relays, model)
@@ -1090,7 +1110,7 @@ fn listed_unavailable(gateway: &GatewaySettings, binding: &AgentBinding, model: 
         return false;
     }
     if let Some(group) = group_by_model(gateway, model) {
-        return expand_group(gateway, binding, group, 0, &mut Vec::new(), false).is_empty();
+        return expand_group(gateway, binding, group, 0, &mut Vec::new(), GroupExpansion::default()).is_empty();
     }
     !declared_by_any(&binding_pool_relays(gateway, binding), model)
 }
@@ -1102,7 +1122,7 @@ pub fn binding_exposed_models(gateway: &GatewaySettings, binding: &AgentBinding)
     if !default.is_empty() && !listed_unavailable(gateway, binding, &default) {
         models.push(default);
     }
-    let unlisted = unlisted_members(gateway);
+    let unlisted = unlisted_members(gateway, binding);
     for model in pool_models(gateway, binding) {
         // #3445：登记的选择失效但模型仍被池内供应商服务时，除了裸名，也把各供应商的
         // 限定名一并列出——客户端历史上选过的那份不应消失（见
@@ -1418,6 +1438,7 @@ pub fn codex_alias_target(
         .into_iter()
         .chain(codex_pinned_default_alias(gateway, binding))
         .chain((!current.is_empty()).then_some(current))
+        .chain(binding.native_model_defaults.values().map(|target| target.selection.upstream_model.clone()))
         .chain(
             binding
                 .model_selections
@@ -1698,20 +1719,22 @@ pub(super) fn subagent_model_on_parent_provider(
     {
         return None;
     }
-    let (relay, _) = selected_provider(gateway, binding, parent)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, parent))?;
+    let resolve = |name: &str| {
+        selected_provider(gateway, binding, name).ok()?.or_else(|| {
+            qualified_provider(gateway, binding, name)
+                .map(|(relay, upstream)| (relay.clone(), upstream))
+        })
+    };
+    let (relay, _) = resolve(parent)?;
     // 限定名本身能路由任意模型，不能据此推断供应商提供它。再排除同名原生模型、选项或组冲突。
-    if !serves(relay, &model) {
+    if !serves(&relay, &model) {
         return None;
     }
     let qualified = format!("{}/{model}", relay.id);
     if group_by_model(gateway, &qualified).is_some() {
         return None;
     }
-    let (target, upstream) = selected_provider(gateway, binding, &qualified)
-        .ok()?
-        .or_else(|| qualified_provider(gateway, binding, &qualified))?;
+    let (target, upstream) = resolve(&qualified)?;
     (target.id == relay.id && upstream == model).then_some(qualified)
 }
 
@@ -1847,11 +1870,16 @@ fn declared_by_any(relays: &[&RelayProfile], model: &str) -> bool {
 }
 
 /// 已登记的选择不能因供应商变化或完整原生名称冲突而改派。
-fn selected_provider<'a>(
-    gateway: &'a GatewaySettings,
+fn selected_provider(
+    gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
-) -> anyhow::Result<Option<(&'a RelayProfile, String)>> {
+) -> anyhow::Result<Option<(RelayProfile, String)>> {
+    if let Some(choice) = binding.native_model_default(model) {
+        return super::native_models::resolve(gateway, binding, model, choice)
+            .map(Some)
+            .with_context(|| format!("原生模型 {model} 的固定供应商或账号不可用，请在「连接与供应商」重新选择"));
+    }
     let Some(selection) = binding.selection_for(model) else {
         return Ok(None);
     };
@@ -1873,10 +1901,10 @@ fn selected_provider<'a>(
     {
         bail!("所选模型 {model} 与其他模型名称冲突，请重新选择模型");
     }
-    Ok(Some((&provider.relay, selection.upstream_model_name())))
+    Ok(Some((provider.relay.clone(), selection.upstream_model_name())))
 }
 
-pub(super) fn check_selected_default(
+pub(crate) fn check_selected_default(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     model: &str,
@@ -2027,6 +2055,21 @@ fn group_for(gateway: &GatewaySettings, model: &str) -> Option<GatewayGroup> {
         .or_else(|| active_auto_group(gateway, model))
 }
 
+/// 在嵌套组、候选预判和实际分配之间保留同一请求的 Agent 和用途。
+#[derive(Clone, Copy, Default)]
+struct GroupExpansion<'a> {
+    agent: Option<&'a ToolId>,
+    purpose: RequestPurpose,
+    conversation: Option<&'a str>,
+    advance: bool,
+}
+
+impl GroupExpansion<'_> {
+    fn preview(self) -> Self {
+        Self { advance: false, ..self }
+    }
+}
+
 /// 一个模型名展开成 (供应商, 发给它的模型) 列表。
 fn expand_model(
     gateway: &GatewaySettings,
@@ -2034,13 +2077,13 @@ fn expand_model(
     model: &str,
     depth: usize,
     visiting: &mut Vec<String>,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> Vec<(RelayProfile, String)> {
     if is_disabled_group_model(gateway, model) {
         return Vec::new();
     }
     if let Some(group) = group_for(gateway, model) {
-        return expand_group(gateway, binding, &group, depth, visiting, advance);
+        return expand_group(gateway, binding, &group, depth, visiting, expansion);
     }
     if is_pattern(model) {
         return expand_pattern(gateway, binding, model);
@@ -2149,15 +2192,34 @@ fn expand_group(
     group: &GatewayGroup,
     depth: usize,
     visiting: &mut Vec<String>,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> Vec<(RelayProfile, String)> {
     if depth >= MAX_GROUP_DEPTH || visiting.contains(&group.id) {
         return Vec::new();
     }
+    // 固定命中时只预览本轮顺序，连嵌套组也不占用新会话的槽位。已失效的固定按新会话分配。
+    if expansion.advance && visiting.is_empty()
+        && matches!(group.mode, GroupMode::Rotate | GroupMode::Weighted)
+        && let (Some(agent), Some(conversation), Some(ttl)) =
+            (expansion.agent, expansion.conversation, sticky_ttl(group.sticky))
+        && let Some(answer) = recall_answer(agent, group, conversation, Instant::now(), ttl)
+    {
+        let preview = expand_group(gateway, binding, group, depth, visiting, expansion.preview());
+        let mut gate = super::quota::DispatchGate::default();
+        for (relay, model) in &preview {
+            match gate.check_member_for(gateway, relay, model, expansion.purpose, Instant::now()) {
+                Ok(keys) if relay.id == answer.relay && *model == answer.model && !keys.available.is_empty() => {
+                    return preview;
+                }
+                Err(error) if error.action == super::store::SubscriptionLimitAction::Stop => break,
+                _ => {}
+            }
+        }
+    }
     visiting.push(group.id.clone());
     let mut relays: Vec<(RelayProfile, String)> = Vec::new();
     for (member, member_advance) in
-        select_group_members_for_expansion(gateway, binding, group, depth, visiting, advance)
+        select_group_members_for_expansion(gateway, binding, group, depth, visiting, expansion)
     {
         for (relay, model) in expand_model(
             gateway,
@@ -2165,7 +2227,7 @@ fn expand_group(
             member.model.trim(),
             depth + 1,
             visiting,
-            member_advance,
+            GroupExpansion { advance: member_advance, ..expansion },
         ) {
             if !relays
                 .iter()
@@ -2177,7 +2239,7 @@ fn expand_group(
     }
     visiting.pop();
     match group.mode {
-        GroupMode::Usage => sort_by_quota(&mut relays),
+        GroupMode::Usage => sort_by_quota(gateway, &mut relays, expansion.purpose),
         GroupMode::Fast => sort_by_speed(&mut relays),
         _ => {}
     }
@@ -2195,6 +2257,7 @@ enum MemberQuotaClass {
 fn classify_member_quota(
     gateway: &GatewaySettings,
     relays: &[(RelayProfile, String)],
+    purpose: RequestPurpose,
 ) -> MemberQuotaClass {
     if relays.is_empty() {
         return MemberQuotaClass::Empty;
@@ -2203,33 +2266,21 @@ fn classify_member_quota(
     let mut has_non_subscription = false;
     let mut has_stop = false;
     let mut has_next_permitted = false;
-    for (relay, _) in relays {
-        let mut relay_permitted = false;
-        let mut last_action = None;
-        for view in relay.credential_views() {
-            match crate::gateway::quota::dispatch_decision(gateway, &view) {
-                Ok(()) => {
-                    relay_permitted = true;
-                    if !crate::official_login::member_uses_official_login_transport(&view) {
-                        has_non_subscription = true;
-                    }
-                    break;
-                }
-                Err(blocked) => {
-                    last_action = Some(blocked.action);
-                }
+    for (relay, model) in relays {
+        let mut gate = crate::gateway::quota::DispatchGate::default();
+        match gate.check_member_for(gateway, relay, model, purpose, Instant::now()) {
+            Ok(keys) if !keys.is_empty() => {
+                has_available = true;
+                has_non_subscription |= !crate::official_login::member_uses_official_login_transport(relay);
             }
-        }
-        if relay_permitted {
-            has_available = true;
-        } else if let Some(action) = last_action {
-            match action {
+            Ok(_) => {}
+            Err(error) => match error.action {
                 crate::gateway::store::SubscriptionLimitAction::Stop => has_stop = true,
                 crate::gateway::store::SubscriptionLimitAction::NextPermitted => {
                     has_next_permitted = true;
                 }
                 crate::gateway::store::SubscriptionLimitAction::ApiFallback => {}
-            }
+            },
         }
     }
     if has_available {
@@ -2254,10 +2305,11 @@ fn select_group_members_for_expansion(
     group: &GatewayGroup,
     depth: usize,
     visiting: &mut Vec<String>,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> Vec<(GroupMember, bool)> {
+    let advance = expansion.advance;
     if !matches!(group.mode, GroupMode::Weighted | GroupMode::Rotate) || group.members.len() < 2 {
-        return ordered_members(group, advance)
+        return ordered_members(group, expansion)
             .into_iter()
             .map(|member| (member, advance))
             .collect();
@@ -2272,16 +2324,16 @@ fn select_group_members_for_expansion(
                 member.model.trim(),
                 depth + 1,
                 visiting,
-                false,
+                expansion.preview(),
             );
-            classify_member_quota(gateway, &preview)
+            classify_member_quota(gateway, &preview, expansion.purpose)
         })
         .collect();
     let any_available = classes
         .iter()
         .any(|class| matches!(class, MemberQuotaClass::Available { .. }));
     if !any_available {
-        return ordered_members(group, advance)
+        return ordered_members(group, expansion)
             .into_iter()
             .map(|member| (member, advance))
             .collect();
@@ -2314,12 +2366,12 @@ fn select_group_members_for_expansion(
         }
     }
     if deferred.is_empty() || active.is_empty() {
-        return ordered_members(group, advance)
+        return ordered_members(group, expansion)
             .into_iter()
             .map(|member| (member, advance))
             .collect();
     }
-    ordered_member_slice(&group.id, group.mode, &group.pick, &active, advance)
+    ordered_member_slice(&group.id, group.mode, &group.pick, &active, expansion)
         .into_iter()
         .map(|member| (member, advance))
         .chain(deferred.into_iter().map(|member| (member, false)))
@@ -2333,13 +2385,13 @@ fn expand_image_input_model(
     gateway: &GatewaySettings,
     binding: &AgentBinding,
     group: &GatewayGroup,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> Vec<(RelayProfile, String)> {
     let image = group.image_input_model.trim();
     if image.is_empty() {
         return Vec::new();
     }
-    expand_model(gateway, binding, image, 1, &mut vec![group.id.clone()], advance)
+    expand_model(gateway, binding, image, 1, &mut vec![group.id.clone()], expansion)
 }
 
 /// 目录用：模型组的图像输入模型实际会发给哪些（供应商, 上游模型），不推进轮换位置。
@@ -2348,7 +2400,7 @@ pub fn group_image_input_members(
     binding: &AgentBinding,
     group: &GatewayGroup,
 ) -> Vec<(RelayProfile, String)> {
-    expand_image_input_model(gateway, binding, group, false)
+    expand_image_input_model(gateway, binding, group, GroupExpansion::default())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2396,7 +2448,7 @@ fn expand_strict_memory_target(
     binding: &AgentBinding,
     stage: GatewayMemoryStage,
     requested_slug: &str,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> anyhow::Result<(String, Option<GatewayGroup>, Vec<(RelayProfile, String)>)> {
     let stage_label = stage.label();
     let raw_target = stage.configured_target(binding);
@@ -2414,7 +2466,7 @@ fn expand_strict_memory_target(
     let unavailable = || anyhow::anyhow!(
         "记忆{stage_label}模型 {target} 的原目标不可用，没有改发给其他供应商；请在本地服务「Codex → 高级」重新选择记忆{stage_label}模型"
     );
-    expand_strict_target(gateway, binding, target, selection, advance, unavailable)
+    expand_strict_target(gateway, binding, target, selection, expansion, unavailable)
 }
 
 fn expand_strict_target(
@@ -2422,7 +2474,7 @@ fn expand_strict_target(
     binding: &AgentBinding,
     target: &str,
     selection: Option<&MemoryTarget>,
-    advance: bool,
+    expansion: GroupExpansion<'_>,
     unavailable: impl Fn() -> anyhow::Error + Copy,
 ) -> anyhow::Result<(String, Option<GatewayGroup>, Vec<(RelayProfile, String)>)> {
     // 固定选择绝不交给 qualified_provider 或 group_for 推断。其他供应商可能恰好声明了整个限定名。
@@ -2449,7 +2501,7 @@ fn expand_strict_target(
         None => return Err(unavailable()),
     };
     let relays: Vec<_> = if let Some(group) = &group {
-        expand_group(gateway, binding, group, 1, &mut Vec::new(), advance)
+        expand_group(gateway, binding, group, 1, &mut Vec::new(), expansion)
             .into_iter()
             .filter(|(relay, upstream)| {
                 serves(relay, upstream)
@@ -2478,12 +2530,12 @@ pub fn codex_memory_target_members(
     let Some(stage) = GatewayMemoryStage::from_model(slug) else {
         return Vec::new();
     };
-    expand_strict_memory_target(gateway, binding, stage, slug.trim(), false)
+    expand_strict_memory_target(gateway, binding, stage, slug.trim(), GroupExpansion::default())
         .map(|(_, _, relays)| relays)
         .unwrap_or_default()
 }
 
-/// 请求上下文里有没有图片（#3150）。认 Responses（`input_image`）、Chat Completions（`image_url`）、
+/// 请求上下文里有没有图片（#3150）。认 Responses（`input_image` 和电脑截图）、Chat Completions（`image_url`）、
 /// Anthropic（`image`）与 Gemini（`inlineData` / `fileData` 的 `image/*`）几种写法，
 /// 历史消息、工具输出里的图片也算。只看消息字段（`input` / `messages` / `contents`），
 /// 不看工具定义等别处，免得 JSON Schema 里的同名字段误判。
@@ -2502,7 +2554,9 @@ fn value_has_image(value: &serde_json::Value) -> bool {
             if map
                 .get("type")
                 .and_then(Value::as_str)
-                .is_some_and(|kind| matches!(kind, "input_image" | "image_url" | "image"))
+                .is_some_and(|kind| {
+                    matches!(kind, "input_image" | "computer_screenshot" | "image_url" | "image")
+                })
             {
                 return true;
             }
@@ -2519,24 +2573,52 @@ fn value_has_image(value: &serde_json::Value) -> bool {
 }
 
 /// 额度优先：有余量的按剩余比例从多到少，其次是没有额度数据的（保持原顺序），用完的排最后。
-fn sort_by_quota(relays: &mut [(RelayProfile, String)]) {
-    relays.sort_by(|(left, _), (right, _)| {
-        let rank = |relay: &RelayProfile| match crate::gateway::quota::best_remaining(relay) {
-            Some(left) if left > 0.0 => (0, -left),
-            None => (1, 0.0),
-            Some(_) => (2, 0.0),
+fn sort_by_quota(
+    gateway: &GatewaySettings,
+    relays: &mut Vec<(RelayProfile, String)>,
+    purpose: RequestPurpose,
+) {
+    let now = Instant::now();
+    let mut ranked = Vec::with_capacity(relays.len());
+    for (relay, model) in relays.drain(..) {
+        let mut gate = super::quota::DispatchGate::default();
+        let rank = match gate.check_member_for(gateway, &relay, &model, purpose, now) {
+            Ok(keys) => {
+                // 只用本次可以派发的凭据。未知排在正余额之后，已耗尽排在未知之后。
+                let remaining = keys.available.iter()
+                    .filter_map(|key| super::quota::remaining_for_relay(&key.relay))
+                    .reduce(f64::max);
+                Some(match remaining {
+                    Some(left) if left > 0.0 => left,
+                    None => 0.0,
+                    Some(_) => -1.0,
+                })
+            }
+            Err(error) if error.action == super::store::SubscriptionLimitAction::ApiFallback => Some(-1.0),
+            // 不把后面的付费成员排到禁止 API 回退的订阅之前。
+            Err(_) => None,
         };
-        let (left, right) = (rank(left), rank(right));
-        left.0.cmp(&right.0).then(left.1.total_cmp(&right.1))
-    });
+        ranked.push((rank, (relay, model)));
+    }
+    for segment in ranked.split_mut(|(rank, _)| rank.is_none()) {
+        segment.sort_by(|a, b| b.0.unwrap_or_default().total_cmp(&a.0.unwrap_or_default()));
+    }
+    relays.extend(ranked.into_iter().map(|(_, relay)| relay));
+}
+
+#[derive(Default)]
+struct PermittedMember {
+    relay: RelayProfile,
+    model: String,
+    keys: key_pool::KeyOrder,
 }
 
 /// 在原顺序通过 DispatchGate 后，只交换放行的官方订阅。单个订阅沿用组原有的固定和顶替规则。
-fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [(RelayProfile, String)]) -> bool {
+fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [PermittedMember]) -> bool {
     let slots: Vec<_> = permitted
         .iter()
         .enumerate()
-        .filter(|(_, (relay, _))| crate::official_login::member_uses_official_login_transport(relay))
+        .filter(|(_, member)| crate::official_login::member_uses_official_login_transport(&member.relay))
         .map(|(index, _)| index)
         .collect();
     if slots.len() < 2 {
@@ -2546,7 +2628,7 @@ fn sort_subscription_slots(gateway: &GatewaySettings, permitted: &mut [(RelayPro
         .iter()
         .map(|&index| std::mem::take(&mut permitted[index]))
         .collect();
-    subscriptions.sort_by_cached_key(|(relay, _)| best_reset_priority_rank(gateway, relay));
+    subscriptions.sort_by_cached_key(|member| best_reset_priority_rank(gateway, &member.keys));
     for (index, subscription) in slots.into_iter().zip(subscriptions) {
         permitted[index] = subscription;
     }
@@ -2612,8 +2694,8 @@ pub(super) struct RecalledAnswer {
     pub fallback: FallbackKind,
 }
 
-/// (组 id, 会话) → (供应商 id, 模型, 记下的时间, 这条的有效期, 是否临时顶替, 是否因额度耗尽顶替)。
-type StickyTable = HashMap<(String, String), (String, String, Instant, Duration, bool, bool)>;
+/// (Agent, 组 id, 会话) → (供应商 id, 模型, 记下的时间, 这条的有效期, 是否临时顶替, 是否因额度耗尽顶替)。
+type StickyTable = HashMap<(ToolId, String, String), (String, String, Instant, Duration, bool, bool)>;
 
 fn sticky_table() -> &'static Mutex<StickyTable> {
     static TABLE: OnceLock<Mutex<StickyTable>> = OnceLock::new();
@@ -2743,7 +2825,7 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
     let mut table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = (group.clone(), conversation.clone());
+    let key = (plan.agent.clone(), group.clone(), conversation.clone());
     if table.len() >= STICKY_LIMIT && !table.contains_key(&key) {
         trim_sticky(&mut table, now);
     }
@@ -2781,11 +2863,11 @@ pub fn remember_answer(plan: &RoutePlan, candidate: &GatewayCandidate) {
 
 /// 这个成员刚按成功被记成会话固定，结果流半途断了（#3563）：撤掉这条固定，
 /// 下一次请求重新按组的顺序挑成员。已经改记成别的成员时不动。
-pub fn forget_answer(group: &str, conversation: &str, relay_id: &str, upstream_model: &str) {
+pub fn forget_answer(agent: &ToolId, group: &str, conversation: &str, relay_id: &str, upstream_model: &str) {
     let mut table = sticky_table()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let key = (group.to_string(), conversation.to_string());
+    let key = (agent.clone(), group.to_string(), conversation.to_string());
     if table
         .get(&key)
         .is_some_and(|(relay, model, ..)| relay == relay_id && model == upstream_model)
@@ -2823,7 +2905,7 @@ fn recall_answer(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let (relay, model, at, stored_ttl, was_fallback, quota_exhausted) =
-        table.get(&(group.id.clone(), conversation.to_string()))?;
+        table.get(&(agent.clone(), group.id.clone(), conversation.to_string()))?;
     // 临时顶替记的有效期比组的短，按两者中短的算。
     (now.duration_since(*at) < ttl.min(*stored_ttl)).then(|| RecalledAnswer {
         relay: relay.clone(),
@@ -3005,10 +3087,10 @@ fn sticky_ttl(sticky: GroupSticky) -> Option<Duration> {
 }
 
 /// 把会话上次回答的上游挪到最前面；它已经不在候选里（被移出组、关掉）就不动。
-fn prefer_remembered(relays: &mut Vec<(RelayProfile, String)>, remembered: &(String, String)) {
+fn prefer_remembered(relays: &mut Vec<PermittedMember>, remembered: &(String, String)) {
     if let Some(index) = relays
         .iter()
-        .position(|(relay, model)| relay.id == remembered.0 && *model == remembered.1)
+        .position(|member| member.relay.id == remembered.0 && member.model == remembered.1)
     {
         let item = relays.remove(index);
         relays.insert(0, item);
@@ -3017,8 +3099,8 @@ fn prefer_remembered(relays: &mut Vec<(RelayProfile, String)>, remembered: &(Str
 
 /// 按模型组模式排出成员的尝试顺序。轮换 / 权重的进度存在内存里，各组独立；
 /// `advance` 为 false 时只看当前进度、不往前推（count_tokens 这类预览用）。
-fn ordered_members(group: &GatewayGroup, advance: bool) -> Vec<GroupMember> {
-    ordered_member_slice(&group.id, group.mode, &group.pick, &group.members, advance)
+fn ordered_members(group: &GatewayGroup, expansion: GroupExpansion<'_>) -> Vec<GroupMember> {
+    ordered_member_slice(&group.id, group.mode, &group.pick, &group.members, expansion)
 }
 
 fn ordered_member_slice(
@@ -3026,7 +3108,7 @@ fn ordered_member_slice(
     mode: GroupMode,
     pick: &str,
     members: &[GroupMember],
-    advance: bool,
+    expansion: GroupExpansion<'_>,
 ) -> Vec<GroupMember> {
     if mode == GroupMode::Manual {
         // 手动：只用选中的那个成员（没选或选的已不在组里时用第一个），答不了也不换。
@@ -3042,13 +3124,13 @@ fn ordered_member_slice(
     }
     let start = match mode {
         GroupMode::InOrder | GroupMode::Usage | GroupMode::Fast | GroupMode::Manual => 0,
-        GroupMode::Rotate => (group_counter(group_id, advance) % members.len() as u64) as usize,
+        GroupMode::Rotate => (group_counter(group_id, expansion) % members.len() as u64) as usize,
         GroupMode::Weighted => {
             let total: u64 = members
                 .iter()
                 .map(|member| u64::from(member.weight.max(1)))
                 .sum();
-            let mut slot = group_counter(group_id, advance) % total.max(1);
+            let mut slot = group_counter(group_id, expansion) % total.max(1);
             let mut index = 0;
             for (position, member) in members.iter().enumerate() {
                 let weight = u64::from(member.weight.max(1));
@@ -3066,17 +3148,20 @@ fn ordered_member_slice(
     ordered
 }
 
-/// 组的轮换进度：返回当前值，`advance` 时再加一。
-fn group_counter(group_id: &str, advance: bool) -> u64 {
-    static COUNTERS: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
+/// 组的轮换进度按 Agent 和用途隔离。目录展开没有请求上下文，始终从保存顺序开始。
+fn group_counter(group_id: &str, expansion: GroupExpansion<'_>) -> u64 {
+    let Some(agent) = expansion.agent else { return 0 };
+    type Counters = HashMap<(ToolId, String, RequestPurpose), u64>;
+    static COUNTERS: OnceLock<Mutex<Counters>> = OnceLock::new();
+    let key = (agent.clone(), group_id.to_string(), expansion.purpose);
     let mut guard = COUNTERS
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if !advance {
-        return guard.get(group_id).copied().unwrap_or_default();
+    if !expansion.advance {
+        return guard.get(&key).copied().unwrap_or_default();
     }
-    let counter = guard.entry(group_id.to_string()).or_default();
+    let counter = guard.entry(key).or_default();
     let value = *counter;
     *counter = counter.wrapping_add(1);
     value
@@ -3097,13 +3182,13 @@ pub(crate) fn preview_binding_model_targets(
         Ok(selected) => selected,
         Err(_) => return Vec::new(),
     };
-    if let Some((relay, upstream)) = selected {
-        return vec![(relay.clone(), upstream)];
+    if let Some(target) = selected {
+        return vec![target];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
     }
-    expand_model(gateway, binding, &model, 0, &mut Vec::new(), false)
+    expand_model(gateway, binding, &model, 0, &mut Vec::new(), GroupExpansion::default())
 }
 
 /// 预览某个绑定和目标模型实际会命中的所有候选供应商（不推进轮换 / 权重进度）。
@@ -3123,19 +3208,19 @@ pub(crate) fn preview_binding_model_relays(
         Err(_) => return Vec::new(),
     };
     if let Some((relay, _)) = selected {
-        return vec![relay.clone()];
+        return vec![relay];
     }
     if is_disabled_group_model(gateway, &model) {
         return Vec::new();
     }
-    let mut relays = expand_model(gateway, binding, &model, 0, &mut Vec::new(), false)
+    let mut relays = expand_model(gateway, binding, &model, 0, &mut Vec::new(), GroupExpansion::default())
         .into_iter()
         .map(|(relay, _)| relay)
         .collect::<Vec<_>>();
     if let Some(group) = group_for(gateway, &model)
         && !group.image_input_model.trim().is_empty()
     {
-        for (relay, _) in expand_image_input_model(gateway, binding, &group, false) {
+        for (relay, _) in expand_image_input_model(gateway, binding, &group, GroupExpansion::default()) {
             if !relays.iter().any(|existing| existing.id == relay.id) {
                 relays.push(relay);
             }
@@ -3230,12 +3315,20 @@ fn resolve_plan_with(
     } else {
         RequestPurpose::General
     };
+    let expansion = GroupExpansion {
+        agent: Some(agent),
+        purpose,
+        conversation: conversation.as_deref().filter(|_| {
+            purpose == RequestPurpose::General && !is_claude_review(agent, requested_model)
+        }),
+        advance,
+    };
     let memory_stage = GatewayMemoryStage::from_model(requested_model);
-    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, mut relays) =
+    let (model, mapped_to_default, group, group_id, image_group, mut sticky_ttl, relays) =
         if is_claude_review(agent, requested_model) {
             let (name, _) = crate::model_suffix::parse_model_suffix(binding.claude_auto_mode_model.trim());
             let (target, group, relays) = expand_strict_target(
-                gateway, binding, name.trim(), binding.claude_auto_mode_target.as_ref(), advance,
+                gateway, binding, name.trim(), binding.claude_auto_mode_target.as_ref(), expansion,
                 || anyhow::anyhow!("Claude 自动模式判定模型未配置或已不可用，没有改发给主模型。请在 Claude 高级设置中重新选择。"),
             )?;
             let group_id = group.as_ref().map(|group| group.id.clone());
@@ -3249,7 +3342,7 @@ fn resolve_plan_with(
                 binding,
                 stage,
                 requested_model.trim(),
-                advance,
+                expansion,
             )?;
             let group_id = group.as_ref().map(|group| group.id.clone());
             let sticky_ttl = group.as_ref().and_then(|group| sticky_ttl(group.sticky));
@@ -3279,9 +3372,9 @@ fn resolve_plan_with(
                 .filter(|_| image_group.is_none())
                 .and_then(|group| sticky_ttl(group.sticky));
             let mut relays = match (selected, image_group.as_ref()) {
-                (Some((relay, upstream)), _) => vec![(relay.clone(), upstream)],
+                (Some(target), _) => vec![target],
                 (None, Some(group)) => {
-                    let relays = expand_image_input_model(gateway, binding, group, advance);
+                    let relays = expand_image_input_model(gateway, binding, group, expansion);
                     if relays.is_empty() {
                         // 不退回组里其它成员：它们多半不收图，转过去只会报错或把图片丢掉。
                         bail!(
@@ -3292,7 +3385,7 @@ fn resolve_plan_with(
                     }
                     relays
                 }
-                (None, None) => expand_model(gateway, binding, &model, 0, &mut Vec::new(), advance),
+                (None, None) => expand_model(gateway, binding, &model, 0, &mut Vec::new(), expansion),
             };
             if relays.is_empty()
                 && group_id.is_none()
@@ -3317,14 +3410,14 @@ fn resolve_plan_with(
             if relays.is_empty() && group_id.is_none() {
                 // 原样转发的未知模型：交给默认模型所在的供应商。
                 relays = match selected_provider(gateway, binding, &default_model)? {
-                    Some((relay, upstream)) => vec![(relay.clone(), upstream)],
+                    Some(target) => vec![target],
                     None => expand_model(
                         gateway,
                         binding,
                         &default_model,
                         0,
                         &mut Vec::new(),
-                        advance,
+                        expansion,
                     ),
                 }
                 .into_iter()
@@ -3402,30 +3495,18 @@ fn resolve_plan_with(
     };
     let mut recalled_fallback = false;
     let mut recalled_pair: Option<(String, String)> = None;
-    if !check_reset_order
-        && let Some(answer) = remembered(sticky_ttl)
-        && !should_yield_quota_fallback(&answer)
-    {
-        recalled_fallback = answer.fallback.is_fallback();
-        let pair = (answer.relay, answer.model);
-        prefer_remembered(&mut relays, &pair);
-        recalled_pair = Some(pair);
-    }
+    // 先按本轮组成员原顺序划定允许范围，任何会话固定都只能在范围内调整先后。
     let mut gate = crate::gateway::quota::DispatchGate::default();
     let mut permitted = Vec::new();
-    let mut blocked = None;
+    let dispatch_order = relays.iter()
+        .map(|(relay, model)| (relay.id.clone(), model.clone()))
+        .collect();
+    let mut blocked: Option<super::quota::SubscriptionBlocked> = None;
     let mut skipped_log: Vec<serde_json::Value> = Vec::new();
     for (relay, model) in relays {
-        // 一家登录了多个账号时逐个账号查：任一账号放行，这家就留下，到发请求时再按账号逐个把关。
-        let mut verdict = Ok(());
-        for view in relay.credential_views() {
-            verdict = gate.check_for(gateway, &view, purpose);
-            if verdict.is_ok() {
-                break;
-            }
-        }
-        match verdict {
-            Ok(()) => permitted.push((relay, model)),
+        match gate.check_member_for(gateway, &relay, &model, purpose, now) {
+            Ok(keys) if !keys.is_empty() => permitted.push(PermittedMember { relay, model, keys }),
+            Ok(_) => continue,
             Err(error) => {
                 if advance && skipped_log.len() < 16 {
                     let retry_after_secs = crate::gateway::quota::quota_for_relay(&relay)
@@ -3445,31 +3526,35 @@ fn resolve_plan_with(
                     &error.action,
                     &crate::gateway::store::SubscriptionLimitAction::Stop
                 );
-                blocked = Some(error);
+                // 跳过禁止回退的 API 只是筛选候选，不能用它的 403 覆盖订阅达限或用量未知。
+                if blocked.as_ref().is_none_or(|old| {
+                    error.status != 403
+                        && super::quota::action_rank(&error.action)
+                            <= super::quota::action_rank(&old.action)
+                }) {
+                    blocked = Some(error);
+                }
                 if stop {
                     break;
                 }
             }
         }
     }
-    if permitted.is_empty() {
-        if let Some(error) = blocked {
-            return Err(error.into());
-        }
+    if permitted.is_empty() && let Some(error) = blocked.take() {
+        return Err(error.into());
     }
     let reset_priority = check_reset_order && sort_subscription_slots(gateway, &mut permitted);
     if reset_priority && sticky_ttl != Some(LONG_SESSION_STICKY_TTL) {
         sticky_ttl = Some(SESSION_STICKY_TTL);
     }
-    if check_reset_order
-        && let Some(answer) = remembered(sticky_ttl)
+    if let Some(answer) = remembered(sticky_ttl)
         && !should_yield_quota_fallback(&answer)
-        && !permitted.iter().any(|(relay, model)| {
+        && !permitted.iter().any(|member| {
             reset_priority
-                && relay.id == answer.relay
-                && *model == answer.model
-                && crate::official_login::member_uses_official_login_transport(relay)
-                && best_reset_priority_rank(gateway, relay) == ResetRank::Limited
+                && member.relay.id == answer.relay
+                && member.model == answer.model
+                && crate::official_login::member_uses_official_login_transport(&member.relay)
+                && best_reset_priority_rank(gateway, &member.keys) == ResetRank::Limited
         })
     {
         recalled_fallback = answer.fallback.is_fallback();
@@ -3498,8 +3583,8 @@ fn resolve_plan_with(
                 "agent": agent.as_str(),
                 "requestedModel": requested_model.trim(),
                 "model": model,
-                "provider": permitted.first().map(|(relay, _)| relay.name.as_str()).unwrap_or_default(),
-                "providerId": permitted.first().map(|(relay, _)| relay.id.as_str()).unwrap_or_default(),
+                "provider": permitted.first().map(|member| member.relay.name.as_str()).unwrap_or_default(),
+                "providerId": permitted.first().map(|member| member.relay.id.as_str()).unwrap_or_default(),
                 "hint": "请求的模型不在共享供应商里（或所在供应商已关闭），已按「未知模型」策略改发到默认模型；可在本地服务的 Agent 接入设置里改成原样转发",
             }),
         );
@@ -3514,7 +3599,7 @@ fn resolve_plan_with(
     let cooldown_off = crate::extension_gateway::builtin_replaced("builtin:key-cooldown");
     let breaker_off = crate::extension_gateway::builtin_replaced("builtin:key-breaker");
     let rate_limit_off = crate::extension_gateway::builtin_replaced("builtin:local-rate-limit");
-    for (relay, upstream_model) in permitted {
+    for PermittedMember { relay, model: upstream_model, keys: mut order } in permitted {
         let provider = gateway.provider(&relay.id);
         let window = provider.and_then(|provider| provider.window_for(&upstream_model));
         let max_output_tokens =
@@ -3524,17 +3609,14 @@ fn resolve_plan_with(
             .filter(|_| !rate_limit_off)
             .map(GatewayProvider::key_limits)
             .unwrap_or_default();
-        // 带上上游模型：只因别的模型被限流而冷却的 Key 照常可用（#3229）。
         let no_credentials = crate::gateway::store::ProviderCredentials::default();
-        let order = key_pool::order_credentials_for(
+        key_pool::sort_available(
+            &mut order.available,
             &relay,
-            &upstream_model,
             provider.map_or(&no_credentials, |provider| &provider.credentials),
             gateway.key_policy.mode,
             conversation.as_deref().filter(|_| purpose == RequestPurpose::General),
-            now,
             advance,
-            purpose,
         );
         if let Some(soonest) = order.soonest {
             cooling = Some(cooling.map_or(soonest, |current| current.min(soonest)));
@@ -3598,13 +3680,17 @@ fn resolve_plan_with(
         );
     }
     let mut waiting_candidates = Vec::new();
+    let mut breaker_probe_at = None;
     if candidates.is_empty() {
         // 熔断是为了把请求引到别家（#2802）：一个可用候选都没有时它拦下的就是全部请求，
         // 把偶发的 5xx / 断连放大成整整一分钟的本地 429，比直连还糟。这时熔断中的供应商照常放行
         // （相当于半开探测），成功一次就关闭熔断；失败时客户端拿到的是上游的真实错误。
         for (candidate, remaining, reason) in waiting {
             match reason {
-                key_pool::WaitReason::Breaker => candidates.push(candidate),
+                key_pool::WaitReason::Breaker => {
+                    breaker_probe_at = Some(now);
+                    candidates.push(candidate);
+                }
                 key_pool::WaitReason::Cooling => waiting_candidates.push(WaitingCandidate {
                     candidate,
                     remaining,
@@ -3622,6 +3708,9 @@ fn resolve_plan_with(
             waiting_candidates.clear();
             cooling = None;
         }
+    }
+    if candidates.is_empty() && waiting_candidates.is_empty() && binding.native_model_default(&model).is_some() {
+        bail!("原生模型 {model} 固定的供应商或账号当前没有可用凭据，请检查账号状态和模型分配");
     }
     let displaced_remembered = hold_on_switch
         .then_some(recalled_pair)
@@ -3647,6 +3736,14 @@ fn resolve_plan_with(
         recalled_fallback,
         displaced_remembered,
         purpose,
+        dispatch_order,
+        quota_block: blocked.filter(|error| error.action != super::store::SubscriptionLimitAction::ApiFallback),
+        dispatch_policy: key_pool::DispatchPolicy {
+            cooldown_off,
+            breaker_off,
+            breaker_probe_at,
+            use_registered_limits: !rate_limit_off,
+        },
         candidates,
         cooling,
         waiting: waiting_candidates,
@@ -4221,13 +4318,15 @@ mod tests {
     /// （池里有家把 codex-auto-review 列进模型表就发给它，否则改写成主模型）。
     #[test]
     fn auto_review_requests_follow_binding_review_model() {
+        // 登录刷新测试会在进程内注册名为 chatgpt 的官方账号，本例用独立的 API 供应商。
+        const REVIEW_PROVIDER: &str = "review-route-chatgpt";
         let mut gateway = gateway("deepseek-v4-pro");
         gateway
             .providers
-            .insert(0, provider("chatgpt", "gpt-5.5\ncodex-auto-review"));
+            .insert(0, provider(REVIEW_PROVIDER, "gpt-5.5\ncodex-auto-review"));
         assert_eq!(
             routed(&gateway, "codex-auto-review"),
-            vec![pair("chatgpt", "codex-auto-review")]
+            vec![pair(REVIEW_PROVIDER, "codex-auto-review")]
         );
         gateway.providers.remove(0);
         assert_eq!(
@@ -4240,7 +4339,7 @@ mod tests {
 
         gateway
             .providers
-            .insert(0, provider("chatgpt", "gpt-5.5\ncodex-auto-review"));
+            .insert(0, provider(REVIEW_PROVIDER, "gpt-5.5\ncodex-auto-review"));
         gateway.bindings.get_mut("claude").unwrap().auto_review_model =
             " kimi/kimi-k3 ".to_string();
         assert_eq!(
@@ -4254,7 +4353,7 @@ mod tests {
             vec![pair("ds", "deepseek-v4-flash"), pair("kimi", "kimi-k3")]
         );
         // 只影响审批请求，其它模型照旧。
-        assert_eq!(routed(&gateway, "gpt-5.5"), vec![pair("chatgpt", "gpt-5.5")]);
+        assert_eq!(routed(&gateway, "gpt-5.5"), vec![pair(REVIEW_PROVIDER, "gpt-5.5")]);
     }
 
     fn user_turn(text: &str) -> serde_json::Value {
@@ -4435,6 +4534,9 @@ mod tests {
             json!({ "input": [{ "type": "function_call_output", "call_id": "c", "output": [
                 { "type": "input_image", "image_url": "data:image/png;base64,AAAA" }
             ]}]}),
+            json!({ "input": [{ "type": "computer_call_output", "call_id": "c", "output": {
+                "type": "computer_screenshot", "file_id": "file-screen"
+            }}]}),
             // Chat Completions。
             json!({ "messages": [{ "role": "user", "content": [
                 { "type": "image_url", "image_url": { "url": "https://x.test/a.png" } }
@@ -5055,7 +5157,7 @@ mod tests {
         let plan = |conversation: &str| {
             resolve_plan(&gateway, &ToolId::Claude, "group/prio", Some(conversation)).unwrap()
         };
-        let key = ("prio".to_string(), "prio-conv".to_string());
+        let key = (ToolId::Claude, "prio".to_string(), "prio-conv".to_string());
 
         let first = plan("prio-conv");
         assert_eq!(
@@ -5224,7 +5326,7 @@ mod tests {
         let plan = |gateway: &GatewaySettings| {
             resolve_plan(gateway, &ToolId::Claude, "group/usage-pin", Some("usage-conv")).unwrap()
         };
-        let key = ("usage-pin".to_string(), "usage-conv".to_string());
+        let key = (ToolId::Claude, "usage-pin".to_string(), "usage-conv".to_string());
         let entry = || sticky_table().lock().unwrap().get(&key).cloned().unwrap();
 
         record("us-a", quota(20.0));
@@ -5283,7 +5385,7 @@ mod tests {
         remember_answer(&first, &first.candidates[1].clone());
         let table = sticky_table().lock().unwrap();
         let entry = table
-            .get(&("spin-session".to_string(), "spin-conv".to_string()))
+            .get(&(ToolId::Claude, "spin-session".to_string(), "spin-conv".to_string()))
             .unwrap();
         assert_eq!(entry.3, SESSION_STICKY_TTL);
         assert!(!entry.4);
@@ -5311,7 +5413,7 @@ mod tests {
         remember_answer(&plan, &answered);
         let table = sticky_table().lock().unwrap();
         assert!(
-            !table.contains_key(&("never-sticky".to_string(), "off-conv".to_string())),
+            !table.contains_key(&(ToolId::Claude, "never-sticky".to_string(), "off-conv".to_string())),
             "不固定的组不记会话"
         );
         drop(table);
@@ -5321,7 +5423,7 @@ mod tests {
         let start = Instant::now();
         for index in 0..STICKY_LIMIT {
             table.insert(
-                ("g".to_string(), format!("c{index}")),
+                (ToolId::Claude, "g".to_string(), format!("c{index}")),
                 (
                     "r".to_string(),
                     "m".to_string(),
@@ -5334,12 +5436,12 @@ mod tests {
         }
         trim_sticky(&mut table, start + Duration::from_secs(1));
         assert!(table.len() < STICKY_TRIM_TO, "{}", table.len());
-        assert!(table.contains_key(&("g".to_string(), format!("c{}", STICKY_LIMIT - 1))));
-        assert!(!table.contains_key(&("g".to_string(), "c0".to_string())));
+        assert!(table.contains_key(&(ToolId::Claude, "g".to_string(), format!("c{}", STICKY_LIMIT - 1))));
+        assert!(!table.contains_key(&(ToolId::Claude, "g".to_string(), "c0".to_string())));
         // 短有效期的条目过期后直接清掉。
         let mut table = StickyTable::new();
         table.insert(
-            ("g".to_string(), "short".to_string()),
+            (ToolId::Claude, "g".to_string(), "short".to_string()),
             (
                 "r".to_string(),
                 "m".to_string(),
@@ -5755,7 +5857,9 @@ mod tests {
             routed(&gateway, "DS/private-model"),
             vec![pair("ds", "private-model")]
         );
-        gateway.providers.push(provider("router", "ds/private-model"));
+        gateway
+            .providers
+            .push(provider("catalog-router", "ds/private-model"));
         let relays = binding_pool_relays(&gateway, &binding);
         assert_eq!(
             codex_model_owner(&relays, "ds/private-model"),
@@ -5763,7 +5867,7 @@ mod tests {
         );
         assert_eq!(
             routed(&gateway, "ds/private-model"),
-            vec![pair("router", "ds/private-model")]
+            vec![pair("catalog-router", "ds/private-model")]
         );
     }
 
@@ -6197,6 +6301,7 @@ mod tests {
         assert_eq!(review.key.purpose, RequestPurpose::AutoReview);
         assert_eq!(review.upstream_model, "shared-review");
         pipeline::record_candidate_failure(&review, &quota_error, true);
+        assert!(!quota::DispatchGate::default().after_exhaustion(&settings, &review.relay));
         assert_ne!(quota::quota_for_relay(&review.relay).unwrap().official_allowed, Some(false));
         assert!(plan(&settings, "codex-auto-review").unwrap().cooling.is_some());
         let normal = plan(&settings, "shared-review").unwrap().candidates.remove(0);
@@ -6216,6 +6321,413 @@ mod tests {
         assert!(plan(&settings, "codex-auto-review").is_err(), "显式停用仍生效");
         key_pool::reset(id);
         quota::forget(id);
+    }
+
+    #[test]
+    fn group_rotation_and_session_pins_are_scoped_to_the_agent() {
+        for mode in [GroupMode::Rotate, GroupMode::Weighted] {
+            let id = format!("agent-split-{mode:?}");
+            let target = format!("group/{id}");
+            let mut gw = reset_gateway(&target, vec![provider("split-a", "m"), provider("split-b", "m")]);
+            gw.bindings.insert("claude".into(), gw.bindings["codex"].clone());
+            gw.groups = vec![group(&id, mode, vec![member("split-a/m"), member("split-b/m")])];
+            gw.groups[0].sticky = GroupSticky::Off;
+            gw.groups_mut_for(Some("codex"));
+            gw.groups_mut_for(Some("claude"));
+            for first in ["split-a", "split-b", "split-a", "split-b"] {
+                for agent in [ToolId::Codex, ToolId::Claude] {
+                    let plan = resolve_plan(&gw, &agent, &target, None).unwrap();
+                    assert_eq!(reset_ids(&plan)[0], first, "{agent:?} {mode:?}");
+                }
+            }
+            for sticky in [GroupSticky::Cache, GroupSticky::Session] {
+                for agent in ["codex", "claude"] {
+                    let group = &mut gw.groups_mut_for(Some(agent))[0];
+                    group.mode = GroupMode::InOrder;
+                    group.sticky = sticky;
+                    if agent == "claude" {
+                        group.members = vec![member("split-b/m"), member("split-a/m")];
+                    }
+                }
+                let session = format!("shared-{sticky:?}");
+                let codex = resolve_plan(&gw, &ToolId::Codex, &target, Some(&session)).unwrap();
+                remember_answer(&codex, &codex.candidates[0]);
+                let claude = resolve_plan(&gw, &ToolId::Claude, &target, Some(&session)).unwrap();
+                assert_eq!(reset_ids(&claude)[0], "split-b");
+                remember_answer(&claude, &claude.candidates[0]);
+                let codex = resolve_plan(&gw, &ToolId::Codex, &target, Some(&session)).unwrap();
+                assert_eq!(reset_ids(&codex)[0], "split-a");
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_followups_do_not_consume_new_conversation_slots() {
+        for mode in [GroupMode::Rotate, GroupMode::Weighted] {
+            for sticky in [GroupSticky::Cache, GroupSticky::Session] {
+                let id = format!("new-session-{mode:?}-{sticky:?}");
+                let target = format!("group/{id}");
+                let mut gw = reset_gateway(&target, vec![provider("turn-a", "m"), provider("turn-b", "m")]);
+                gw.groups = vec![group(&id, mode, vec![member("turn-a/m"), member("turn-b/m")])];
+                gw.groups[0].sticky = sticky;
+                for (session, first) in ["turn-a", "turn-b", "turn-a", "turn-b"].iter().enumerate() {
+                    let session = format!("session-{session}");
+                    for _ in 0..2 {
+                        let plan = resolve_plan(&gw, &ToolId::Codex, &target, Some(&session)).unwrap();
+                        assert_eq!(&reset_ids(&plan)[0], first, "{mode:?} {sticky:?} {session}");
+                        remember_answer(&plan, &plan.candidates[0]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_rotation_uses_review_capacity_when_general_usage_is_exhausted() {
+        use crate::gateway::{quota, store::{SubscriptionPolicy, SubscriptionLimitAction}};
+
+        for mode in [GroupMode::Rotate, GroupMode::Weighted] {
+            let id = format!("review-purpose-{mode:?}");
+            let mut first = reset_subscription("review-purpose-a", "judge", 100_000);
+            first.subscription_policy = Some(SubscriptionPolicy {
+                on_limit: SubscriptionLimitAction::ApiFallback,
+                ..Default::default()
+            });
+            let now = unix_now_ms();
+            quota::record_for_relay(&first.relay, complete_quota_reading(now, 100.0, false, now + 100_000));
+            let other = reset_subscription("review-purpose-b", "judge", 100_000);
+            let mut gw = reset_gateway("judge", vec![first, other]);
+            let binding = gw.bindings.get_mut("codex").unwrap();
+            binding.subscription_reset_priority = false;
+            binding.auto_review_model = format!("group/{id}");
+            gw.groups = vec![group(&id, mode, vec![
+                member("review-purpose-a/judge"), member("review-purpose-b/judge"),
+            ])];
+            gw.groups[0].sticky = GroupSticky::Off;
+            for first in ["review-purpose-a", "review-purpose-b", "review-purpose-a", "review-purpose-b"] {
+                let plan = resolve_plan(&gw, &ToolId::Codex, "codex-auto-review", None).unwrap();
+                assert_eq!(reset_ids(&plan)[0], first, "{mode:?}");
+                assert_eq!(plan.candidates.len(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn sticky_api_cannot_cross_new_limits_in_auto_or_custom_groups() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        for custom in [false, true] {
+            let model = if custom { "sticky-custom-cap" } else { "sticky-auto-cap" };
+            let target = if custom { "group/sticky-custom-cap" } else { model };
+            let mut gw = reset_gateway(target, vec![
+                reset_subscription("sticky-capped", model, 100_000),
+                provider("sticky-paid", model),
+            ]);
+            gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+            if custom {
+                gw.groups = vec![group(model, GroupMode::InOrder, vec![
+                    member(&format!("sticky-capped/{model}")),
+                    member(&format!("sticky-paid/{model}")),
+                ])];
+            }
+            let conversation = Some(model);
+            let first = resolve_plan(&gw, &ToolId::Codex, target, conversation).unwrap();
+            remember_answer(&first, &first.candidates[1]);
+            let sticky = resolve_plan(&gw, &ToolId::Codex, target, conversation).unwrap();
+            assert_eq!(reset_ids(&sticky)[0], "sticky-paid");
+            for (on_limit, status) in [
+                (SubscriptionLimitAction::Stop, 429),
+                (SubscriptionLimitAction::NextPermitted, 429),
+                (SubscriptionLimitAction::ApiFallback, 200),
+            ] {
+                gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
+                    default_used_percent_limit: Some(0), on_limit, ..Default::default()
+                });
+                for session in [conversation, None] {
+                    let planned = resolve_plan(&gw, &ToolId::Codex, target, session);
+                    if status == 200 {
+                        assert_eq!(reset_ids(&planned.unwrap()), ["sticky-paid"]);
+                    } else {
+                        assert_eq!(planned.unwrap_err().downcast_ref::<SubscriptionBlocked>().unwrap().status, status);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quota_priority_only_counts_credentials_available_for_this_model() {
+        use crate::gateway::{quota, store::{CredentialRotation, CredentialSettings}};
+        let model = "quota-rank-m";
+        let mut first = reset_subscription("rank-first", model, 100_000);
+        first.credentials.rotation = Some(CredentialRotation::Usage);
+        first.relay.accounts.push(crate::settings::RelayAccount {
+            id: "second".into(),
+            name: "Second".into(),
+            auth_contents: reset_subscription("rank-second", model, 100_000).relay.auth_contents,
+        });
+        let second = first.relay.account_view("second").unwrap();
+        let other = reset_subscription("rank-other", model, 100_000);
+        let now = unix_now_ms();
+        for (relay, used) in [(&first.relay, 90.0), (&second, 5.0), (&other.relay, 30.0)] {
+            quota::record_for_relay(relay, complete_quota_reading(now, used, true, now + 100_000));
+        }
+        let mut gw = reset_gateway("group/quota-rank", vec![first, other]);
+        gw.bindings.get_mut("codex").unwrap().subscription_reset_priority = false;
+        gw.groups = vec![group("quota-rank", GroupMode::Usage, vec![
+            member("rank-first/quota-rank-m"), member("rank-other/quota-rank-m"),
+        ])];
+        for settings in [
+            CredentialSettings { disabled: true, ..Default::default() },
+            CredentialSettings { models: vec!["other".into()], ..Default::default() },
+            CredentialSettings { used_percent_limit: Some(4), ..Default::default() },
+        ] {
+            gw.providers[0].credentials.settings.insert("second".into(), settings);
+            let plan = resolve_plan(&gw, &ToolId::Codex, "group/quota-rank", None).unwrap();
+            assert_eq!(reset_ids(&plan), ["rank-other", "rank-first"]);
+        }
+        gw.providers[0].credentials.settings.clear();
+        let plan = resolve_plan(&gw, &ToolId::Codex, "group/quota-rank", None).unwrap();
+        assert_eq!(plan.candidates[0].key.key_id, "second");
+    }
+
+    #[test]
+    fn account_cap_cannot_hide_subscription_stop_or_subscription_only() {
+        use crate::gateway::{quota, store::{SubscriptionLimitAction, SubscriptionPolicy}};
+        let model = "overlapping-caps";
+        let mut sub = reset_subscription("caps-sub", model, 100_000);
+        let extra = reset_subscription("caps-extra", model, 100_000);
+        let now = unix_now_ms();
+        for relay in [&sub.relay, &extra.relay] {
+            quota::record_for_relay(relay, complete_quota_reading(now, 95.0, true, now + 100_000));
+        }
+        for id in ["official", "second"] {
+            sub.credentials.settings.entry(id.into()).or_default().used_percent_limit = Some(80);
+        }
+        let mut gw = reset_gateway("group/overlap", vec![sub, provider("caps-paid", model)]);
+        gw.groups = vec![group("overlap", GroupMode::InOrder, vec![
+            member("caps-sub/overlapping-caps"), member("caps-paid/overlapping-caps"),
+        ])];
+        for multiple in [false, true] {
+            if multiple {
+                gw.providers[0].relay.accounts.push(crate::settings::RelayAccount {
+                    id: "second".into(), name: "Second".into(), auth_contents: extra.relay.auth_contents.clone(),
+                });
+            }
+            for (on_limit, status) in [
+                (SubscriptionLimitAction::Stop, 429),
+                (SubscriptionLimitAction::NextPermitted, 429),
+                (SubscriptionLimitAction::ApiFallback, 200),
+            ] {
+                gw.providers[0].subscription_policy = Some(SubscriptionPolicy {
+                    default_used_percent_limit: Some(90), on_limit, ..Default::default()
+                });
+                let plan = resolve_plan(&gw, &ToolId::Codex, "group/overlap", None);
+                if status == 200 {
+                    assert_eq!(reset_ids(&plan.unwrap()), ["caps-paid"]);
+                } else {
+                    assert_eq!(plan.unwrap_err().downcast_ref::<quota::SubscriptionBlocked>().unwrap().status, status);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn image_route_keeps_subscription_policy_when_account_limit_also_applies() {
+        use crate::gateway::quota::{record_for_relay, used_percent_for_relay};
+        use crate::gateway::server::{ImageRequest, handle_codex_images_from_helper};
+        use crate::gateway::store::{
+            GatewayPathTestScope, GatewayStore, SubscriptionLimitAction, SubscriptionPolicy,
+        };
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let _log = crate::request_log::request_log_test_guard();
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = GatewayPathTestScope::new(dir.path());
+        let paid = MockServer::start().await;
+        Mock::given(path("/v1/images/generations"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"b64_json": "AA=="}]
+            })))
+            .mount(&paid)
+            .await;
+
+        let model = "gpt-image-1";
+        let mut sub = reset_subscription("caps-image-sub", model, 100_000);
+        let mut auth: serde_json::Value = serde_json::from_str(&sub.relay.auth_contents).unwrap();
+        auth["auth_mode"] = serde_json::json!("chatgpt");
+        auth["codex_plus_gateway"] = serde_json::json!(true);
+        sub.relay.auth_contents = auth.to_string();
+        sub.relay.model = model.into();
+        sub.source = "login:chatgpt".into();
+        sub.proxy = paid.uri();
+        sub.credentials.settings.entry(key_pool::OFFICIAL_KEY_ID.into())
+            .or_default().used_percent_limit = Some(95);
+        let now = unix_now_ms();
+        record_for_relay(&sub.relay, complete_quota_reading(now, 95.0, true, now + 100_000));
+        let mut api = provider("caps-image-paid", model);
+        api.proxy = "direct".into();
+        api.relay.base_url = format!("{}/v1", paid.uri());
+        api.relay.upstream_base_url.clone_from(&api.relay.base_url);
+        api.relay.model = model.into();
+        crate::relay_config::normalize_relay_profile_for_storage(&mut api.relay).unwrap();
+        let mut gateway = reset_gateway(model, vec![sub, api]);
+        let store = GatewayStore::default();
+
+        for (on_limit, expected, calls) in [
+            (SubscriptionLimitAction::Stop, 429, 0),
+            (SubscriptionLimitAction::NextPermitted, 403, 0),
+            (SubscriptionLimitAction::ApiFallback, 200, 1),
+        ] {
+            gateway.providers[0].subscription_policy = Some(SubscriptionPolicy {
+                default_used_percent_limit: Some(90), on_limit, ..Default::default()
+            });
+            store.save(&gateway).unwrap();
+            let saved = store.load().unwrap();
+            let subscription = &saved.providers[0];
+            assert_eq!(used_percent_for_relay(&subscription.relay), Some(95.0));
+            assert_eq!(
+                subscription.credentials.settings[key_pool::OFFICIAL_KEY_ID].used_percent_limit,
+                Some(95),
+            );
+            assert_eq!(saved.providers[1].relay.upstream_base_url, format!("{}/v1", paid.uri()));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+            let (mut server, _) = listener.accept().await.unwrap();
+            let dispatch = handle_codex_images_from_helper(
+                &mut server,
+                ImageRequest {
+                    edits: false,
+                    body: br#"{"model":"gpt-image-1","prompt":"fixture"}"#,
+                    content_type: "application/json",
+                    user_agent: None,
+                },
+                "POST",
+                "/v1/images/generations",
+                None,
+            );
+            tokio::time::timeout(Duration::from_secs(8), dispatch).await.unwrap().unwrap();
+            drop(server);
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")), "{on_limit:?}");
+            assert_eq!(paid.received_requests().await.unwrap().len(), calls);
+        }
+    }
+
+    #[test]
+    fn quota_preflight_excludes_disabled_and_wrong_model_accounts_even_with_cooling() {
+        use crate::gateway::quota::{self, SubscriptionBlocked};
+        use crate::gateway::store::{CredentialSettings, SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "eligible-quota-model";
+        let mut sub = reset_subscription("eligible-quota", model, 100_000);
+        let exhausted = reset_subscription("eligible-exhausted", model, 100_000);
+        sub.relay.accounts.push(crate::settings::RelayAccount {
+            id: "second".into(), name: "Second".into(), auth_contents: exhausted.relay.auth_contents,
+        });
+        let second = sub.relay.account_view("second").unwrap();
+        quota::record_official_limit_reached(&second, Some(Duration::from_secs(60)));
+        let key = key_pool::expand_keys(&second).remove(0).key;
+        key_pool::record_failure(&key, model, &key_pool::FailureClass::QuotaExhausted {
+            reset_after: Some(Duration::from_secs(60)),
+        }, Instant::now());
+        let mut gw = gateway("group/eligible-quota");
+        gw.providers = vec![sub, provider("eligible-paid", model)];
+        gw.groups = vec![group("eligible-quota", GroupMode::InOrder, vec![
+            member("eligible-quota/eligible-quota-model"), member("eligible-paid/eligible-quota-model"),
+        ])];
+        for settings in [
+            CredentialSettings { disabled: true, ..Default::default() },
+            CredentialSettings { models: vec!["other".into()], ..Default::default() },
+        ] {
+            gw.providers[0].credentials.settings.insert("official".into(), settings);
+            for on_limit in [SubscriptionLimitAction::Stop, SubscriptionLimitAction::NextPermitted] {
+                gw.providers[0].subscription_policy = Some(SubscriptionPolicy { on_limit, ..Default::default() });
+                for mode in [GroupMode::InOrder, GroupMode::Rotate, GroupMode::Weighted] {
+                    gw.groups[0].mode = mode;
+                    let err = preview_plan(&gw, &ToolId::Claude, "group/eligible-quota", None).unwrap_err();
+                    assert_eq!(err.downcast_ref::<SubscriptionBlocked>().unwrap().status, 429);
+                }
+            }
+        }
+        gw.providers[0].credentials.settings.clear();
+        let restored = preview_plan(&gw, &ToolId::Claude, "group/eligible-quota", None).unwrap();
+        assert_eq!(restored.candidates[0].key.key_id, "official");
+        key_pool::reset("eligible-quota");
+    }
+
+    #[test]
+    fn subscription_limits_exclude_accounts_before_rotation_and_weighting() {
+        use crate::gateway::{quota, store::{CredentialRotation, SubscriptionPolicy}};
+
+        for (rotation, expected) in [
+            (CredentialRotation::Rotate, vec!["second", "third", "second", "third"]),
+            (CredentialRotation::Weighted, vec!["second", "third", "third", "second", "third", "third"]),
+        ] {
+            let id = format!("quota-before-{rotation:?}");
+            let model = "quota-before-rotation";
+            let mut provider = reset_subscription(&id, model, 100_000);
+            provider.subscription_policy = Some(SubscriptionPolicy::default());
+            provider.credentials.rotation = Some(rotation);
+            provider.credentials.settings.entry("third".into()).or_default().weight = Some(2);
+            for slot in ["second", "third"] {
+                let account = reset_subscription(&format!("{id}-{slot}"), model, 100_000);
+                provider.relay.accounts.push(crate::settings::RelayAccount {
+                    id: slot.into(), name: slot.into(), auth_contents: account.relay.auth_contents,
+                });
+            }
+            // 仅有额度缓存，尚未给主账号记 Key 冷却，也不能把它的轮换份额给紧邻的账号。
+            quota::record_official_limit_reached(&provider.relay, Some(Duration::from_secs(60)));
+            let gateway = reset_gateway(model, vec![provider]);
+            for slot in expected {
+                let plan = resolve_plan(&gateway, &ToolId::Codex, model, None).unwrap();
+                assert_eq!(plan.candidates.len(), 2);
+                assert_eq!(plan.candidates[0].key.key_id, slot);
+            }
+            key_pool::reset(&id);
+            quota::forget(&id);
+        }
+    }
+
+    #[test]
+    fn auto_group_preserves_quota_error_after_trying_the_next_subscription() {
+        use crate::gateway::quota::SubscriptionBlocked;
+        use crate::gateway::store::{SubscriptionLimitAction, SubscriptionPolicy};
+
+        let model = "auto-quota-switch";
+        let mut gw = reset_gateway(
+            model,
+            vec![
+                reset_subscription("quota-first", model, 100_000),
+                reset_subscription("quota-second", model, 200_000),
+                provider("quota-paid-api", model),
+            ],
+        );
+        gw.bindings
+            .get_mut("codex")
+            .unwrap()
+            .subscription_reset_priority = false;
+        let plan =
+            |gw: &GatewaySettings| resolve_plan(gw, &ToolId::Codex, model, Some("quota-switch"));
+        let initial = plan(&gw).unwrap();
+        remember_answer(&initial, &initial.candidates[0]);
+        let limit = SubscriptionPolicy {
+            default_used_percent_limit: Some(0),
+            on_limit: SubscriptionLimitAction::NextPermitted,
+            ..Default::default()
+        };
+        gw.providers[0].subscription_policy = Some(limit.clone());
+        assert_eq!(reset_ids(&plan(&gw).unwrap()), ["quota-second"]);
+        gw.providers[1].subscription_policy = Some(limit);
+        let error = plan(&gw).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SubscriptionBlocked>().unwrap().status,
+            429
+        );
     }
 
     #[test]
@@ -6305,7 +6817,7 @@ mod tests {
         assert_eq!(first.sticky_ttl, Some(CACHE_STICKY_TTL));
         assert_eq!(first.preferred, Some(pair("reset-api-a", model)));
         remember_answer(&first, &first.candidates[1]);
-        let key = (first.group_id.clone().unwrap(), conv.to_string());
+        let key = (ToolId::Codex, first.group_id.clone().unwrap(), conv.to_string());
         let held = sticky_table().lock().unwrap()[&key].clone();
         assert_eq!(held.3, FALLBACK_STICKY_TTL);
         assert!(held.4);
@@ -6477,6 +6989,7 @@ mod tests {
         assert_eq!(session_after_reorder.candidates[0].relay.id, "order-a");
         remember_answer(&session_after_reorder, &session_after_reorder.candidates[0]);
         let session_key = (
+            ToolId::Claude,
             session_after_reorder.group_id.clone().unwrap(),
             "auto-order-regression-session".to_string(),
         );
@@ -7074,7 +7587,7 @@ mod tests {
             resolve_plan(&gw_a, &ToolId::Claude, "group/q3914-grp-a", Some(conv_a)).unwrap();
         assert_eq!(fallback_plan.candidates[0].relay.id, "q3914-relay-a");
         remember_answer(&fallback_plan, &fallback_plan.candidates[0]);
-        let key_a = ("q3914-grp-a".to_string(), conv_a.to_string());
+        let key_a = (ToolId::Claude, "q3914-grp-a".to_string(), conv_a.to_string());
         let held_a = sticky_table().lock().unwrap().get(&key_a).cloned().unwrap();
         assert_eq!(
             held_a.3, FALLBACK_STICKY_TTL,

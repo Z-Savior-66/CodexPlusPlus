@@ -6,7 +6,7 @@ import vm from "node:vm";
 import ts from "typescript";
 import * as model from "./gateway-model.ts";
 import * as jsxRuntime from "react/jsx-runtime";
-import { mergeRotatedAuthContents, rebaseSettingsEdits } from "./settings-rebase.ts";
+import { rebaseSettingsReceipt } from "./settings-rebase.ts";
 import { readAppComponentSource } from "./app-source.test-helper.ts";
 
 const read = (file: string) => readFileSync(new URL(file, import.meta.url), "utf8");
@@ -205,7 +205,7 @@ test("Codex 模板保存冲突时保留草稿，不重试，成功后才提示�
     run: async (task: () => unknown) => {
       try { return await task(); } catch (error) { notices.push(String(error)); return null; }
     },
-    normalizeSettings: (value: unknown) => value, mergeRotatedAuthContents, rebaseSettingsEdits,
+    normalizeSettings: (value: unknown) => value, rebaseSettingsReceipt,
     setSettings() {},
     setSettingsForm: (update: (value: typeof settings) => typeof settings) => { form = update(form); },
     showNotice: (_title: string, message: string, status: string) => notices.push(`${status}: ${message}`),
@@ -224,6 +224,7 @@ test("Codex 模板保存冲突时保留草稿，不重试，成功后才提示�
       return { status: "ok", settings: persisted };
     },
   });
+  context.call = context.invoke;
   const page = relayEditor.statements.filter(ts.isFunctionDeclaration).find(node => node.name?.text === "RelayCommonConfigScreen")!;
   const expression = ts.factory.createFunctionExpression(undefined, undefined, page.name, page.typeParameters, page.parameters, page.type, page.body!);
   const screen = vm.runInContext(compile(`(${ts.createPrinter().printNode(ts.EmitHint.Expression, expression, relayEditor)})`), context);
@@ -300,9 +301,13 @@ test("通用配置页有未保存的修改时，返回列表和侧栏切页都�
   answer = false;
   const routes: string[] = [];
   const closed: boolean[] = [];
-  const relayCommonDirty = { current: true };
-  const setRoute = vm.runInNewContext(compile(`(${appInitializer("setRoute")})`), {
-    ...translate, appConfirm, relayCommonDirty,
+  const dirtyPage: { current: string | null } = { current: "relayCommon" };
+  const setRoute = vm.runInNewContext(compile(`
+    const confirmDiscard = ${appInitializer("confirmDiscard")};
+    (${appInitializer("setRoute")});
+  `), {
+    ...translate, appConfirm, dirtyPage, navigationSequence: { current: 0 },
+    setInitialUsageRange: () => {},
     useCallback: (fn: unknown) => fn,
     setRelayCommonOpen: (open: boolean) => closed.push(open), setRouteState: (route: string) => routes.push(route),
   });
@@ -315,8 +320,19 @@ test("通用配置页有未保存的修改时，返回列表和侧栏切页都�
   await settle();
   assert.deepEqual(routes, ["home"]);
   assert.deepEqual(closed, [false]);
-  assert.equal(relayCommonDirty.current, false);
+  assert.equal(dirtyPage.current, null);
   setRoute("settings");
   assert.equal(confirms.length, 2);
   assert.deepEqual(routes, ["home", "settings"]);
+  dirtyPage.current = "prompts";
+  answer = false;
+  setRoute("prompts");
+  setRoute("home");
+  await settle();
+  assert.equal(confirms.length, 3);
+  assert.equal(dirtyPage.current, "prompts");
+  assert.deepEqual(routes, ["home", "settings"]);
+  dirtyPage.current = "savingPrompt";
+  assert.equal(await setRoute("home"), false);
+  assert.equal(confirms.length, 3);
 });

@@ -68,7 +68,9 @@
       // 「关」处理（builtin_takeover），顶替它的拓展用 preload（页面最早期脚本）、launch（启动前后）、网关中间件写等价功能。
       { id: "model-whitelist-unlock", name: "模型白名单解锁" },
       { id: "native-fast-unlock", name: "原生 Fast 强制解锁" },
-      { id: "native-predictions", name: "原生输入预测" },
+      { id: "native-predictions", name: "原生输入预测", apply(ctx) {
+        window.__codexPlusNativePredictionsRspack?.install(ctx, { resolveRuntime: codexRspackRuntime });
+      } },
       { id: "reported-usage-compaction", name: "按上报用量判断压缩（实验）" },
       { id: "reasoning-collapse", name: "第三方模型回答完自动折叠过程" },
       { id: "disable-work-view", name: "纯 API 模式禁用 Work 视图" },
@@ -192,6 +194,7 @@
       id: "quota-auto-continue",
       label: "额度恢复后自动继续",
       surfaces: ["sidebar"],
+      localOnly: true,
       order: 15,
       render: renderQuotaAutoContinueRowAction,
     });
@@ -319,7 +322,9 @@
       onActivate: async ({ archived, resolve, row }) => {
         const ref = archived ? await resolve() : sessionRefFromRow(row);
         if (!ref?.session_id) {
-          showToast("导出失败：未找到归档会话 ID", null);
+          showToast(archived
+            ? codexPlusL("无法唯一确定归档会话，请打开目标会话后再导出。", "Open the chat to export it. The archived chat could not be uniquely identified.")
+            : "导出失败：未找到归档会话 ID", null);
           return;
         }
         await exportMarkdown(ref);

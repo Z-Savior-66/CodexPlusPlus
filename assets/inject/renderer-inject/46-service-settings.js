@@ -40,7 +40,7 @@
     sessionManagerMessage: "",
   };
 
-  // 语音服务预设：只改端点、模型与 provider（默认端点与管理器 dictation-settings.ts 的默认值一致）。
+  // 语音服务预设：服务地址变化时由后端在同一次保存中解除旧密钥和环境变量的绑定。
   const codexPlusDictationPresets = {
     sensevoice: { provider: "sensevoice", baseUrl: "local://sensevoice", model: "SenseVoiceSmall (INT8)" },
     groq: { provider: "api", baseUrl: "https://api.groq.com/openai/v1", model: "whisper-large-v3-turbo" },
@@ -562,7 +562,20 @@
     return "";
   }
 
-  /** 重建一节；焦点在节内的输入框上时，重建后放回同一个字段。 */
+  const codexPlusDeferredServiceSections = new WeakSet();
+  const codexPlusQueuedServiceSections = new Set();
+
+  function queueCodexPlusServiceRefresh(section) {
+    if (!section || codexPlusQueuedServiceSections.has(section)) return;
+    // change / focusout 期间 activeElement 可能短暂指向 body。等焦点移到下一个字段再决定是否重建。
+    codexPlusQueuedServiceSections.add(section);
+    setTimeout(() => {
+      codexPlusQueuedServiceSections.delete(section);
+      refreshCodexPlusServiceSection(section);
+    }, 0);
+  }
+
+  /** 等当前输入框提交后再重建，保留选区、输入法组合和密码框原生 change 行为。 */
   function refreshCodexPlusServiceSection(section) {
     closeCodexPlusServiceMenu();
     const render = section === "dictation" ? renderCodexPlusDictationServiceSection
@@ -571,6 +584,16 @@
           : renderCodexPlusStepwiseServiceSection;
     document.querySelectorAll(`[data-codex-plus-service-section="${section}"]`).forEach((node) => {
       const active = document.activeElement && node.contains(document.activeElement) ? document.activeElement : null;
+      if (active?.matches?.(".codex-plus-service-input")) {
+        if (!codexPlusDeferredServiceSections.has(node)) {
+          codexPlusDeferredServiceSections.add(node);
+          active.addEventListener("focusout", () => {
+            codexPlusDeferredServiceSections.delete(node);
+            if (node.isConnected) queueCodexPlusServiceRefresh(section);
+          }, { once: true });
+        }
+        return;
+      }
       const focusAttr = active ? [...active.attributes].find((attr) => attr.name.startsWith("data-codex-plus-")) : null;
       node.insertAdjacentHTML("afterend", render());
       const next = node.nextElementSibling;
@@ -659,38 +682,53 @@
   }
 
   /**
-   * 写一组设置到后端：本地先合并（页面立即按新值显示），后端只收到 patch。
-   * 写失败时提示原因，并重新读一次后端设置，页面回到真实值。
+   * 服务每次更新一个后端字段，密钥只进入请求，本地只更新是否已配置。
    */
-  async function writeCodexPlusServiceSettings(localPatch, remotePatch, section) {
-    const seq = ++codexPlusBackendSettingsSeq;
-    codexPlusBackendSettings = { ...codexPlusBackendSettings, ...localPatch };
-    if (section) refreshCodexPlusServiceSection(section);
-    let result;
-    try {
-      result = await postJson("/settings/set", remotePatch);
-    } catch (error) {
-      result = { status: "failed", message: error?.message || String(error) };
+  async function writeCodexPlusServiceSettings(localPatch, remotePatch, section, credentialInput) {
+    const [key] = Object.keys(localPatch);
+    if (credentialInput) {
+      // 绑定用户填写凭据时看到的地址，不能使用心跳刷新后的另一窗口配置。
+      const form = credentialInput.closest("[data-codex-plus-service-section]");
+      const voice = key === "dictation";
+      const selector = voice ? '[data-codex-plus-dictation-field="baseUrl"]'
+        : '[data-codex-plus-stepwise-field="codexAppStepwiseBaseUrl"]';
+      const address = form?.querySelector?.(selector)?.value;
+      if (typeof address !== "string") {
+        queueCodexPlusServiceRefresh(voice ? "dictation" : "stepwise");
+        showToast(voice ? "语音服务地址已变更，请确认后重新填写密钥或环境变量" : "下一步建议服务地址已变更，请确认后重新填写密钥或环境变量", { type: "error" });
+        return false;
+      }
+      if (voice) {
+        remotePatch = { dictation: { ...remotePatch.dictation, expectedBaseUrl: address } };
+      } else {
+        remotePatch = { ...remotePatch, codexAppStepwiseExpectedBaseUrl: address };
+        // 听写的嵌套设置已有串行写队列，建议服务的地址与密钥是两个独立字段。
+        const pending = codexPlusBackendWrites.get("codexAppStepwiseBaseUrl")?.tail;
+        if (pending) await pending;
+      }
     }
-    if (!result || result.status === "failed") {
-      showToast(`保存失败：${result?.message || "未连接"}`, { type: "error" });
-      await loadBackendSettings();
-    } else if (seq === codexPlusBackendSettingsSeq) {
-      codexPlusBackendSettings = { ...codexPlusBackendSettings, ...result };
+    const saving = writeCodexPlusBackendSetting(key, localPatch[key], remotePatch);
+    queueCodexPlusServiceRefresh(section);
+    const saved = await saving;
+    if (!saved) {
+      queueCodexPlusServiceRefresh(section || (key === "dictation" ? "dictation" : "stepwise"));
+      return false;
     }
-    for (const key of Object.keys(remotePatch)) {
-      if (typeof emitCodexPlusSettingsChanged === "function") emitCodexPlusSettingsChanged(key, codexPlusBackendSettings[key], true);
+    if (typeof emitCodexPlusSettingsChanged === "function") {
+      const [remoteKey] = Object.keys(remotePatch);
+      emitCodexPlusSettingsChanged(remoteKey, saved[remoteKey], true);
     }
-    if (section) refreshCodexPlusServiceSection(section);
+    queueCodexPlusServiceRefresh(section);
+    return true;
   }
 
-  function setCodexPlusDictationFields(patch, rerender) {
-    const dictation = { ...codexPlusDictationSettings(), ...patch };
+  function setCodexPlusDictationFields(patch, rerender, credentialInput) {
+    const dictation = { ...patch };
     if (typeof patch.apiKey === "string") {
       delete dictation.apiKey;
       dictation.apiKeyConfigured = patch.apiKey.trim() !== "";
     }
-    return writeCodexPlusServiceSettings({ dictation }, { dictation: patch }, rerender ? "dictation" : "");
+    return writeCodexPlusServiceSettings({ dictation }, { dictation: patch }, rerender ? "dictation" : "", credentialInput);
   }
 
   function clampCodexPlusServiceNumber(value, range, fallback) {
@@ -774,7 +812,8 @@
         void setCodexPlusDictationFields({ timeoutSeconds: value }, false);
       } else {
         // 地址、环境变量改了会影响「配置不完整」提示，重建一下这节。
-        void setCodexPlusDictationFields({ [key]: dictationField.value.trim() }, key === "baseUrl" || key === "model" || key === "apiKeyEnv");
+        void setCodexPlusDictationFields({ [key]: dictationField.value.trim() },
+          key === "baseUrl" || key === "model" || key === "apiKeyEnv", key === "apiKeyEnv" ? dictationField : null);
       }
       return true;
     }
@@ -789,8 +828,8 @@
       // 留空表示不改。
       if (!value) return true;
       secret.value = "";
-      if (secret.hasAttribute("data-codex-plus-dictation-secret")) void setCodexPlusDictationFields({ apiKey: value }, true);
-      else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: true }, { codexAppStepwiseApiKey: value }, "stepwise");
+      if (secret.hasAttribute("data-codex-plus-dictation-secret")) void setCodexPlusDictationFields({ apiKey: value }, true, secret);
+      else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: true }, { codexAppStepwiseApiKey: value }, "stepwise", secret);
       return true;
     }
     const stepwiseField = target?.closest?.("[data-codex-plus-stepwise-field]");
@@ -802,7 +841,8 @@
         value = clampCodexPlusServiceNumber(value, range, Number(codexPlusBackendSettings[key]) || range.min);
         stepwiseField.value = String(value);
       }
-      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value }, "");
+      void writeCodexPlusServiceSettings({ [key]: value }, { [key]: value },
+        key === "codexAppStepwiseBaseUrl" ? "stepwise" : "", key === "codexAppStepwiseApiKeyEnv" ? stepwiseField : null);
       return true;
     }
     const stepwiseSelect = target?.closest?.("[data-codex-plus-stepwise-select]");
@@ -865,8 +905,8 @@
         options: [{ value: "clear", label: "清除" }],
       })).then((answer) => {
         if (answer?.value !== "clear") return;
-        if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true);
-        else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise");
+        if (dictation) void setCodexPlusDictationFields({ apiKey: "" }, true, clear);
+        else void writeCodexPlusServiceSettings({ codexAppStepwiseApiKeyConfigured: false }, { codexAppStepwiseApiKey: "" }, "stepwise", clear);
       });
       return true;
     }

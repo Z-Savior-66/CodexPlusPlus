@@ -17,6 +17,7 @@ pub(super) struct WeixinReplyChannel<'a> {
     pub peer: &'a str,
     pub context_token: &'a str,
     pub permit: Option<OutboundPermit>,
+    pub on_started: Option<&'a mut (dyn FnMut(&str) -> anyhow::Result<()> + Send + Sync)>,
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -43,6 +44,19 @@ impl std::error::Error for RpcFailure {}
 #[derive(Debug, thiserror::Error)]
 #[error("原会话正由其他应用占用，原会话映射已保留，未启动新回合")]
 pub(super) struct ActiveWriter;
+
+/// app-server 已明确拒绝或终止这一轮。传输中断、超时仍须按原轮次核对。
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct TurnFailed(String);
+
+impl TurnFailed {
+    pub(super) fn completed(turn: &Value) -> Self {
+        let reason = deep_string(turn.get("error"), &["message", "error"])
+            .unwrap_or_else(|| "这轮请求已中断或失败".to_owned());
+        Self(reason)
+    }
+}
 
 pub struct SessionControlChannel<'a> {
     pub options_store: &'a super::controls::SessionOptionsStore,
@@ -133,7 +147,9 @@ fn resolve_startup_executable(configured: &str) -> String {
             let settings = crate::settings::SettingsStore::default().load().ok();
             let app_dir = crate::app_paths::resolve_codex_app_dir_with_saved(
                 None,
-                settings.as_ref().map(|settings| settings.codex_app_path.as_str()),
+                settings
+                    .as_ref()
+                    .map(|settings| settings.codex_app_path.as_str()),
             );
             return macos_startup_executable(app_dir.as_deref());
         }
@@ -274,10 +290,7 @@ impl CodexAppServer {
         // CMD/Windows Terminal 窗口，它派生的 MCP 子进程（memory 等）也会各起一个
         // conhost。仓库其它 spawn 路径都已设该标志，仅此处遗漏（issue #2048）。
         #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
-        }
+        command.creation_flags(crate::windows_integration::CREATE_NO_WINDOW);
         let mut child = command.spawn().map_err(|error| {
             let hint = spawn_failure_hint(&executable, error.kind());
             anyhow::anyhow!("无法启动 Codex app-server（{executable}）{hint}（{error}）")
@@ -342,6 +355,14 @@ impl CodexAppServer {
         self.config = config.clone();
     }
 
+    pub(super) async fn model_catalog(&self) -> Value {
+        #[cfg(test)]
+        if let Some(catalog) = &self.test_catalog {
+            return catalog.clone();
+        }
+        crate::model_catalog::read_codex_model_catalog().await
+    }
+
     pub async fn api_request(&mut self, method: &str, params: Value) -> anyhow::Result<Value> {
         self.request(method, params, Duration::from_secs(3)).await
     }
@@ -351,6 +372,7 @@ impl CodexAppServer {
             .await
     }
 
+    #[cfg(test)]
     pub(super) async fn prepare_thread_with_attachments(
         &mut self,
         thread_id: Option<&str>,
@@ -480,7 +502,7 @@ impl CodexAppServer {
         thread_id: &str,
         prompt: &str,
         image_paths: &[PathBuf],
-        reply_channel: Option<WeixinReplyChannel<'_>>,
+        mut reply_channel: Option<WeixinReplyChannel<'_>>,
         session_channel: Option<SessionControlChannel<'_>>,
     ) -> anyhow::Result<AppServerTurnResult> {
         let mut calls = AttachmentCalls::new(
@@ -532,13 +554,20 @@ impl CodexAppServer {
             } else {
                 self.read_message(remaining).await?
             };
-            if response_id(&message) == Some(id) {
+            if response_id(&message) == Some(id) && !is_server_request(&message) {
                 if let Some(error) = rpc_error(&message) {
-                    bail!("Codex turn/start 失败：{error}");
+                    return Err(TurnFailed(format!("Codex turn/start 失败：{error}")).into());
                 }
                 let result = message.get("result").cloned().unwrap_or(Value::Null);
                 calls.turn = extract_turn_id(&result);
                 turn_id = calls.turn.clone().unwrap_or_default();
+                if !turn_id.is_empty()
+                    && let Some(on_started) = reply_channel
+                        .as_mut()
+                        .and_then(|channel| channel.on_started.as_mut())
+                {
+                    on_started(&turn_id)?;
+                }
                 if calls.turn.is_none() {
                     let _ = crate::diagnostic_log::append_diagnostic_log(
                         "weixin.turn_start.missing_turn_id",
@@ -615,7 +644,7 @@ impl CodexAppServer {
                         message["params"]["turn"]["status"].as_str(),
                         Some("failed" | "interrupted")
                     ) {
-                        bail!("Codex 处理失败：{}", message["params"]["turn"]["error"]);
+                        return Err(TurnFailed::completed(&message["params"]["turn"]).into());
                     }
                     turn_completed = true;
                 }
@@ -623,7 +652,7 @@ impl CodexAppServer {
                 Some("error") => {
                     let error = deep_string(message.get("params"), &["message", "error"])
                         .unwrap_or_else(|| "Codex app-server 返回未知错误".to_string());
-                    bail!("{error}");
+                    return Err(TurnFailed(error).into());
                 }
                 _ => {}
             }
@@ -827,13 +856,7 @@ impl CodexAppServer {
             if args.keys().any(|key| !["action","model","reasoningEffort"].contains(&key.as_str())) {
                 bail!("不支持的设置参数");
             }
-            #[cfg(test)]
-            let catalog = match &self.test_catalog {
-                Some(catalog) => catalog.clone(),
-                None => crate::model_catalog::read_codex_model_catalog().await,
-            };
-            #[cfg(not(test))]
-            let catalog = crate::model_catalog::read_codex_model_catalog().await;
+            let catalog = self.model_catalog().await;
             let mut next = channel.options_store.load()?;
             match args.get("action").and_then(Value::as_str) {
                 Some("set") => {
@@ -1168,6 +1191,10 @@ fn value_as_u64(value: &Value) -> Option<u64> {
 
 fn extract_completed_agent_text(message: &Value) -> Option<String> {
     let item = message.get("params")?.get("item")?;
+    agent_text(item)
+}
+
+pub(super) fn agent_text(item: &Value) -> Option<String> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
     if !matches!(
         item_type,
@@ -1455,20 +1482,109 @@ mod tests {
             let message: Value = serde_json::from_str(&line.unwrap()).unwrap();
             let id = message["id"].clone();
             let params = &message["params"];
+            if mode.starts_with("cwd-") {
+                let root = std::env::var_os("CODEX_PLUS_SESSION_FIXTURE_ROOT").unwrap();
+                let fallback = crate::paths::default_app_state_dir().join("weixin-text-workspace");
+                let selected = match mode.as_str() {
+                    "cwd-fallback" => fallback.clone(),
+                    "cwd-relocated" => Path::new(&root).join("destination"),
+                    _ => Path::new(&root).join("selected"),
+                };
+                match message["method"].as_str() {
+                    Some("project/read") if mode == "cwd-new" => {
+                        assert_eq!(params["projectId"], "project-1");
+                        emit(
+                            json!({"id":id,"result":{"project":{"id":"project-1","roots":[{"path":selected}]}}}),
+                        );
+                        continue;
+                    }
+                    Some("thread/read") => {
+                        assert_eq!(params, &json!({"threadId":"original","includeTurns":false}));
+                        let thread = if mode == "cwd-mismatch" {
+                            "other"
+                        } else {
+                            "original"
+                        };
+                        let cwd = if mode == "cwd-restored" {
+                            fallback
+                        } else {
+                            selected
+                        };
+                        emit(json!({"id":id,"result":{"thread":{"id":thread,"cwd":cwd}}}));
+                        continue;
+                    }
+                    Some(
+                        "config/read"
+                        | "permissionProfile/list"
+                        | "thread/start"
+                        | "thread/resume"
+                        | "turn/start",
+                    ) => {
+                        assert_eq!(params["cwd"], json!(selected));
+                        if message["method"] == "config/read" {
+                            emit(json!({"id":id,"result":{"config":{}}}));
+                            continue;
+                        }
+                        if message["method"] == "thread/start"
+                            || message["method"] == "thread/resume"
+                        {
+                            assert_eq!(
+                                message["method"] == "thread/start",
+                                matches!(
+                                    mode.as_str(),
+                                    "cwd-new" | "cwd-fallback" | "cwd-restored"
+                                )
+                            );
+                            assert_eq!(params["runtimeWorkspaceRoots"], json!([selected]));
+                            if matches!(mode.as_str(), "cwd-fallback" | "cwd-restored") {
+                                assert!(params.get("projectId").is_none());
+                                let tools = params["dynamicTools"].as_array().unwrap();
+                                assert_eq!(
+                                    tools
+                                        .iter()
+                                        .any(|tool| tool["name"] == "weixin_send_attachment"),
+                                    mode == "cwd-restored"
+                                );
+                                emit(
+                                    json!({"id":id,"result":{"thread":{"id":"original"},"sandbox":{"type":"readOnly"}}}),
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    Some("thread/metadata/update") if mode == "cwd-new" => {
+                        emit(json!({"id":id,"result":{}}));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             match message["method"].as_str() {
                 Some("initialize") => emit(json!({"id":id,"result":{}})),
                 Some("initialized") => {}
                 Some("permissionProfile/list") => {
                     if let Some(case) = mode.strip_prefix("optional-permissions-") {
                         let error = match case {
-                            "unknown-variant" => "Invalid request: unknown variant `permissionProfile/list`, expected one of `initialize`, `thread/start`, `thread/resume`, `turn/start`",
-                            "unknown-method" => "Invalid request: unknown method `permissionProfile/list`",
-                            "unknown-method-unprefixed" => "unknown method \"permissionProfile/list\"",
+                            "unknown-variant" => {
+                                "Invalid request: unknown variant `permissionProfile/list`, expected one of `initialize`, `thread/start`, `thread/resume`, `turn/start`"
+                            }
+                            "unknown-method" => {
+                                "Invalid request: unknown method `permissionProfile/list`"
+                            }
+                            "unknown-method-unprefixed" => {
+                                "unknown method \"permissionProfile/list\""
+                            }
                             "invalid-request" => "Invalid request: missing field `cwd`",
-                            "invalid-variant" => "Invalid request: unknown variant `invalid`, expected `read-only` or `workspace-write`",
+                            "invalid-variant" => {
+                                "Invalid request: unknown variant `invalid`, expected `read-only` or `workspace-write`"
+                            }
                             "invalid-method" => "Invalid request: unknown method `another/method`",
-                            "invalid-nested-message" => "Invalid request: invalid cwd: unknown method `permissionProfile/list`",
-                            "invalid-active-writer" => "thread original already has an active writer",
+                            "invalid-nested-message" => {
+                                "Invalid request: invalid cwd: unknown method `permissionProfile/list`"
+                            }
+                            "invalid-active-writer" => {
+                                "thread original already has an active writer"
+                            }
                             _ => panic!("Unexpected permission fixture: {case}"),
                         };
                         emit(json!({"id":id,"error":{"code":-32600,"message":error}}));
@@ -1537,6 +1653,10 @@ mod tests {
                 }
                 Some("turn/start") => {
                     assert_ne!(mode, "release-busy", "占用中的原线程不能开始回合");
+                    if mode == "cwd-turn-rejected" {
+                        emit(json!({"id":id,"error":{"code":-32602,"message":"fixture rejected"}}));
+                        continue;
+                    }
                     if mode == "release-images" {
                         assert_eq!(params["input"][1]["type"], "localImage");
                         assert!(
@@ -1570,6 +1690,9 @@ mod tests {
                         );
                     }
                     emit(json!({"id":id,"result":{"turn":{"id":turn}}}));
+                    if mode == "cwd-turn-disconnected" {
+                        return;
+                    }
                     if mode.starts_with("release-") {
                         let root = std::env::var_os("CODEX_PLUS_SESSION_FIXTURE_ROOT").unwrap();
                         std::fs::write(Path::new(&root).join("active"), "active").unwrap();
@@ -1685,6 +1808,7 @@ mod tests {
             );
             assert_eq!(result.is_err(), mode == "release-failed");
             if let Err(error) = result {
+                assert!(error.is::<TurnFailed>());
                 assert!(error.to_string().contains("fixture failure"), "{error}");
             }
             assert!(!server.is_running());
@@ -1797,7 +1921,11 @@ mod tests {
             }
             let api = MockServer::start().await;
             let cdn = MockServer::start().await;
-            let count = if enabled && !mode.starts_with("missing-turn") { 1 } else { 0 };
+            let count = if enabled && !mode.starts_with("missing-turn") {
+                1
+            } else {
+                0
+            };
             Mock::given(method("POST"))
                 .and(path("/ilink/bot/getuploadurl"))
                 .respond_with(
@@ -1900,6 +2028,7 @@ mod tests {
                     peer: "peer",
                     context_token: "private context token",
                     permit: policy.permit("peer").ok(),
+                    on_started: None,
                 });
                 if with_controls {
                     server
@@ -1966,7 +2095,10 @@ mod tests {
     async fn optional_permissions_invalid_requests_are_not_downgraded() {
         let root = tempfile::tempdir().unwrap();
         for (mode, expected) in [
-            ("optional-permissions-invalid-request", "missing field `cwd`"),
+            (
+                "optional-permissions-invalid-request",
+                "missing field `cwd`",
+            ),
             (
                 "optional-permissions-invalid-variant",
                 "unknown variant `invalid`",
@@ -1992,6 +2124,249 @@ mod tests {
             assert!(failure.message.contains(expected), "{mode}: {error}");
             server.close().await;
             assert!(server.child.try_wait().unwrap().unwrap().success());
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_turns_bind_the_project_directory_and_recover_legacy_threads() {
+        use super::super::{
+            WeixinConnectConfig,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::ConnectSessionStore,
+            weixin::{WeixinClient, WeixinMessage},
+        };
+        use std::sync::atomic::AtomicBool;
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::path};
+
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        let destination = root.path().join("destination");
+        std::fs::create_dir(&destination).unwrap();
+        let file = root.path().join("state.json");
+        let store = ConnectSessionStore::new(file.clone());
+        let api = MockServer::start().await;
+        Mock::given(path("/ilink/bot/sendmessage"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"ret":0})))
+            .mount(&api)
+            .await;
+        let client = WeixinClient::new(&api.uri(), "fixture", "").unwrap();
+        let mut message: WeixinMessage = serde_json::from_value(json!({
+            "from_user_id":"peer", "context_token":"fixture"
+        }))
+        .unwrap();
+        let policy = OutboundPolicy::new(false, "peer", "");
+        let mut connection = WeixinConnectConfig {
+            account_id: format!("cwd-{}", root.path().file_name().unwrap().to_string_lossy()),
+            allow_from: "peer".into(),
+            project_id: "project-1".into(),
+            ..Default::default()
+        };
+        for mode in [
+            "cwd-new",
+            "cwd-resume",
+            "cwd-relocated",
+            "cwd-mismatch",
+            "cwd-legacy",
+            "cwd-missing",
+        ] {
+            message.seq += 1;
+            if mode == "cwd-mismatch" {
+                // 已发布的旧记录没有工作目录。读到别的线程时保留原映射，下一次仍可重试。
+                std::fs::write(&file, br#"{"threadIds":{"peer":"original"}}"#).unwrap();
+            } else if mode == "cwd-missing" {
+                std::fs::rename(&selected, root.path().join("moved")).unwrap();
+            }
+            let mut state = store.load().unwrap();
+            let original = state.clone();
+            let mut server = fixture_server(root.path(), mode);
+            server.initialize().await.unwrap();
+            let config = server.config.clone();
+            let mut server = Some(server);
+            let result = process_weixin_message(
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await;
+            server.as_mut().unwrap().close().await;
+            if matches!(mode, "cwd-mismatch" | "cwd-missing") {
+                let reason = result.unwrap_err().to_string();
+                assert!(reason.contains("/reset"), "{mode}: {reason}");
+                assert_eq!(store.load().unwrap(), original);
+                assert_eq!(state, original);
+                continue;
+            }
+            result.unwrap();
+            let saved = store.load().unwrap();
+            assert_eq!(saved.thread_ids["peer"], "original");
+            let expected = if mode == "cwd-relocated" {
+                &destination
+            } else {
+                &selected
+            };
+            assert_eq!(&saved.thread_work_dirs["original"], expected);
+            assert!(saved.pending_direct.contains_key(&message.dedup_key()));
+            super::super::direct_delivery::deliver(
+                &client,
+                &mut state,
+                &store,
+                &message.dedup_key(),
+                &AtomicBool::new(false),
+                &policy,
+                &mut connection,
+            )
+            .await
+            .unwrap();
+            // 后续连接默认项目与显式工作目录都变了，已有线程仍应使用原目录。
+            connection.project_id = "other".into();
+            connection.work_dir = root.path().display().to_string();
+        }
+        assert_eq!(api.received_requests().await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn direct_turn_persists_the_receipt_or_explicit_failure_before_delivery() {
+        use super::super::{
+            WeixinConnectConfig,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::{ConnectSessionStore, DirectProgress},
+            weixin::{WeixinClient, WeixinMessage},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        std::fs::create_dir(&selected).unwrap();
+        let client = WeixinClient::new("http://127.0.0.1:1", "fixture", "").unwrap();
+        let policy = OutboundPolicy::new(false, "peer", "");
+        let connection = WeixinConnectConfig {
+            account_id: format!(
+                "receipt-{}",
+                root.path().file_name().unwrap().to_string_lossy()
+            ),
+            allow_from: "peer".into(),
+            ..Default::default()
+        };
+        for mode in ["cwd-turn-rejected", "cwd-turn-disconnected"] {
+            let message: WeixinMessage = serde_json::from_value(json!({
+                "from_user_id":"peer", "context_token":"fixture", "client_id":mode,
+            }))
+            .unwrap();
+            let store = ConnectSessionStore::new(root.path().join(mode));
+            let mut state = store.load().unwrap();
+            state.bind_thread("peer", "original", &selected);
+            let mut server = fixture_server(root.path(), mode);
+            server.initialize().await.unwrap();
+            let config = server.config.clone();
+            let mut server = Some(server);
+            let error = process_weixin_message(
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await
+            .unwrap_err();
+            server.as_mut().unwrap().close().await;
+            let saved = store.load().unwrap();
+            let key = message.dedup_key();
+            assert!(!saved.is_processed(&key));
+            let progress = &saved.pending_direct[&key].progress;
+            if mode == "cwd-turn-rejected" {
+                assert!(error.is::<TurnFailed>());
+                assert!(
+                    matches!(progress, DirectProgress::Reply { remaining, .. } if remaining.contains("fixture rejected"))
+                );
+            } else {
+                assert!(
+                    matches!(progress, DirectProgress::Dispatched { thread_id, turn_id: Some(id), .. }
+                    if thread_id == "original" && id == "t1")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn temporary_direct_thread_returns_to_restored_workspace_with_attachment_tools() {
+        use super::super::{
+            WeixinConnectConfig, connection_work_dir,
+            outbound::OutboundPolicy,
+            process_weixin_message,
+            session_store::ConnectSessionStore,
+            weixin::{WeixinClient, WeixinMessage},
+        };
+        use std::sync::atomic::AtomicBool;
+
+        let root = tempfile::tempdir().unwrap();
+        let selected = root.path().join("selected");
+        let store = ConnectSessionStore::new(root.path().join("state.json"));
+        let client = WeixinClient::new("http://127.0.0.1:1", "fixture", "").unwrap();
+        let mut connection = WeixinConnectConfig {
+            account_id: format!(
+                "restore-{}",
+                root.path().file_name().unwrap().to_string_lossy()
+            ),
+            allow_from: "peer".into(),
+            work_dir: selected.display().to_string(),
+            ..Default::default()
+        };
+        let policy = OutboundPolicy::new(true, "peer", &connection.work_dir);
+        for mode in ["cwd-fallback", "cwd-restored"] {
+            if mode == "cwd-restored" {
+                std::fs::create_dir(&selected).unwrap();
+                // 默认目录随后被修改，临时会话仍应回到原先指定的目录。
+                connection.work_dir = root.path().display().to_string();
+            }
+            let message: WeixinMessage = serde_json::from_value(json!({
+                "from_user_id":"peer", "context_token":"fixture", "client_id":mode,
+            }))
+            .unwrap();
+            let mut state = store.load().unwrap();
+            let mut server = fixture_server(root.path(), mode);
+            server.initialize().await.unwrap();
+            let mut config = server.config.clone();
+            config.work_dir =
+                connection_work_dir(&connection, &crate::paths::default_app_state_dir()).unwrap();
+            let mut server = Some(server);
+            process_weixin_message(
+                &client,
+                &config,
+                &mut server,
+                &mut state,
+                &message,
+                "hello",
+                &AtomicBool::new(false),
+                &policy,
+                &connection,
+                &store,
+            )
+            .await
+            .unwrap();
+            server.as_mut().unwrap().close().await;
+            let saved = store.load().unwrap();
+            if mode == "cwd-fallback" {
+                assert_eq!(saved.fallback_targets["original"], selected);
+                assert_eq!(saved.thread_work_dirs["original"], config.work_dir);
+            } else {
+                assert!(saved.fallback_targets.is_empty());
+                assert_eq!(saved.thread_work_dirs["original"], selected);
+            }
         }
     }
 
@@ -2037,16 +2412,26 @@ mod tests {
             "new project message",
             &AtomicBool::new(false),
             &policy,
-            &account,
-            "selected",
-            true,
+            &super::super::WeixinConnectConfig {
+                account_id: account,
+                project_id: "selected".into(),
+                work_dir: root.path().display().to_string(),
+                ..Default::default()
+            },
+            &store,
         )
         .await;
         server.as_mut().unwrap().close().await;
 
         let error = result.unwrap_err();
-        assert!(error.to_string().contains("读取所选工作项目失败"), "{error:#}");
-        assert_eq!(error.root_cause().to_string(), "Codex app-server 不支持 project/read");
+        assert!(
+            error.to_string().contains("读取所选工作项目失败"),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.root_cause().to_string(),
+            "Codex app-server 不支持 project/read"
+        );
         assert_eq!(state, original);
         assert_eq!(store.load().unwrap(), original);
         assert!(api.received_requests().await.unwrap().is_empty());

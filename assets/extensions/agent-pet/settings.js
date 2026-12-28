@@ -282,6 +282,7 @@
     let config = cppPetSettingsNormalize(host.config);
     let saved = JSON.stringify(config);
     let disposed = false;
+    let saving = false;
     let saveTimer = 0;
     const state = {
       catalog: null,
@@ -290,6 +291,7 @@
       whaleImage: "",
       previews: {},
       custom: null,
+      customRequest: null,
       customDraft: config.customImageUrl,
       soundStates: {},
       importing: "",
@@ -331,15 +333,30 @@
     };
     const flush = async () => {
       saveTimer = 0;
-      const snapshot = JSON.stringify(config);
-      if (snapshot === saved || cppPetSettingsIssue(config)) return;
-      if (!disposed) setStatus("", "正在保存…");
+      if (saving) return;
+      saving = true;
       try {
-        await host.save({ ...config });
-        saved = snapshot;
-        if (!disposed) setStatus("ok", "已保存");
-      } catch (error) {
-        if (!disposed) setStatus("error", `没有保存：${cppPetSettingsErrorText(error)}`);
+        // 在途时改回原值也算新编辑。面板关闭后仍由同一个写入循环补交最后一份有效草稿。
+        while (!cppPetSettingsIssue(config)) {
+          const snapshot = JSON.stringify(config);
+          if (snapshot === saved) return;
+          if (!disposed) setStatus("", "正在保存…");
+          try {
+            await host.save({ ...config });
+            saved = snapshot;
+          } catch (error) {
+            saved = null;
+            if (JSON.stringify(config) !== snapshot) continue;
+            if (!disposed) setStatus("error", `没有保存：${cppPetSettingsErrorText(error)}`);
+            return;
+          }
+          if (JSON.stringify(config) === saved) {
+            if (!disposed) setStatus("ok", "已保存");
+            return;
+          }
+        }
+      } finally {
+        saving = false;
       }
     };
     const schedule = () => {
@@ -347,11 +364,13 @@
       saveTimer = 0;
       const issue = cppPetSettingsIssue(config);
       if (issue) return setStatus("error", issue);
+      if (saving) return setStatus("", "待保存…");
       if (JSON.stringify(config) === saved) return setStatus("", "");
       setStatus("", "待保存…");
       saveTimer = setTimeout(() => void flush(), cppPetSettingsSaveDelayMs);
     };
     const update = (patch, options = {}) => {
+      if (disposed) return;
       config = { ...config, ...patch };
       if (options.render !== false) render();
       schedule();
@@ -460,27 +479,33 @@
       await Promise.all(Array.from({ length: cppPetSettingsPreviewConcurrency }, worker));
       if (!disposed) syncRetry();
     };
-    const loadCustomPreview = async (url) => {
-      state.custom = { state: "loading" };
-      renderPreview();
+    const loadCustomPreview = async (url, apply = false) => {
+      // 只有当前这次选择可以改预览和保存。改回同一地址也算一次新选择。
+      const request = { url, apply };
+      state.customRequest = request;
+      if (apply) render();
+      let preview;
       try {
         const result = await call("/agent-pet/image", { image: "custom", customImageUrl: url });
-        state.custom = { state: "ok", image: result.image };
+        preview = { state: "ok", image: result.image };
       } catch (error) {
-        state.custom = { state: "failed", message: cppPetSettingsErrorText(error) };
+        preview = { state: "failed", message: cppPetSettingsErrorText(error) };
       }
-      return state.custom.state === "ok";
+      if (disposed || state.customRequest !== request) return;
+      state.customRequest = null;
+      state.custom = preview;
+      if (apply && preview.state === "ok") update({ image: "custom", customImageUrl: url });
+      else render();
     };
     // 只有图片取得到才切过去，免得 Codex 里的桌宠变成空白。
-    const applyCustomUrl = async () => {
+    const applyCustomUrl = () => {
       const url = state.customDraft.trim();
       if (!cppPetSettingsHttpsUrl(url)) {
+        state.customRequest = null;
         state.custom = { state: "failed", message: "请填写 https:// 开头的图片地址" };
         return render();
       }
-      render();
-      if (await loadCustomPreview(url)) update({ image: "custom", customImageUrl: url });
-      else render();
+      return loadCustomPreview(url, true);
     };
 
     // ------------------------------------------------------------ 界面
@@ -499,7 +524,10 @@
       ].map(([kind, icon, title, detail]) => h("button", {
         type: "button", role: "radio", "aria-checked": String(config.kind === kind),
         class: `cpps-kind${config.kind === kind ? " is-selected" : ""}`,
-        onclick: () => update({ kind }),
+        onclick: () => {
+          if (kind !== config.kind && state.customRequest?.apply) state.customRequest = null;
+          update({ kind });
+        },
       },
       h("span", { class: "cpps-kind-icon", html: icon }),
       h("span", { class: "cpps-kind-text" }, h("strong", { text: title }), h("small", { text: detail })),
@@ -550,11 +578,15 @@
             type: "button", role: "radio", "aria-checked": String(selected), "data-cpps-tile": entry.id,
             class: `cpps-tile${selected ? " is-selected" : ""}`,
             title: entry.credit ? `${entry.name} · ${entry.credit}` : entry.name,
-            onclick: () => update({ image: entry.id }),
+            onclick: () => {
+              state.customRequest = null;
+              state.custom = null;
+              update({ image: entry.id });
+            },
           }, h("span", { class: "cpps-tile-image" }, tileContent(preview)), h("span", { class: "cpps-tile-name", text: entry.name }));
         }))
         : state.catalogError ? null : h("p", { class: "cpps-muted" }, spinner(), " 正在加载图库…");
-      const loading = state.custom?.state === "loading";
+      const loading = state.customRequest?.apply === true;
       return h("section", { class: "cpps-group" }, head,
         state.catalogError ? h("p", { class: "cpps-error", role: "alert", text: state.catalogError }) : null,
         gallery,
@@ -562,7 +594,13 @@
           h("input", {
             class: "cpps-input", type: "url", "aria-label": "自定义图片地址", "data-cpps-focus": "customImageUrl",
             placeholder: "自定义图片：https://…/pet.png（PNG / JPEG / WebP / GIF，4 MB 以内）", value: state.customDraft,
-            oninput: (event) => { state.customDraft = event.target.value; },
+            oninput: (event) => {
+              state.customDraft = event.target.value;
+              if (state.customRequest?.apply && state.customRequest.url !== state.customDraft.trim()) {
+                state.customRequest = null;
+                render();
+              }
+            },
             onkeydown: (event) => { if (event.key === "Enter") void applyCustomUrl(); },
           }),
           h("button", { type: "button", class: "cpps-button", disabled: loading, onclick: () => void applyCustomUrl() }, loading ? spinner() : null, "使用这张"),
@@ -718,7 +756,7 @@
     });
     // 已保存的是下载组 / 自定义组或自定义图片：打开时取一次，预览按压也有声音、有图。
     void loadSound(config);
-    if (config.image === "custom" && cppPetSettingsHttpsUrl(config.customImageUrl)) void loadCustomPreview(config.customImageUrl).then(renderPreview);
+    if (config.image === "custom" && cppPetSettingsHttpsUrl(config.customImageUrl)) void loadCustomPreview(config.customImageUrl);
 
     return () => {
       // 关掉面板时还有没存的改动就立刻存掉。

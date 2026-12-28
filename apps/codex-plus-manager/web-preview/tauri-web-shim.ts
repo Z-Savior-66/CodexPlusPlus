@@ -1,3 +1,5 @@
+import { matchesManagementQuery } from "../src/management-model.ts";
+
 type CommandResult = {
   status: string;
   message: string;
@@ -280,7 +282,7 @@ const overview = ok({
     debugger: { status: "disconnected", address: null, message: "等待 Codex 连接" },
     protocol_conversion_enabled: true,
   },
-  current_version: "2.9.20",
+  current_version: "2.9.22",
   update_status: "up_to_date",
   settings_path: "演示模式",
   logs_path: "演示模式",
@@ -384,10 +386,21 @@ const gateway = ok({
   ],
   agents: [
     { agent: "codex", name: "Codex", version: "26.1029", enabled: true, baseUrl: "http://127.0.0.1:63130/codex", defaultModel: "group/coding", models: ["group/coding", "deepseek-v4-pro", "kimi-k2-turbo"] },
-    { agent: "claude", name: "Claude Code", version: "2.9.20", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
+    { agent: "claude", name: "Claude Code", version: "2.9.22", enabled: true, baseUrl: "http://127.0.0.1:63130/claude", defaultModel: "deepseek-v4-pro", models: [] },
     { agent: "grok", name: "Grok", enabled: false, baseUrl: "http://127.0.0.1:63130/grok", defaultModel: "", models: [] },
   ],
-  health: { keys: [{ relayId: "zhipu", keyId: "k1", state: "cooling", remainingMs: 42000 }], providers: [] },
+  health: {
+    keys: [{ relayId: "zhipu", keyId: "k1", state: "cooling", remainingMs: 42000 }] as Array<{
+      relayId: string;
+      keyId: string;
+      state: string;
+      remainingMs: number | null;
+      lastFailure?: string | null;
+      lastFailureAtMs?: number | null;
+      manuallyDisabled?: boolean;
+    }>,
+    providers: [] as Array<{ relayId: string; state: string; remainingMs: number | null }>,
+  },
   speeds: [
     { relayId: "chatgpt-pro", model: "gpt-5.5", ms: 820, samples: 40 },
     { relayId: "sub2api-pool", model: "gpt-5.5", ms: 1240, samples: 12 },
@@ -558,6 +571,12 @@ const demoRequestFlow = (limit: number) => {
 };
 
 // 会话页演示数据：Codex 的本地会话与 Claude Code / Grok 的会话放在一起。
+function demoSessionPage<Row>(rows: Row[], request: { limit?: unknown; offset?: unknown }) {
+  const limit = Math.max(1, Number(request.limit) || 50);
+  const offset = Math.max(0, Number(request.offset) || 0);
+  return { sessions: rows.slice(offset, offset + limit), offset, limit, totalCount: rows.length, hasMore: offset + limit < rows.length };
+}
+
 const demoCodexSessions = () => [
   { id: "c1", title: L("重构网关的路由面板", "Refactor the gateway routing panel"), cwd: "/Users/demo/Projects/codex-plus", modelProvider: "codex_plus_gateway", archived: false, updatedAtMs: Date.now() - 30_000, rolloutPath: "", dbPath: "" },
   { id: "c2", title: L("修复托盘余额显示", "Fix tray balance display"), cwd: "/Users/demo/Projects/codex-plus", modelProvider: "codex_plus_gateway", archived: false, updatedAtMs: Date.now() - 21 * 60_000, rolloutPath: "", dbPath: "" },
@@ -799,6 +818,33 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       gateway.health.providers = gateway.health.providers.filter((p: { relayId?: string }) => p.relayId !== relayId);
       return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
     }
+    case "reset_all_gateway_key_health": {
+      gateway.health.keys = [];
+      gateway.health.providers = [];
+      return { ...gateway, health: { keys: [], providers: [] } } as T;
+    }
+    case "set_gateway_key_temporarily_disabled": {
+      const relayId = String(args.relayId ?? "");
+      const keyId = String(args.keyId ?? "");
+      const disabled = Boolean(args.disabled);
+      const entry = gateway.pool.find((item) => item.id === relayId);
+      const runtimeKeyId = (entry?.keys?.length ?? 0) === 1 ? "primary" : keyId;
+      gateway.health.keys = gateway.health.keys.filter(
+        (k) => !(k.relayId === relayId && (k.keyId === keyId || k.keyId === runtimeKeyId)),
+      );
+      if (disabled) {
+        gateway.health.keys.push({
+          relayId,
+          keyId: runtimeKeyId,
+          state: "disabled",
+          remainingMs: null,
+          lastFailure: "manually_disabled",
+          lastFailureAtMs: null,
+          manuallyDisabled: true,
+        });
+      }
+      return { ...gateway, health: { keys: [...gateway.health.keys], providers: [...gateway.health.providers] } } as T;
+    }
     case "reorder_gateway_providers": {
       // 拖动排序：演示数据跟着换顺序；未自定义顺序的自动组同步按池顺序重排。
       const ids = (args.ids as string[] | undefined) ?? [];
@@ -909,25 +955,29 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
         { operationId: "demo-op-2", threadId: "0199a1b2-demo-7c31-9d40-0d9c8b7a6f5e", status: "restored" },
       ],
     }) as T;
-    case "list_agent_sessions": return ok({ sessions: args.agent === "claude" ? [
-      { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
-      { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
-      { agent: "claude", id: "s3", title: L("帮我清理一点电脑垃圾", "Clean up some disk space"), cwd: "/Users/demo", updatedAtMs: Date.now() - 57 * 60_000 },
-    ] : args.agent === "grok" ? [
-      { agent: "grok", id: "g1", title: L("解释这段正则", "Explain this regex"), cwd: "/Users/demo/Projects/data-tools", updatedAtMs: Date.now() - 5 * 3_600_000 },
-    ] : [] }) as T;
+    case "list_agent_sessions": {
+      const rows = args.agent === "claude" ? [
+        { agent: "claude", id: "s1", title: L("重新设计当前程序的 UI", "Redesign the app UI"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 60_000 },
+        { agent: "claude", id: "s2", title: L("审查 GitHub 全部 issue 和 PR", "Review all GitHub issues and PRs"), cwd: "/Users/demo/Projects/codex-plus", updatedAtMs: Date.now() - 20_000 },
+        { agent: "claude", id: "s3", title: L("帮我清理一点电脑垃圾", "Clean up some disk space"), cwd: "/Users/demo", updatedAtMs: Date.now() - 57 * 60_000 },
+      ] : args.agent === "grok" ? [
+        { agent: "grok", id: "g1", title: L("解释这段正则", "Explain this regex"), cwd: "/Users/demo/Projects/data-tools", updatedAtMs: Date.now() - 5 * 3_600_000 },
+      ] : [];
+      const filtered = rows.filter((row) => matchesManagementQuery([row.id, row.title, row.cwd], String(args.query ?? "")));
+      return ok(demoSessionPage(filtered, args)) as T;
+    }
     case "load_request_logs": return ok({ entries: demoRequestLogs() }) as T;
     // 「版本与更新」演示：有新版本，后台下载 1 秒后完成（只下载不安装）。
-    case "check_update": if (!new URLSearchParams(window.location.search).has("showUpdate")) return ok({ currentVersion: "2.9.20", latestVersion: "2.9.20", releaseSummary: "", assetName: null, assetUrl: null, updateAvailable: false, progress: 0 }) as T;
-      return ok({ currentVersion: "2.9.20", latestVersion: "2.9.20", releaseSummary: "### 新增\n- 界面整体重做", assetName: "Codex++-2.3.0.dmg", assetUrl: "https://example.test/Codex++-2.3.0.dmg", updateAvailable: true, downloaded: false, progress: 0 }) as T;
-    case "download_update": await new Promise((resolve) => setTimeout(resolve, 1000)); return ok({ downloaded: true, latestVersion: "2.9.20" }) as T;
+    case "check_update": if (!new URLSearchParams(window.location.search).has("showUpdate")) return ok({ currentVersion: "2.9.22", latestVersion: "2.9.22", releaseSummary: "", assetName: null, assetUrl: null, updateAvailable: false, progress: 0 }) as T;
+      return ok({ currentVersion: "2.9.22", latestVersion: "2.9.22", releaseSummary: "### 新增\n- 界面整体重做", assetName: "Codex++-2.3.0.dmg", assetUrl: "https://example.test/Codex++-2.3.0.dmg", updateAvailable: true, downloaded: false, progress: 0 }) as T;
+    case "download_update": await new Promise((resolve) => setTimeout(resolve, 1000)); return ok({ downloaded: true, latestVersion: "2.9.22" }) as T;
     // 「日志与诊断」演示：几条诊断日志（含出错和重试）和一份诊断报告。
     case "read_latest_logs": {
       const now = Date.now();
       const line = (offset: number, event: string, detail: unknown) => JSON.stringify({ timestamp_ms: now - offset, pid: 17040, event, detail });
       const text = [
         'ount":0,"models":[]}',
-        line(3_600_000, "manager.start", { version: "2.9.20", platform: "macos" }),
+        line(3_600_000, "manager.start", { version: "2.9.22", platform: "macos" }),
         line(1_800_000, "gateway.helper_started", { port: 63130, agents: 2 }),
         line(900_000, "manager.save_settings", { activeRelayId: "codex-plus-gateway", relayProfiles: [{ id: "default", modelCount: 2 }, { id: "sub2api-demo", modelCount: 3 }] }),
         line(600_000, "gateway.retry", { provider: "zhipu", status: 429, attempt: 2 }),
@@ -936,7 +986,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
       ].join("\n");
       return ok({ path: "~/Library/Application Support/Codex++/codex-plus.log", text, lines: 7, truncated: true, fileSize: 2_400_000 }) as T;
     }
-    case "copy_diagnostics": return ok({ report: JSON.stringify({ generatedAtMs: Date.now(), version: "2.9.20", overview: { codex_app: { status: "found", path: "/Applications/ChatGPT.app" }, codex_version: "26.1027.61615", silent_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, management_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, latest_launch: { status: "stopped", phase: "user_stopped" } } }, null, 2) }) as T;
+    case "copy_diagnostics": return ok({ report: JSON.stringify({ generatedAtMs: Date.now(), version: "2.9.22", overview: { codex_app: { status: "found", path: "/Applications/ChatGPT.app" }, codex_version: "26.1027.61615", silent_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, management_shortcut: { status: "missing", path: "/Applications/Codex++.app" }, latest_launch: { status: "stopped", phase: "user_stopped" } } }, null, 2) }) as T;
     case "load_request_flow": return ok({ entries: demoRequestFlow(Number(args.limit) || 30) }) as T;
     case "startup_options": return ok({ showUpdate: false }) as T;
     case "consume_pending_manager_navigation": return null as T;
@@ -998,7 +1048,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "load_pending_dream_skin_community": return ok({ versionId: "" }) as T;
     case "load_watcher_state": return ok({ enabled: false, running: false, status: "disabled", message: "演示模式" }) as T;
     case "load_auto_takeover_state": return ok({ running: false, enabled: false, message: "演示模式" }) as T;
-    case "update_check": return ok({ currentVersion: "2.9.20", latestVersion: "2.9.20", updateAvailable: false }) as T;
+    case "update_check": return ok({ currentVersion: "2.9.22", latestVersion: "2.9.22", updateAvailable: false }) as T;
     case "refresh_script_market": return ok({ market: { status: "ok", message: "演示模式", updatedAt: "2026-10-26T12:51:00Z", scripts: [
       { id: "relay-balance", name: "Codex Relay Balance", description: "通用中转站余额与模型用量监控，支持自动读取或手动填写接口、日期范围、Token 明细和实际扣费倍率。", version: "0.3.7", author: "Codex++ Community", tags: ["codex", "relay", "balance", "usage", "quota"], homepage: "https://github.com/demo/relay-balance", script_url: "", installed: false, installedVersion: "", updateAvailable: false },
       { id: "model-matrix", name: "Codex Model Matrix", description: "紧凑且适配主题的 Codex 模型选择器，配备可拖动吸附的推理强度滑块。", version: "1.0.0", author: "lx", tags: ["codex", "models", "reasoning"], homepage: "https://github.com/demo/model-matrix", script_url: "", installed: true, installedVersion: "1.0.0", updateAvailable: false },
@@ -1016,14 +1066,14 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     case "weixin_connect_status": return ok({ state: "disconnected", message: "演示模式", accountId: "", hasToken: false, lastPeerId: "", lastMessageAtMs: 0, processedMessages: 0, failedMessages: 0, recentFailures: [] }) as T;
     case "load_local_sessions":
     case "list_local_sessions": {
-      const request = (args.request ?? {}) as { sourceGroupKey?: string; query?: string; archived?: boolean };
+      const request = (args.request ?? {}) as { sourceGroupKey?: string; query?: string; archived?: boolean; offset?: number; limit?: number };
       const sessions = demoCodexSessions().map((row, i) => {
         const source = i < 3 ? "vscode" : "cli";
         return { ...row, source, sourceGroupKey: JSON.stringify(["auto", source, null]) };
-      }).filter(row => request.archived !== true && (!request.query || row.title.includes(request.query)));
+      }).filter(row => request.archived !== true && matchesManagementQuery([row.id, row.title, row.cwd, row.modelProvider], request.query ?? ""));
       const sourceGroups = ["vscode", "cli"].map(source => ({ key: JSON.stringify(["auto", source, null]), kind: "auto", source, label: source, count: sessions.filter(row => row.source === source).length }));
       const filtered = sessions.filter(row => !request.sourceGroupKey || row.sourceGroupKey === request.sourceGroupKey);
-      return ok({ dbPath: "演示模式", dbPaths: [], sessions: filtered, sourceGroups, sourceGroupKey: request.sourceGroupKey ?? null, sourceRulesRevision: "demo", query: request.query ?? "", archived: request.archived, offset: 0, limit: 50, hasMore: false, totalCount: filtered.length }) as T;
+      return ok({ dbPath: "演示模式", dbPaths: [], ...demoSessionPage(filtered, request), sourceGroups, sourceGroupKey: request.sourceGroupKey ?? null, sourceRulesRevision: "demo", query: request.query ?? "", archived: request.archived }) as T;
     }
     // 多开演示数据：主 Codex 与两个供应商身份的实例都在运行。
     case "list_codex_multi_instances": return ok({ instances: [
@@ -1034,7 +1084,7 @@ export async function invoke<T = unknown>(command: string, args: Record<string, 
     // Computer Use 演示数据：找到了 ChatGPT.app，Claude Code 与 DeepSeek Harness 已接入（Claude Desktop 用增强版自带的那份）。
     case "computer_use_status": return ok({ runtimeFound: true, appPath: "/Applications/ChatGPT.app", packageVersion: "1.2026.300", targets: demoComputerUseTargets() }) as T;
     case "computer_use_browser_extension_status": return { installed: true, storeUrl: "" } as T;
-    case "computer_use_approval_get": return ok({ mode: "auto", cuMode: "js", pip: true, approvals: [], lastClient: { name: "claude-code", version: "2.9.20", at: Date.now() - 120_000 } }) as T;
+    case "computer_use_approval_get": return ok({ mode: "auto", cuMode: "js", pip: true, approvals: [], lastClient: { name: "claude-code", version: "2.9.22", at: Date.now() - 120_000 } }) as T;
     // Claude 增强演示数据：增强版已制作，开了界面汉化与 Computer Use。
     case "claude_localization_status": return ok(demoClaudeEnhance) as T;
     case "claude_enhance_status": return ok(demoEnhanceState) as T;

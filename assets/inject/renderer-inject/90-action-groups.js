@@ -503,6 +503,7 @@
     return {
       row,
       session_id: ref.session_id,
+      host_id: ref.host_id,
       title: ref.title || row.getAttribute?.("data-app-action-sidebar-thread-title") || "",
       archived,
       resolve: () => (archived ? resolveArchivedThread(row) : Promise.resolve(sessionRefFromRow(row))),
@@ -514,11 +515,14 @@
   function attachButton(row, pendingLayouts) {
     const ref = sessionRefFromRow(row);
     const uncreated = !ref.session_id && isClientNewThreadId(row.getAttribute("data-app-action-sidebar-thread-id"));
-    const items = sessionRowActionItems().filter((item) => ref.session_id
+    const items = sessionRowActionItems().filter((item) => (ref.session_id && (!item.localOnly || ref.host_id === "local"))
       || (uncreated && item.scriptKey === "builtin:session-delete"));
     const inlineItems = items.filter((item) => item.placement === "inline");
     // 菜单指纹：项变了（拓展注册 / 注销）就整组重建；空串表示没有菜单项，不渲染「…」按钮。
-    const moreMenuKey = items.filter((item) => item.placement !== "inline").map((item) => `ext:${item.id}`).join("|");
+    // 原生侧栏会复用同一个行节点，自绘项的闭包必须随归属一起重建。
+    const moreMenuKey = items.filter((item) => item.placement !== "inline")
+      .map((item) => typeof item.render === "function"
+        ? JSON.stringify([item.id, ref.host_id, ref.session_id]) : `ext:${item.id}`).join("|");
     const inlineKey = inlineItems.map((item) => item.id).join("|");
     const needsMoreMenu = !!moreMenuKey;
     if (!inlineItems.length && !needsMoreMenu) {
@@ -561,7 +565,7 @@
       moreMenu.hidden = true;
       // 会话行操作按注册顺序（order）追加。注册 / 注销会改变 moreMenuKey，
       // 触发整组重建并重新走一遍这里，所以拓展项不会因为重建而丢失。
-      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton);
+      appendCodexPlusExtensionRowActions(moreMenu, row, moreButton, items);
       const openMoreMenu = (event, { keyboard = false } = {}) => {
         event.preventDefault();
         event.stopPropagation();
@@ -626,9 +630,8 @@
     let fiber = reactKey ? node[reactKey] : null;
     for (let depth = 0; fiber && depth < 20; depth += 1, fiber = fiber.return) {
       const props = fiber.memoizedProps || fiber.pendingProps || {};
-      if (props.archivedThread?.id) return props.archivedThread;
-      const childThread = props.children?.props?.archivedThread;
-      if (childThread?.id) return childThread;
+      const thread = props.archivedThread || props.children?.props?.archivedThread;
+      if (thread?.id || thread?.sessionId || thread?.hostId || thread?.host_id) return thread;
     }
     return null;
   }
@@ -636,34 +639,46 @@
   function archivedThreadFromRow(row) {
     for (const node of [row, ...row.querySelectorAll("*")]) {
       const thread = reactArchivedThreadFromNode(node);
-      if (thread?.id || thread?.sessionId) return thread;
+      if (thread) return thread;
     }
     return null;
   }
 
   function archivedRefFromRow(row) {
     const archivedThread = archivedThreadFromRow(row);
-    if (archivedThread?.id || archivedThread?.sessionId) {
-      return { session_id: archivedThread.id || archivedThread.sessionId, title: archivedThread.title || row.querySelector(".truncate.text-base")?.textContent?.trim() || "Untitled session" };
+    // 归档行的测试标识和操作按钮链接都不是会话 ID。主机线索即使缺少 ID 也要保留。
+    const sidebar = row.getAttribute("data-app-action-sidebar-thread-id") ? sessionRefFromRow(row) : null;
+    const hosts = new Set([
+      archivedThread?.hostId, archivedThread?.host_id, sidebar?.host_id,
+      row.getAttribute("data-app-action-sidebar-thread-host-id"),
+    ].filter(Boolean));
+    const ids = [
+      archivedThread?.sessionId, archivedThread?.id, sidebar?.session_id,
+      row.getAttribute("data-session-id"), row.getAttribute("data-sidebar-archive-thread-id"),
+    ].filter(Boolean);
+    if (hosts.size > 1 || new Set(ids.map((id) => String(id).replace(/^local:/, ""))).size > 1) {
+      return { session_id: "", title: "" };
     }
-    const sidebarRef = sessionRefFromRow(row);
-    if (sidebarRef.session_id) return sidebarRef;
-    const titleNode = row.querySelector(".truncate.text-base, [data-thread-title], a, div");
-    const title = ((titleNode || row).textContent || "Untitled session")
-      .replace("取消归档", "")
-      .replace("删除", "")
-      .replace(/\d{4}年\d{1,2}月\d{1,2}日.*$/, "")
-      .replace(/\s+·\s+.*$/, "")
-      .trim()
-      .slice(0, 160);
-    return { session_id: "", title };
+    const [host] = hosts;
+    if (ids.length) {
+      return {
+        session_id: ids[0],
+        title: archivedThread?.title || sidebar?.title || row.querySelector(".truncate.text-base")?.textContent?.trim() || "Untitled session",
+        ...(host ? { host_id: host } : {}),
+      };
+    }
+    const titleNode = row.querySelector(".truncate.text-base, [data-thread-title]");
+    const title = (titleNode?.getAttribute("data-thread-title") || titleNode?.textContent || "").trim();
+    return { session_id: "", title, host_id: host };
   }
 
   async function resolveArchivedThread(row) {
     const ref = archivedRefFromRow(row);
-    if (ref.session_id) return ref;
+    if (ref.session_id || !ref.title || (ref.host_id && ref.host_id !== "local")) return ref;
     const resolved = await postJson("/archived-thread", { title: ref.title });
-    return resolved?.session_id ? resolved : ref;
+    const current = archivedRefFromRow(row);
+    if (!row.isConnected || current.session_id || current.title !== ref.title || current.host_id !== ref.host_id) return ref;
+    return resolved?.session_id && resolved.title === ref.title ? resolved : ref;
   }
 
   function stopArchivedButtonEvent(event) {

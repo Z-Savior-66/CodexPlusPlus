@@ -14,6 +14,7 @@ import { ExtensionCard, ExtensionDetailDialog, githubAvatar, useAvailableDetail,
 import { extensionImages } from "./extension-ecosystem-model";
 import { CurationReviewDialog, curationRequest, useCurationStatus, type CuratedUpdate } from "./ExtensionCuration";
 import { t, tf } from "./i18n";
+import { matchesManagementQuery } from "./management-model";
 import { parseMarketTime, type ScriptMarketSort } from "./script-market-model";
 
 // 与 crates/codex-plus-core/src/script_market.rs 的 market_packages_payload 对应。
@@ -132,9 +133,9 @@ export function CuratedPackagesSection({
       .catch(() => undefined);
     return () => { alive = false; };
   }, [curation?.maintainer, packageKey]);
-  const query = search.trim().toLocaleLowerCase();
+  const query = search.trim();
   const visible = packages.filter((item) =>
-    !query || [item.name, item.id, item.repo, item.description, item.author, ...item.tags].join(" ").toLocaleLowerCase().includes(query),
+    !query || matchesManagementQuery([item.name, item.id, item.repo, item.description, item.author, ...item.tags], query),
   );
   const sortPackages = (items: CuratedPackage[]): CuratedPackage[] => {
     if (sort === "default") return items;
@@ -171,7 +172,7 @@ export function CuratedPackagesSection({
     try {
       const result = await request<{ hooksAdded?: boolean; hooksError?: string | null }>("install", { token: target.token, enable, replace: target.conflict !== null });
       const parts = [enable ? t("拓展已安装并启用。") : t("拓展已安装，尚未启用，可在「本地拓展」里启用。")];
-      if (result.hooksError) parts.push(tf("Codex 钩子配置未能同步：{0}", [result.hooksError]));
+      if (result.hooksError) parts.push(tf("拓展资源同步未完成：{0}。修复后请热重载拓展重试。", [result.hooksError]));
       else if (result.hooksAdded) parts.push(t("Codex 配置里新增了「Codex++ 拓展钩子」，请在 Codex 的 Hooks 设置里信任一次，新开对话生效。"));
       setNotice(`${target.name} ${target.tag ?? target.sha.slice(0, 7)}：${parts.join("")}`);
       await onInstalled();
@@ -342,7 +343,7 @@ export function CuratedPackagesSection({
         detail={detailInfo}
         onClose={() => setDetailItem(null)}
       />
-      {prepared ? <InstallDialog initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
+      {prepared ? <InstallDialog key={prepared.token} initialEnabled={installedCards.find(prepared)?.enabled} onCancel={cancel} onInstall={(enable) => void install(enable)} prepared={prepared} /> : null}
       {previewTarget ? <ExtensionPreviewModal images={previewTarget.images} name={previewTarget.name} onClose={() => setPreviewTarget(null)} /> : null}
       {remixTarget ? (
         <ExtensionRemixDialog

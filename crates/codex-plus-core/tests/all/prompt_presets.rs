@@ -137,6 +137,62 @@ fn sync_prompt_block_preserves_user_content_above_and_below() {
 }
 
 #[test]
+fn markdown_examples_and_adjacent_managed_blocks_are_distinguished() {
+    let block = format!("{PROMPT_BLOCK_START}\r\n保留示例\r\n{PROMPT_BLOCK_END}\r\n");
+    let examples = format!(
+        "行内 {PROMPT_BLOCK_START} 和 {PROMPT_BLOCK_END}\r\n````html\r\n```\r\n{block}````\r\n~~~\r\n{block}~~~\r\n    {PROMPT_BLOCK_START}\r\n    {PROMPT_BLOCK_END}\r\n正文  \r\n"
+    );
+    assert!(extract_managed_block(&examples).is_none());
+    let updated = sync_prompt_block(&examples, Some("使用中文"));
+    assert_eq!(extract_managed_block(&updated).as_deref(), Some("使用中文"));
+    assert_eq!(sync_prompt_block(&updated, None), examples);
+    assert_eq!(sync_prompt_block(&format!("{updated}{block}"), None), examples);
+    assert_eq!(strip_managed_block(&format!("{block}{block}")), "");
+}
+
+#[test]
+fn malformed_markers_abort_apply_and_import_without_overwriting_user_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("prompt-presets.json");
+    let path = dir.path().join("AGENTS.md");
+    for text in [
+        format!("正文\n{PROMPT_BLOCK_START}\n"),
+        format!("正文\n{PROMPT_BLOCK_END}\n"),
+        format!("{PROMPT_BLOCK_START}\n{PROMPT_BLOCK_START}\n正文\n{PROMPT_BLOCK_END}\n"),
+    ] {
+        fs::write(&path, &text).unwrap();
+        assert!(apply_preset_to_agent_at(PromptTargetAgent::Codex, &path, &store, None).is_err());
+        assert!(import_agent_prompt_as_preset_at(PromptTargetAgent::Codex, &path, &store, None).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert!(!store.exists());
+    }
+}
+
+#[test]
+fn concurrent_preset_writes_keep_every_successful_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prompt-presets.json");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for index in 0..4 {
+            let path = &path;
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                upsert_preset_at(path, PromptPresetInput {
+                    id: None,
+                    name: format!("preset-{index}"),
+                    description: String::new(),
+                    content: "内容".to_string(),
+                    tags: Vec::new(),
+                }).unwrap();
+            });
+        }
+    });
+    assert_eq!(load_store_at(&path).unwrap().presets.len(), 4);
+}
+
+#[test]
 fn sync_prompt_block_coexists_with_extensions_block() {
     let ext_section = format!(
         "{EXT_BLOCK_START}\n## Demo Extension\n\nFollow extension rules.\n{EXT_BLOCK_END}"
@@ -515,4 +571,75 @@ fn target_agent_metadata_serde_and_env_paths() {
         PromptTargetAgent::OpenCode.resolve_path(),
         opencode_dir.join("AGENTS.md")
     );
+}
+
+#[test]
+fn stale_preset_cannot_overwrite_recreate_delete_or_apply_changed_content() {
+    use codex_plus_core::prompt_presets::{
+        apply_preset_if_current_at, delete_preset_if_current_at, upsert_preset_if_current_at,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("prompt-presets.json");
+    let agent_file = dir.path().join("AGENTS.md");
+    let mut input = PromptPresetInput {
+        name: "原稿".into(),
+        content: "first".into(),
+        ..Default::default()
+    };
+    let old = upsert_preset_at(&path, input.clone()).unwrap();
+    input.id = Some(old.id.clone());
+    input.name = "改名".into();
+    let mut store = load_store_at(&path).unwrap();
+    store.presets[0].content = "second".into();
+    save_store_at(&path, &store).unwrap();
+    let revised = fs::read(&path).unwrap();
+
+    assert!(upsert_preset_if_current_at(&path, input.clone(), Some(&old)).is_err());
+    assert!(delete_preset_if_current_at(&path, &old.id, Some(&old)).is_err());
+    assert!(apply_preset_if_current_at(
+        PromptTargetAgent::Codex, &agent_file, &path, Some(&old.id), Some(&old),
+    ).is_err());
+    assert!(!agent_file.exists());
+    assert_eq!(fs::read(&path).unwrap(), revised);
+    assert!(delete_preset_if_current_at(&path, &old.id, Some(&store.presets[0])).unwrap());
+    assert!(upsert_preset_if_current_at(&path, input, Some(&old)).is_err());
+    assert!(load_store_at(&path).unwrap().presets.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn preset_library_failure_restores_agent_file_including_absent_and_clear() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for (existing, clear) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let path = state.join("prompt-presets.json");
+        let file = dir.path().join("AGENTS.md");
+        if existing {
+            fs::write(&file, "user instructions\r\n").unwrap();
+        }
+        let preset = upsert_preset_at(&path, PromptPresetInput {
+            name: "demo".into(), content: "managed".into(), ..Default::default()
+        }).unwrap();
+        if clear {
+            apply_preset_to_agent_at(PromptTargetAgent::Codex, &file, &path, Some(&preset.id)).unwrap();
+        }
+        let before = fs::read(&file).ok();
+        let library = fs::read(&path).unwrap();
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o555)).unwrap();
+        if fs::File::create_new(state.join("write-probe")).is_ok() {
+            // 可绕过目录权限的容器环境不能用这个夹具模拟写失败。
+            fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = apply_preset_to_agent_at(
+            PromptTargetAgent::Codex, &file, &path, (!clear).then_some(preset.id.as_str()),
+        );
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(fs::read(&file).ok(), before);
+        assert_eq!(fs::read(&path).unwrap(), library);
+    }
 }

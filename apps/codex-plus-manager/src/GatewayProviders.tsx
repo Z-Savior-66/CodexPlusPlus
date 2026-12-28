@@ -28,6 +28,7 @@ import { providerPoolSections, reorderProviderSlots } from "./provider-pool-layo
 import { RelayBillingRefreshButton, RelayBillingRetry, useProviderBalance, useRelayBillingProbe } from "./RelayBillingLine";
 import { relayBillingGatewayCacheKey, type RelayBillingProbe } from "./relay-billing";
 import { providerHeadersSummary } from "./relay-headers";
+import { authJsonLooksLikeChatGptSubscription } from "./native-auth-model";
 import {
   glanceAgents,
   defaultProviderAgents,
@@ -49,6 +50,7 @@ import {
   protocolLabel,
   providerEnabled,
   providerInput,
+  providerEditArgs,
   skippedAgents,
   withUnlistedMaxOutputTokens,
   quotaSupported,
@@ -78,16 +80,18 @@ import { AccountQuotaDetails } from "./ProviderQuotaPanel";
 import { modelClientSearch } from "./provider-form-model";
 import { ProviderFormDialog, type ProviderFormState } from "./ProviderFormDialog";
 import { ProviderExtrasDialog, ProviderLimitsDialog, ProviderNewApiAccessDialog, keyLimitSummary, priceSummary } from "./ProviderExtrasDialog";
-import { ProviderWindowsDialog, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
+import { ProviderWindowsDialog, providerWindowSnapshot, windowSummary, withUnlistedWindows, type WindowSyncPick } from "./ProviderWindowsDialog";
 import { withUnlistedAutoCompact } from "./gateway-auto-compact-model";
 import { ProviderReasoningDialog, reasoningSummary, type ReasoningSyncPick } from "./ProviderReasoningDialog";
-import { ProviderModelsDialog, type ModelSyncPicks } from "./ProviderModelsDialog";
+import { ProviderModelsDialog, type ModelEditContext } from "./ProviderModelsDialog";
 import { ProviderKeyList } from "./ProviderKeyList";
 import { providerRowSubtitle, ProviderRowReadings } from "./ProviderRowReadings";
 import { ProviderTestDialog } from "./ProviderTestDialog";
 import { takeGatewayJump, useGatewayViewState } from "./gateway-store";
 import { useEscapeLayer } from "./use-escape-layer";
 import { useModalShell } from "./use-modal-shell";
+import { matchesManagementQuery } from "./management-model";
+import { onTabListKeyDown } from "./tablist-keys";
 import { MAGPIE_UPSTREAM_ID, togglePoolPick } from "./third-party-import-model";
 import { useSponsorPresets } from "./sponsor-store";
 
@@ -440,9 +444,9 @@ export function ProvidersView({
     setForm(null);
     setFormWindows(null);
   };
-  const saveEdit = async (draft: ProviderDraft) => {
+  const saveEdit = async (draft: ProviderDraft, original?: ProviderDraft) => {
     if (form?.mode !== "edit") return;
-    if (await run(`edit:${form.entry.id}`, "update_gateway_provider", { id: form.entry.id, input: providerInput(draft) }, t("保存供应商"))) closeForm();
+    if (await run(`edit:${form.entry.id}`, "update_gateway_provider", providerEditArgs(form.entry.id, draft, original), t("保存供应商"))) closeForm();
   };
   const saveFormWindows = async (
     modelWindows: Record<string, number>,
@@ -458,6 +462,7 @@ export function ProvidersView({
         "save_gateway_provider_windows",
         {
           id: editingEntry.id,
+          original: providerWindowSnapshot(editingEntry),
           windows,
           fallback,
           autoCompact: withUnlistedAutoCompact(editingEntry, formWindows, autoCompact),
@@ -532,7 +537,7 @@ export function ProvidersView({
           form={form}
           onCancel={closeForm}
           onEditWindows={(models) => setFormWindows(models)}
-          onSubmit={(draft) => void saveEdit(draft)}
+          onSubmit={(draft, original) => void saveEdit(draft, original)}
           windowsEntry={editingEntry ?? undefined}
         />
       ) : null}
@@ -876,6 +881,7 @@ export function ProviderAdder({
           agentPicks={agentPicks}
           busy={busy}
           defaultProtocol={defaultProtocol}
+          codexDirect={effectiveScope === "codex" && directOnly}
           form={form}
           onCancel={() => {
             setForm(null);
@@ -933,7 +939,7 @@ function PoolRow({
     () => invoke<Partial<RelayBillingProbe> & { status: string }>("probe_gateway_provider_billing", { id: entry.id }),
   );
   // DeepSeek、Kimi 等有余额接口的厂商：卡片余额和「用量」页、托盘面板同一来源（#2793）。
-  const vendorBalance = useProviderBalance(entry.id, enabled && Boolean(entry.balanceApi));
+  const vendorBalance = useProviderBalance(entry, enabled && Boolean(entry.balanceApi));
   // new-api 的访问令牌（#2793）：识别成 new-api 或已经配过时，详情里才有这一行。
   const [accessOpen, setAccessOpen] = useState(false);
   const showAccess = !entry.account && (billing.probe?.platform === "newapi" || Boolean(entry.newapiAccess));
@@ -960,11 +966,10 @@ function PoolRow({
   const [testKey, setTestKey] = useState<string | null | undefined>(undefined);
   const reasoning = reasoningSummary(entry);
   // 从上游同步上下文窗口 / 思考等级（#2807）在两个弹窗里：填入后随保存写入；
-  // 保存时仍是上游值的再按同步写一遍，记成「同步来的」，下次同步才默认跟着上游更新。订阅账号的模型接口不带这些资料。
+  // 仍与上游一致的值随保存一起标记来源。订阅账号的模型接口不带这些资料。
   const metaSyncable = !entry.account && entry.models.length > 0;
-  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[]) => {
-    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata }, t("保存思考等级")))) return;
-    if (synced.length) await run(`reasoning-sync:${entry.id}`, "apply_gateway_provider_reasoning_sync", { id: entry.id, picks: synced }, t("从上游同步思考等级"), true);
+  const saveReasoning = async (modelMetadata: string, synced: ReasoningSyncPick[], original: string) => {
+    if (!(await run(`reasoning:${entry.id}`, "save_gateway_provider_metadata", { id: entry.id, modelMetadata, synced, original }, t("保存思考等级")))) return;
     setReasoningOpen(null);
   };
   const windows = windowSummary(entry);
@@ -975,15 +980,14 @@ function PoolRow({
     synced: WindowSyncPick[],
     maxOutputTokens: { models: Record<string, number>; fallback: number | null },
   ) => {
-    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", { id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens }, t("保存上下文窗口")))) return;
-    if (synced.length) await run(`windows-sync:${entry.id}`, "apply_gateway_provider_windows_sync", { id: entry.id, picks: synced }, t("从上游同步上下文窗口"), true);
+    if (!(await run(`windows:${entry.id}`, "save_gateway_provider_windows", {
+      id: entry.id, windows: modelWindows, fallback, autoCompact, maxOutputTokens, synced, original: providerWindowSnapshot(entry),
+    }, t("保存上下文窗口")))) return;
     setWindowsOpen(null);
   };
   const newModels = entry.upstreamNew?.length ?? 0;
-  const saveModels = async (models: string[], defaultModel: string, sync: ModelSyncPicks | null) => {
-    // 同步勾选的改动先按同步写（被删模型的价格、窗口、思考等级一并清掉），再写最终列表和默认模型。
-    if (sync && !(await run(`sync-models:${entry.id}`, "apply_gateway_provider_models_sync", { id: entry.id, remove: sync.remove, add: sync.add }, t("从上游同步"), true))) return;
-    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel }, t("保存模型列表"))) setModelsOpen(null);
+  const saveModels = async (models: string[], defaultModel: string, edit: ModelEditContext) => {
+    if (await run(`models:${entry.id}`, "save_gateway_provider_models", { id: entry.id, models, defaultModel, edit }, t("保存模型列表"))) setModelsOpen(null);
   };
   const price = priceSummary(entry);
   // 订阅账号和 OpenCode Go、Command Code 等 API Key 套餐能查额度（#3084）；后端给标志，首次查询前就显示这一行。
@@ -1037,14 +1041,14 @@ function PoolRow({
           {!enabled ? t("已关闭")
             // 只有一个 Key（订阅登录就是一个账号）时「🔑 1」没信息量，写「可用」。
             : status.text === "{0} 个 Key" && Number(status.args[0]) <= 1 ? t("可用") : <MemberStatusLabel status={status} />}
-          {enabled && (billing.probe || vendorBalance.balance) ? (
+          {enabled && (billing.probe || entry.balanceApi) ? (
             // 和「重新识别」同一种隐形按钮：悬停这一行才出现，不挤动「● 可用」。
             <RelayBillingRefreshButton
               className="relay-billing-retry"
               loading={billing.loading || vendorBalance.loading}
               onRefresh={() => {
                 if (billing.probe) billing.refresh();
-                if (vendorBalance.balance) vendorBalance.refresh();
+                if (entry.balanceApi) vendorBalance.refresh();
               }}
             />
           ) : null}
@@ -1129,10 +1133,12 @@ function PoolRow({
           <div className="gw-detail-row">
             <span className="gw-detail-label">{entry.account ? t("套餐") : "Key"}</span>
             <div className="gw-detail-value gw-chip-row">
-              {entry.account ? <span>{entry.plan || t("未知")}</span> : linked && entry.keys?.length ? entry.keys.map((key) => <code className="gw-chip" key={key.id}>{key.masked}</code>) : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} onTest={(keyId) => setTestKey(keyId)} run={run} /> : <KeyCount count={entry.keyCount} />}
+              {entry.account ? <span>{entry.plan || t("未知")}</span> : entry.keys?.length ? <ProviderKeyList busy={busy} entry={entry} healthKeys={payload?.health.keys} onTest={(keyId) => setTestKey(keyId)} readOnly={linked} run={run} /> : <KeyCount count={entry.keyCount} />}
               {failures.map((key) => (
                 <span className="gw-key-failure" key={key.keyId}>
-                  {`${keyLabel(entry.keys, key.keyId)}${t("：")}${[t(failureLabel(key.lastFailure)) || t(key.state === "disabled" ? "已停用" : "冷却中"), formatRemaining(key.remainingMs)].filter(Boolean).join(" · ")}`}
+                  {key.manuallyDisabled
+                    ? `${keyLabel(entry.keys, key.keyId)}${t("：")}${t("已临时停用（重启后自动恢复）")}`
+                    : `${keyLabel(entry.keys, key.keyId)}${t("：")}${[t(failureLabel(key.lastFailure)) || t(key.state === "disabled" ? "已停用" : "冷却中"), formatRemaining(key.remainingMs)].filter(Boolean).join(" · ")}`}
                 </span>
               ))}
             </div>
@@ -1328,10 +1334,11 @@ function PoolRow({
       {testKey !== undefined ? <ProviderTestDialog entry={entry} keyId={testKey} onEditSubscription={() => onEdit()} onClose={() => setTestKey(undefined)} /> : null}
       {modelsOpen ? (
         <ProviderModelsDialog
+          key={entry.id}
           busy={busy !== null}
           entry={entry}
           onCancel={() => setModelsOpen(null)}
-          onSave={(models, defaultModel, sync) => void saveModels(models, defaultModel, sync)}
+          onSave={saveModels}
           syncOnOpen={modelsOpen === "sync"}
         />
       ) : null}
@@ -1340,7 +1347,7 @@ function PoolRow({
           busy={busy !== null}
           entry={entry}
           onCancel={() => setReasoningOpen(null)}
-          onSave={(modelMetadata, synced) => void saveReasoning(modelMetadata, synced)}
+          onSave={saveReasoning}
           syncOnOpen={reasoningOpen === "sync"}
           upstreamSync={metaSyncable}
         />
@@ -1428,7 +1435,7 @@ function AgentPicks({ payload, picked, onChange }: { payload: GatewayPayload | n
   );
 }
 
-type CatalogItem = { key: string; name: string; sub?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
+type CatalogItem = { key: string; name: string; sub?: string; search?: string; added?: boolean; icon?: ReactNode; onClick: () => void };
 
 /** 编辑时给哪些 Agent 用（#3030）：每个已接入 Agent 一个开关，改的是各自的「挑选」排除列表。 */
 function EditAgentPicks({ payload, busy, run, entry }: { payload: GatewayPayload | null; busy: string | null; run: Run; entry: GatewayPoolEntry }) {
@@ -1506,13 +1513,13 @@ function ProviderCatalog({
   const sponsors = useSponsorPresets();
   const presets = useMemo(() => gatewayPresets(sponsors), [sponsors]);
   const needle = query.trim().toLowerCase();
-  const hit = (...values: string[]) => !needle || values.some((value) => value.toLowerCase().includes(needle));
   const presetItems = (section: PresetSection): CatalogItem[] => presets
-    .filter((preset) => preset.section === section && hit(preset.name, preset.baseUrl))
+    .filter((preset) => preset.section === section)
     .map((preset) => ({
       key: preset.key,
       name: preset.name,
       sub: presetHost(preset.baseUrl),
+      search: preset.baseUrl,
       added: presetAdded(payload, preset),
       onClick: () => onPreset(preset),
     }));
@@ -1526,7 +1533,7 @@ function ProviderCatalog({
       { kind: "grok", name: "SuperGrok", sub: t("官方订阅"), supportsDirect: false },
     ] as Array<{ kind: AccountKind; name: string; sub: string; supportsDirect: boolean }>
   )
-    .filter((item) => (!directOnly || item.supportsDirect) && hit(item.name, t("订阅")))
+    .filter((item) => !directOnly || item.supportsDirect)
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1537,11 +1544,12 @@ function ProviderCatalog({
   // 与 ChatGPT 官方订阅一致：Codex 直连模式也保留 auth.json 导入（导入后可直接直连或在「Codex 登录身份」切换）；
   // Claude Code 直连模式不展示 ChatGPT auth.json（#3936）。
   const allowPasteAuthJson = Boolean(onPasteAuthJson) && (!directOnly || scope !== "claude");
-  if (allowPasteAuthJson && hit("ChatGPT auth.json", "auth.json", "token", "json", t("订阅"), t("粘贴导入"))) {
+  if (allowPasteAuthJson) {
     subscriptions.push({
       key: "login:paste-auth-json",
       name: "ChatGPT auth.json",
       sub: t("粘贴 auth.json / Token"),
+      search: t("粘贴导入"),
       added: false,
       onClick: onPasteAuthJson!,
     });
@@ -1549,7 +1557,6 @@ function ProviderCatalog({
   // 私有接口订阅（Cursor、Kiro、Zed 等）单独一节标成实验：冒用官方客户端身份，随时可能失效，不再新增。
   const experimentalSubscriptions: CatalogItem[] = directOnly ? [] : (payload?.subscriptions ?? [])
     .map((item) => ({ kind: `sub:${item.id}` as AccountKind, name: item.name }))
-    .filter((item) => hit(item.name, t("订阅"), t("实验")))
     .map((item) => ({
       key: `login:${item.kind}`,
       name: item.name,
@@ -1564,7 +1571,12 @@ function ProviderCatalog({
     { key: "relay", tabLabel: t("中转"), title: t("中转"), hint: t("一个密钥用多家模型"), items: presetItems("relay") },
     { key: "local", tabLabel: t("本机"), title: t("本机"), hint: t("本机运行的模型服务"), items: presetItems("local") },
     { key: "experimental", tabLabel: t("实验订阅"), title: t("实验订阅"), hint: t("冒用官方客户端身份调用未公开的接口，可能随时失效，也有账号被限制的风险；不再新增"), items: experimentalSubscriptions },
-  ].filter((section) => section.items.length);
+  ].map((section) => ({
+    ...section,
+    items: section.items.filter((item) => matchesManagementQuery([
+      section.tabLabel, section.title, item.name, item.sub ?? "", item.search ?? "", item.added ? t("已添加") : "",
+    ], needle)),
+  })).filter((section) => section.items.length);
 
   // 有搜索词时跨全部分类匹配，不锁死在某个分页里。
   const activeCategory = needle || !allSections.some((section) => section.key === category) ? "all" : category;
@@ -1575,6 +1587,12 @@ function ProviderCatalog({
   // Esc 栈：从这里打开的「导入…」在上面一层，Esc 先关导入，不会把整个添加流程关掉。
   const titleId = useId();
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
+  const searchInput = useRef<HTMLInputElement>(null);
+  const clearQuery = () => {
+    setQuery("");
+    searchInput.current?.focus({ preventScroll: true });
+  };
+  useEscapeLayer(Boolean(query), clearQuery);
 
   return createPortal(
     <div className="gw-modal-backdrop gw-portal" {...backdropProps}>
@@ -1590,23 +1608,25 @@ function ProviderCatalog({
           </div>
         </header>
         <div className="gw-catalog-toolbar">
-          <label className="gw-sheet-search gw-catalog-search">
+          <div className="gw-sheet-search gw-catalog-search">
             <Search className="h-4 w-4" />
-            <input autoFocus data-autofocus onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
-          </label>
+            <input aria-label={t("查找供应商…")} autoFocus data-autofocus ref={searchInput} onChange={(event) => setQuery(event.currentTarget.value)} placeholder={t("查找供应商…")} value={query} />
+            {query ? <button aria-label={t("清除搜索")} className="gw-icon-button" onClick={clearQuery} type="button"><X className="h-4 w-4" /></button> : null}
+          </div>
           <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
             <Plus className="h-3.5 w-3.5" />
             <span>{t("自定义配置")}</span>
           </button>
         </div>
         {allSections.length > 1 ? (
-          <div className="gw-catalog-tabs" role="tablist" aria-label={t("供应商分类")}>
+          <div className="gw-catalog-tabs" role="tablist" aria-label={t("供应商分类")} onKeyDown={onTabListKeyDown}>
             <button
               aria-selected={activeCategory === "all"}
               className="gw-catalog-tab"
               data-active={activeCategory === "all"}
-              onClick={() => setCategory("all")}
+              onClick={() => { setQuery(""); setCategory("all"); }}
               role="tab"
+              tabIndex={activeCategory === "all" ? 0 : -1}
               type="button"
             >
               {t("全部")}
@@ -1619,6 +1639,7 @@ function ProviderCatalog({
                 key={section.key}
                 onClick={() => { setQuery(""); setCategory(section.key); }}
                 role="tab"
+                tabIndex={activeCategory === section.key ? 0 : -1}
                 type="button"
               >
                 {section.tabLabel}
@@ -1652,10 +1673,12 @@ function ProviderCatalog({
                 <p>{tf("网关不能转发 {0} 的内置积分。可在「Agent 协作」中启用官方 CLI，直接委派任务。", [client])}</p>
                 <p>{t("若你有允许外部调用的独立 API，可用同一供应商接入多个 Agent。费用按 API 服务商的规则结算。")}</p>
               </> : <p>{t("没有匹配的供应商")}</p>}
-              <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
-                <Plus className="h-3.5 w-3.5" />
-                <span>{client ? t("接入独立 API") : t("自定义配置")}</span>
-              </button>
+              {client ? (
+                <button className="gw-catalog-custom-btn" disabled={busy !== null} onClick={() => onCustom(client)} type="button">
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>{t("接入独立 API")}</span>
+                </button>
+              ) : <button className="gw-text-button" onClick={clearQuery} type="button">{t("清除搜索")}</button>}
             </div>
           ) : null}
         </div>
@@ -1885,20 +1908,31 @@ export function PasteAuthJsonDialog({
 }) {
   const titleId = useId();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const readSequence = useRef(0);
+  const [reading, setReading] = useState(false);
   const [fileError, setFileError] = useState("");
+  const valid = useMemo(() => authJsonLooksLikeChatGptSubscription(value, true), [value]);
+  const canSubmit = busy === null && !reading && !fileError && valid;
+  useEffect(() => () => { readSequence.current += 1; }, []);
   const { backdropProps, dialogProps } = useModalShell<HTMLDivElement>({ onClose, labelledBy: titleId });
   const handleFileChange = async (file: File | undefined) => {
     if (!file) return;
+    const request = ++readSequence.current;
+    onChange("");
     setFileError("");
     if (file.size > 1024 * 1024) {
+      setReading(false);
       setFileError(t("文件超过 1 MB，请选择单个 auth.json 凭据文件。"));
       return;
     }
+    setReading(true);
     try {
       const content = await file.text();
-      onChange(content);
+      if (request === readSequence.current) onChange(content);
     } catch (error) {
-      setFileError(tf("读取文件失败：{0}", [String(error)]));
+      if (request === readSequence.current) setFileError(tf("读取文件失败：{0}", [String(error)]));
+    } finally {
+      if (request === readSequence.current) setReading(false);
     }
   };
   return createPortal(
@@ -1933,11 +1967,15 @@ export function PasteAuthJsonDialog({
               onClick={() => fileInputRef.current?.click()}
               type="button"
             >
-              {t("从文件读取…")}
+              {reading ? t("正在读取…") : t("从文件读取…")}
             </button>
           </div>
           {fileError ? <p className="gw-error" role="alert" style={{ margin: 0 }}>{fileError}</p> : null}
+          {!reading && !fileError && value.trim() && !valid ? (
+            <p className="gw-error" role="alert" style={{ margin: 0 }}>{t("支持完整 auth.json 或含 access_token / refresh_token 的 JSON")}</p>
+          ) : null}
           <textarea
+            disabled={busy !== null}
             rows={8}
             className="pf-mono"
             style={{ width: "100%", padding: 10, borderRadius: 8, border: "1px solid var(--border, #d4d4d8)", background: "var(--surface, transparent)", fontSize: 12 }}
@@ -1945,6 +1983,8 @@ export function PasteAuthJsonDialog({
             spellCheck={false}
             value={value}
             onChange={(event) => {
+              readSequence.current += 1;
+              setReading(false);
               if (fileError) setFileError("");
               onChange(event.currentTarget.value);
             }}
@@ -1952,7 +1992,7 @@ export function PasteAuthJsonDialog({
         </div>
         <footer className="pf-foot">
           <button className="cx-secondary" onClick={onClose} type="button">{t("取消")}</button>
-          <button className="cx-primary" disabled={busy !== null || !value.trim()} onClick={onSubmit} type="button">
+          <button className="cx-primary" disabled={!canSubmit} onClick={() => { if (canSubmit) onSubmit(); }} type="button">
             {busy === "add:paste-auth" ? t("导入中…") : t("导入账号")}
           </button>
         </footer>
