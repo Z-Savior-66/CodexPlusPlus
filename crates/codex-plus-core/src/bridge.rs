@@ -382,6 +382,31 @@ pub async fn capture_page_screenshot(
     Ok(bytes.len() as u64)
 }
 
+// 每个页面保持独立连接，多个窗口轮询时不必反复建立 WebSocket。
+pub(crate) struct ScriptSession(
+    CdpSession<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>>,
+);
+
+impl ScriptSession {
+    pub(crate) async fn connect(url: &str) -> anyhow::Result<Self> {
+        Ok(Self(CdpSession::new(connect_cdp_websocket(url).await?)))
+    }
+
+    pub(crate) async fn evaluate(&mut self, expression: &str) -> anyhow::Result<()> {
+        let response = self.0
+            .send_command(
+                next_message_id(),
+                "Runtime.evaluate",
+                runtime_evaluate_params(expression),
+            )
+            .await?;
+        if runtime_evaluate_result_is_false(&ensure_runtime_evaluate_succeeded(response)?) {
+            bail!("periodic Runtime.evaluate reported unavailable capability");
+        }
+        Ok(())
+    }
+}
+
 pub async fn run_periodic_evaluations<F>(
     websocket_url: &str,
     period: Duration,
@@ -390,25 +415,14 @@ pub async fn run_periodic_evaluations<F>(
 where
     F: FnMut() -> anyhow::Result<Option<String>>,
 {
-    let socket = connect_cdp_websocket(websocket_url).await?;
-    let mut session = CdpSession::new(socket);
+    let mut session = ScriptSession::connect(websocket_url).await?;
     let mut interval = tokio::time::interval(period);
     loop {
         interval.tick().await;
         let Some(expression) = next_expression()? else {
             return Ok(());
         };
-        let response = session
-            .send_command(
-                next_message_id(),
-                "Runtime.evaluate",
-                runtime_evaluate_params(&expression),
-            )
-            .await?;
-        let response = ensure_runtime_evaluate_succeeded(response)?;
-        if runtime_evaluate_result_is_false(&response) {
-            bail!("periodic Runtime.evaluate reported unavailable capability");
-        }
+        session.evaluate(&expression).await?;
     }
 }
 

@@ -1,9 +1,12 @@
 (() => {
   const installed = globalThis.__codexPlusSyncNativeFileChangeHints;
-  if (typeof installed === "function") return installed;
+  if (typeof installed === "function") {
+    if (installed.version === 2) return installed;
+    installed(false);
+  }
 
-  // 该实验会裁掉原生变更提示所需的完整差异。只在当前客户端还读得到它时覆盖。
-  const gateName = "codex-cot-turn-refactor";
+  // 26.1218 的会话订阅、输入框统计和回复卡片共用数字开关；旧版按名称读取。
+  const gateNames = ["3902577560", "codex-cot-turn-refactor"];
   const options = { disableExposureLog: true };
   const patches = new Map();
   const incompatible = new WeakSet();
@@ -27,13 +30,19 @@
       for (const id of Object.keys(runtime.c)) {
         const factory = runtime.m[id];
         if (typeof factory !== "function" || inspected.has(factory)) continue;
-        inspected.add(factory);
         const api = runtime.c[id]?.exports;
-        if (!api || !Object.hasOwn(api, "Q") || !Object.hasOwn(api, "q")) continue;
+        if (!api || runtime.c[id].loaded === false) continue;
+        if (!Object.hasOwn(api, "Q") || !Object.hasOwn(api, "q")) {
+          inspected.add(factory);
+          continue;
+        }
         const source = Function.prototype.toString.call(factory);
         if (!source.includes("itemDetailReaders") || !source.includes("setItemDetailsOpen")
-            || !source.includes("turnEntityKeys")) continue;
-        // 26.1215 的压缩导出。仅在会话模块特征和四个原生订阅接口都匹配时接入。
+            || !source.includes("turnEntityKeys")) {
+          inspected.add(factory);
+          continue;
+        }
+        // 只在四个订阅接口都就绪时接入，分块初始化未完成时留给下一次同步。
         const { q: turns, A: metadata, L: items, Q: details } = api;
         if ([turns, metadata, items, details].every(atom => typeof atom?.resolve === "function")) {
           return { turns, metadata, items, details };
@@ -126,20 +135,29 @@
     for (const [client, patch] of patches) {
       if (!active.has(client) || client.overrideAdapter !== patch.adapter) restore(client, patch);
     }
+    let status = "pending";
     for (const client of active) {
-      if (patches.has(client) || incompatible.has(client) || client.loadingStatus !== "Ready") continue;
+      if (patches.has(client) || client.loadingStatus !== "Ready") continue;
+      if (status === "pending") status = "unsupported";
+      if (incompatible.has(client)) continue;
       if (typeof client._setStatus !== "function" || typeof client.getFeatureGate !== "function" || !("overrideAdapter" in client)) continue;
       let patch;
       try {
-        const native = client.getFeatureGate(gateName, options);
-        if (native?.name !== gateName || native.value !== true) continue;
+        const enabledGates = gateNames.filter(name => {
+          const gate = client.getFeatureGate(name, options);
+          if (gate?.name !== name || gate.details?.reason?.endsWith("Unrecognized")) return false;
+          if (gate.value === false) status = "native";
+          return gate.value === true;
+        });
+        if (!enabledGates.length) continue;
         const previous = client.overrideAdapter;
         const adapter = new Proxy(Object.create(null), {
           get(_, key) {
             if (key === "getGateOverride") return (gate, ...args) => {
               const original = previous?.getGateOverride?.(gate, ...args);
-              if (gate?.name !== gateName || patches.get(client)?.adapter !== adapter) return original;
+              if (!gateNames.includes(gate?.name) || patches.get(client)?.adapter !== adapter) return original;
               const current = original ?? gate;
+              if (current.value !== true) return original;
               return { ...current, value: false, details: { ...current.details, reason: "LocalOverride" } };
             };
             const value = previous?.[key];
@@ -151,16 +169,21 @@
         patches.set(client, patch);
         // 清掉 SDK 缓存并通知聊天界面重读；不支持这个适配器的客户端立即退回原状。
         client._setStatus("Ready");
-        const effective = client.getFeatureGate(gateName, options);
-        if (effective?.value === false && effective.details?.reason === "LocalOverride") continue;
+        if (enabledGates.every(name => {
+          const effective = client.getFeatureGate(name, options);
+          return effective?.value === false && effective.details?.reason === "LocalOverride";
+        })) continue;
       } catch {}
       if (patch) {
         incompatible.add(client);
         if (patches.has(client) || client.overrideAdapter === patch.adapter) restore(client, patch);
       }
     }
+    sync.status = !sync.enabled ? "disabled" : patches.size ? "applied" : status;
+    return sync.status;
   }
 
+  sync.version = 2;
   globalThis.__codexPlusSyncNativeFileChangeHints = sync;
   return sync;
 })()

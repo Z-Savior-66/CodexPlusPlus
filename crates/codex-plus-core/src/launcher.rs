@@ -399,6 +399,7 @@ impl LaunchHandle {
         }
     }
 
+    /// 停止文件变更提示同步，并尝试还原本次启动中已接管的页面。
     pub async fn stop_native_file_change_hints(&self) {
         if let Some(runtime) = &self.native_file_change_hints {
             runtime.stop().await;
@@ -1276,9 +1277,14 @@ where
         });
         let native_file_change_hints = hooks
             .native_file_change_hints_settings_path()
-            .map(|path| {
-                LaunchScopedTask::start(|stop| {
-                    crate::native_file_change_hints::supervise(debug_port, path, stop)
+            .map(|_| {
+                let hooks = Arc::clone(&hooks);
+                LaunchScopedTask::start(move |stop| {
+                    crate::native_file_change_hints::supervise(
+                        debug_port,
+                        move || hooks.native_file_change_hints_settings_path(),
+                        stop,
+                    )
                 })
             });
         Ok(LaunchHandle {

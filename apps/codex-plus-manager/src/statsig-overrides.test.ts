@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { it } from "node:test";
-import { readFile } from "node:fs/promises";
+import { open, readFile } from "node:fs/promises";
 
 /**
  * 「Statsig 界面增强」。
@@ -273,9 +273,86 @@ async function runtime(
 async function nativeHintsRuntime(client: ReturnType<typeof fakeClient>) {
   const source = await readFile(NATIVE_HINTS_URL, "utf8");
   const page = { __STATSIG__: { firstInstance: client } };
-  const sync = new Function("globalThis", `return (${source});`)(page) as (enabled: boolean) => void;
+  const sync = new Function("globalThis", `return (${source});`)(page) as (enabled: boolean) => string;
   return { page, sync };
 }
+
+// 显式指定安装包时，从原生会话订阅追溯实际读取的开关，不执行归档里的代码。
+const hintsAsar = process.env.CODEX_PLUS_FILE_HINTS_ASAR;
+it("本机 Codex 的 deferTurnDiff 开关能被覆盖并还原", { skip: !hintsAsar }, async () => {
+  const archive = await open(hintsAsar!, "r");
+  try {
+    const header = Buffer.alloc(16);
+    await archive.read(header, 0, header.length, 0);
+    const index = Buffer.alloc(header.readUInt32LE(12));
+    await archive.read(index, 0, index.length, 16);
+    const assets: Record<string, { size: number; offset: string }> =
+      JSON.parse(index.toString()).files.webview?.files.assets?.files.async?.files;
+    assert.ok(assets, "请将 CODEX_PLUS_FILE_HINTS_ASAR 指向包含 webview 的归档");
+    for (const [name, entry] of Object.entries(assets)) {
+      if (!name.endsWith(".js")) continue;
+      const data = Buffer.alloc(entry.size);
+      await archive.read(data, 0, data.length, 8 + header.readUInt32LE(4) + Number(entry.offset));
+      if (!data.includes("itemDetailReaders") || !data.includes("deferTurnDiff:")) continue;
+      const source = data.toString();
+      const binding = /deferTurnDiff:\w+\((\w+)\.(\w+)\)/.exec(source);
+      assert.ok(binding, "原生会话订阅结构已变更");
+      const imports = source.slice(source.lastIndexOf(":(function(", binding.index), binding.index);
+      const moduleId = new RegExp(`\\b${binding[1]}=\\w+\\("(\\w+)"\\)`).exec(imports)?.[1];
+      assert.ok(moduleId, "找不到控制原生变更提示的模块");
+      const start = source.indexOf(`${moduleId}:(function(`);
+      assert.ok(start >= 0, "开关模块已移至其他分片");
+      const factory = source.slice(start, source.indexOf("}),", start));
+      const gate = /(\w+)=\w+\.u\([^;]*?,"(\d+)"\)&&"codex"===/.exec(factory);
+      assert.ok(gate && factory.includes(`${binding[2]}:${gate[1]}`), "请核对新版编程模式的开关读口");
+      const client = fakeClient({ [gate[2]]: true });
+      const { sync } = await nativeHintsRuntime(client);
+      sync(true);
+      assert.equal(client.checkGate(gate[2]), false, `未覆盖客户端实际读取的 ${gate[2]}`);
+      sync(false);
+      assert.equal(client.checkGate(gate[2]), true);
+      return;
+    }
+    assert.fail("找不到原生会话分片，请核对当前 Codex 版本");
+  } finally {
+    await archive.close();
+  }
+});
+
+it("26.1218 编程模式使用数字开关控制原生统计和文件卡片，关闭后恢复原值", async () => {
+  const client = fakeClient({ "3902577560": true, "3351901450": true });
+  const { sync } = await nativeHintsRuntime(client);
+  // 原生会话、输入框和回复卡片共用这一读口，旧版开关在这里不存在。
+  const deferTurnDiff = () => client.getFeatureGate("3902577560").value;
+  assert.equal(deferTurnDiff(), true);
+  sync(true);
+  assert.equal(deferTurnDiff(), false);
+  assert.equal(client.gate("3902577560")?.value, true);
+  assert.equal(client.checkGate("3351901450"), true);
+  assert.equal(sync(true), "applied");
+  assert.equal(client.emitted.length, 1);
+  assert.equal(sync(false), "disabled");
+  assert.equal(deferTurnDiff(), true);
+  assert.equal(client.emitted.length, 2);
+});
+
+it("新旧开关并存时一次同步，区分客户端未就绪、原生显示和缺少开关", async () => {
+  const legacy = "codex-cot-turn-refactor";
+  const client = fakeClient({ "3902577560": true, [legacy]: true });
+  const { sync } = await nativeHintsRuntime(client);
+  client.loadingStatus = "Loading";
+  assert.equal(sync(true), "pending");
+  client.loadingStatus = "Ready";
+  assert.equal(sync(true), "applied");
+  assert.equal(client.checkGate("3902577560"), false);
+  assert.equal(client.checkGate(legacy), false);
+  assert.equal(client.emitted.length, 1);
+  sync(false);
+  assert.equal(client.checkGate("3902577560"), true);
+  assert.equal(client.checkGate(legacy), true);
+  assert.equal((await nativeHintsRuntime(fakeClient({ "3902577560": false }))).sync(true), "native");
+  assert.equal((await nativeHintsRuntime(fakeClient())).sync(true), "unsupported");
+});
 
 it("没有增强脚本和资源清单时仍能恢复文件变更提示，关闭后还原适配器", async () => {
   const target = "codex-cot-turn-refactor";

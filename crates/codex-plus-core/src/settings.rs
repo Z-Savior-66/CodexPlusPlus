@@ -1487,7 +1487,7 @@ pub struct BackendSettings {
         default = "default_auto_takeover_when_active"
     )]
     pub codex_app_auto_takeover_when_active: String,
-    #[serde(rename = "codexAppNativeFileChangeHints", default = "default_true")]
+    #[serde(rename = "codexAppNativeFileChangeHints", default = "default_native_file_change_hints")]
     pub codex_app_native_file_change_hints: bool,
     #[serde(rename = "codexExtraArgs", default)]
     pub codex_extra_args: Vec<String>,
@@ -2135,7 +2135,7 @@ impl Default for BackendSettings {
             codex_app_path: String::new(),
             codex_app_auto_takeover: false,
             codex_app_auto_takeover_when_active: default_auto_takeover_when_active(),
-            codex_app_native_file_change_hints: true,
+            codex_app_native_file_change_hints: default_native_file_change_hints(),
             codex_extra_args: Vec::new(),
             provider_sync_enabled: false,
             session_index_repair_enabled: default_session_index_repair_enabled(),
@@ -2775,6 +2775,10 @@ pub fn clamp_stepwise_timeout_ms(value: u64) -> u64 {
 }
 
 pub fn default_true() -> bool {
+    true
+}
+
+fn default_native_file_change_hints() -> bool {
     true
 }
 
@@ -4073,11 +4077,11 @@ impl SettingsStore {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct Preference {
-            #[serde(default = "default_true")]
+            #[serde(default = "default_native_file_change_hints")]
             codex_app_native_file_change_hints: bool,
         }
         let Some(contents) = self.read_contents()? else {
-            return Ok(true);
+            return Ok(default_native_file_change_hints());
         };
         Ok(serde_json::from_str::<Preference>(&contents)?.codex_app_native_file_change_hints)
     }
@@ -8757,7 +8761,7 @@ goals = true
     }
 
     #[test]
-    fn native_file_change_hints_are_opt_in_and_round_trip() {
+    fn native_file_change_hints_default_on_and_round_trip() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("settings.json");
         let store = SettingsStore::new(path.clone());
