@@ -8,7 +8,7 @@
     {
       "name": "01-i18n-en.generated.js",
       "description": "注入页英文词典与模式表（由 assemble-inject-i18n.mjs 生成）",
-      "lines": 3433
+      "lines": 3483
     },
     {
       "name": "01-i18n-tw.generated.js",
@@ -33,7 +33,7 @@
     {
       "name": "10-style.js",
       "description": "样式注入、默认设置、后端设置映射、梦皮主题变量与持久化",
-      "lines": 3630
+      "lines": 3632
     },
     {
       "name": "20-menu.js",
@@ -288,7 +288,7 @@
     {
       "name": "96-daily-ui.js",
       "description": "新任务偏好、侧栏显示项目与消息书签",
-      "lines": 848
+      "lines": 852
     },
     {
       "name": "96-dream-skin-page.js",
@@ -298,7 +298,7 @@
     {
       "name": "96-builtin-extensions.js",
       "description": "内置拓展：自带功能挂到拓展内核（可停用、可被 replaces 顶替）、多开身份提示、会话标题中间件",
-      "lines": 558
+      "lines": 570
     },
     {
       "name": "96-project-picker.js",

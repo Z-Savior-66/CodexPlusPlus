@@ -1022,7 +1022,7 @@
     "Codex 与 Codex++ 之间改用 WebSocket 长连接，延迟更低。只建议上游是 ChatGPT 官方账号或 OpenAI API 时打开；第三方中转常不保留连接内的上下文，会导致工具调用后丢上下文。关着时走 HTTP，与 2.6 一致。新连接生效。": "Codex talks to Codex++ over a long-lived WebSocket for lower latency. Only recommended when the upstream is a ChatGPT account or the OpenAI API; third-party relays often don't keep per-connection context, which loses context after tool calls. When off, Codex uses HTTP as in 2.6. Applies to new connections.",
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex will restore the settings from before connecting to Local Service. Changes to be reverted are shown below.",
     "Codex 会话身份": "Codex session identity",
-    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here.",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。模型支持 Persistent 时，它不在滑块刻度上：把滑块拖过最右端并停住约 1 秒即可选中。": "The reasoning level menu in Codex Settings → General is gated by Statsig flag 3693343337; in API Key mode you can configure it directly here. If the model supports Persistent, it is not a slider stop: drag the slider past its right end and hold for about 1 second to select it.",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex pushes a remote default on startup when unset; once written here, config.toml takes precedence.",
     "Codex 启动时总是把它推成关闭；要开必须在这里写入（写进 config.toml 的值优先）。": "Codex always pushes this off on startup; to enable it, write it here (config.toml takes precedence).",
     "Codex 和工作使用额度已用完": "Codex and work usage limit reached",
@@ -1224,6 +1224,8 @@
     "· 有未保存的修改": "· Unsaved changes",
     "· 输出已截断": "· Output truncated",
     "…（只显示最后一段）": "… (showing last section only)",
+    "› 项目分组": "› Project groups",
+    "⌄ 项目分组": "⌄ Project groups",
     "◉  选择项目": "◉  Select project",
     "⚠ 未经 Codex++ 审核，作者可以在新版本里加入任意代码。只安装你信任的作者的拓展。": "⚠ Not reviewed by Codex++. Authors can add arbitrary code in future updates. Only install extensions from authors you trust.",
     "【新增】": "[New]",
@@ -1282,6 +1284,7 @@
     "不归属项目": "No project",
     "不扫描宿主机全局技能目录，加快启动或隔离环境。": "Skip scanning global host Skill directories for faster startup or isolation.",
     "不指定": "Unspecified",
+    "不支持当前本地存储结构": "Current local storage format is not supported",
     "不登录 ChatGPT，用供应商的 API Key。": "No ChatGPT sign-in; uses your provider's API key.",
     "不覆盖": "Default",
     "不覆盖（用原值）": "Default (no override)",
@@ -1696,6 +1699,7 @@
     "取消保存": "Cancel save",
     "取消即中断": "Cancel as Interrupt",
     "取消本轮结束后的自动保存": "Cancel saving at the end of this turn",
+    "取消标记": "Unmark",
     "取消登录": "Cancel sign-in",
     "取消等待": "Stop waiting",
     "取消请求直接触发中断，不再等当前步骤跑完。": "Treat cancel requests as immediate interrupts instead of waiting for the current step.",
@@ -2051,6 +2055,8 @@
     "已保存分配方式。": "Distribution saved.",
     "已保存机器人": "Robot configured",
     "已保存的 Key 只显示首尾几位；选中哪一把，保存后 Codex 就用哪一把。": "Saved keys show only the first and last few characters; whichever key is selected will be used by Codex after saving.",
+    "已保存重置请求，下一条消息开启新会话，原历史保留。": "Reset saved; the next message will start a new session while preserving history.",
+    "已保存，下一条微信消息生效。": "Saved; takes effect on the next WeChat message.",
     "已保存，新建本地项目会使用此目录。": "Saved. New local projects will use this directory.",
     "已保存，留空保留": "Saved. Leave blank to keep it.",
     "已保存，重启 Codex 后生效。": "Saved. Restart Codex to apply the change.",
@@ -2203,6 +2209,7 @@
     "当前没有可用于聚合的供应商。仅支持直连模式的供应商不会经本地服务转发，切到「直连」后可点「使用」。": "No aggregate-capable providers available. Direct-only providers bypass Local Service—switch to Direct and click Use.",
     "当前没有可用模型，请检查供应商配置。": "No available models found. Check your provider configuration.",
     "当前没有可直接直连的供应商。仅支持聚合模式的供应商需经本地服务转发或转换协议，切到「聚合」后即可启用。": "No direct-capable providers available. Aggregate-only providers require Local Service for forwarding or protocol conversion—switch to Aggregate to enable them.",
+    "当前没有待确认的微信二维码。": "There is no WeChat QR code waiting for confirmation.",
     "当前版本不兼容": "Incompatible with current version",
     "当前版本不支持这种类型，Codex 会跳过": "Unsupported hook type in this version; Codex will skip it",
     "当前环境不支持麦克风录音": "Microphone recording is not supported in this environment",
@@ -2229,11 +2236,16 @@
     "待重载物化": "Reload to Materialize",
     "待验收": "In review",
     "微信会话同步": "WeChat session sync",
+    "微信已确认登录，但网关未返回完整凭据。": "WeChat confirmed sign-in, but the gateway did not return complete credentials.",
     "微信扫码登录": "WeChat QR login",
     "微信扫码登录成功，正在启动连接。": "WeChat QR sign-in succeeded; starting connection.",
+    "微信登录二维码已更新，请使用当前二维码。": "The WeChat sign-in QR code was updated. Use the current QR code.",
+    "微信登录成功，但连接运行锁已损坏。": "WeChat sign-in succeeded, but the connection lock is damaged.",
     "微信连接": "WeChat Connect",
+    "微信连接已停止。": "WeChat connection stopped.",
     "微信连接操作失败": "WeChat connection action failed",
     "微信连接未启动。": "WeChat connection is not running.",
+    "微信连接正在启动。": "WeChat connection is starting.",
     "微信连接由 Codex++ 管理工具托管：Codex 没开着也能在微信里发消息给 Codex。": "WeChat connection is hosted by Codex++ Manager: you can message Codex from WeChat even when Codex is closed.",
     "微信里发起的会话及时出现在 Codex 桌面会话列表，并归到对应项目": "Makes sessions started from WeChat show up in the Codex desktop session list under the right project",
     "微信里的新会话用这个模型；推理强度跟着模型走。": "New WeChat sessions use this model; reasoning effort follows the model.",
@@ -2328,6 +2340,7 @@
     "拓展已安装，尚未启用，可在「本地」里启用。": "Extension installed but not enabled yet. Enable it under Local.",
     "拓展市场排序": "Sort extension market",
     "拓展广场预览与介绍：": "Extension marketplace preview and description:",
+    "拓展开关没有保存": "Extension switch was not saved",
     "拓展必须提供 apply(ctx) 函数": "Extension must provide an apply(ctx) function",
     "拓展总开关已关闭，配套拓展包不会运行。": "Extensions are turned off globally, so the companion extension will not run.",
     "拓展想问你": "Extension asks",
@@ -2633,6 +2646,9 @@
     "未打开": "Closed",
     "未找到 npm：只能导入本地目录，或不需要额外依赖的 git 仓库。": "npm not found: you can only import local directories, or git repositories without extra dependencies.",
     "未找到书签对应的消息，请确认原会话仍可用": "Bookmarked message not found. Check that the original conversation is still available",
+    "未找到可导出的用户或助手消息": "No user or assistant messages to export",
+    "未找到对应会话": "Chat not found",
+    "未找到对应会话的当前分片": "Current segment for this chat was not found",
     "未找到已物化的 openai-bundled 清单路径，请先解锁前置开关并重载页面。": "Materialized openai-bundled manifest path not found. Unlock prerequisites and reload the page first.",
     "未找到模型": "No models found",
     "未找到此待创建会话的原生关闭入口，请使用原生会话菜单": "Native close action not found for this pending conversation. Please use the native session menu",
@@ -2656,6 +2672,7 @@
     "未读取": "Unread",
     "未连接": "Disconnected",
     "未配置": "Not configured",
+    "未配置本地 Codex 数据库": "Local Codex database is not configured",
     "本地": "Local",
     "本地 SenseVoice（离线）": "Local SenseVoice (offline)",
     "本地会话库共享压缩": "Shared Local Session DB Compression",
@@ -2667,6 +2684,7 @@
     "本地守护进程自动启动": "Auto-Start Local Daemon",
     "本地定时任务": "Local Scheduled Tasks",
     "本地实时帧采集": "Local Realtime Frame Capture",
+    "本地导出仅支持本机会话": "Local export only supports chats on this computer",
     "本地服务": "Local service",
     "本地服务不要求认证时可留空。": "Leave blank if the local service does not require authentication.",
     "本地服务连接准备超时，请重新发送": "Timed out preparing the Local Service connection. Please resend.",
@@ -2714,6 +2732,7 @@
     "查看直连供应商列表，点任一家「使用」即可直接切换过去": "View direct providers and click Use on any provider to switch directly",
     "查看聚合供应商列表，确认后点「切换到聚合」即可接入本地服务": "View aggregate providers, then click Switch to aggregate to connect to Local Service",
     "标签": "Tags",
+    "标记": "Mark",
     "标识符": "Identifier",
     "标题": "Title",
     "校验或重新下载": "Verify or re-download",
@@ -2771,6 +2790,7 @@
     "正在停止": "Stopping",
     "正在停止。已经撤销的操作不会自动重做，原对话会保留。": "Stopping. Already undone actions will not be redone, and the original conversation will be kept.",
     "正在停止回退，等待确认回滚轮次。已经撤销的操作不会自动重做。": "Stopping rollback. Waiting for the rollback turn to stop. Changes already undone will stay undone.",
+    "正在停止微信连接。": "Stopping the WeChat connection.",
     "正在写入前置 Statsig 与实验开关…": "Writing prerequisite Statsig and experimental flags…",
     "正在准备…": "Preparing…",
     "正在准备安装…": "Preparing installation…",
@@ -3136,6 +3156,7 @@
     "至少填一个模型": "Enter at least one model",
     "获取": "Fetch",
     "获取中…": "Fetching…",
+    "获取或检查登录状态失败，请刷新二维码重试。": "Failed to fetch or check sign-in status. Refresh the QR code and try again.",
     "补丁号 +1": "Patch version +1",
     "补丁流式事件": "Patch Streaming Events",
     "被限流": "Rate limited",
@@ -3216,6 +3237,7 @@
     "请先安装 GitHub CLI，再运行 gh auth login 登录": "Install GitHub CLI, then run gh auth login.",
     "请先安装皮肤拓展": "Install the skin extension first.",
     "请先开启实验性轮次回退，原对话保留。": "Enable experimental turn rollback first; original conversation kept.",
+    "请先扫码登录微信。": "Sign in to WeChat with the QR code first.",
     "请先确认皮肤操作": "Confirm the skin action first.",
     "请先等待当前回复结束，再应用上下文配置": "Please wait for the current response to finish before applying the context configuration",
     "请先结束原生语音输入": "Please stop native Dictation first",
@@ -3228,6 +3250,7 @@
     "请填写名称": "Enter a name",
     "请填写机器人 Webhook。": "Please enter the bot webhook URL.",
     "请填写语音模型。": "Please enter a speech model.",
+    "请填写需要重置的微信联系人 ID": "Enter the WeChat contact ID to reset",
     "请填写需要重置的微信联系人 ID。": "Please enter the WeChat contact ID to reset.",
     "请填整数": "Enter an integer",
     "请安装 Codex App（自带 Node）或 Node.js 后再导入。": "Install the Codex app (includes Node) or Node.js before importing.",
@@ -3282,6 +3305,7 @@
     "账号与订阅": "Accounts & subscriptions",
     "账号偏好控制": "Account preference",
     "账号服务离线时允许个人账号新建聊天": "Start personal chats when the account service is unreachable",
+    "账号设置尚未保存，请保存后重试": "Account settings are not saved yet. Save them and try again",
     "资源": "Asset",
     "赞助商推荐：支持 Codex++ 的服务": "Sponsors: services that support Codex++",
     "走 Realtime 后端的语音对话，需要官方登录。": "Voice conversation via the Realtime backend (requires official sign-in).",
@@ -4216,6 +4240,32 @@
     [/^项目目录不存在：(.+)$/, "Project directory does not exist: $1"],
     [/^(.+)（(项目目录为空|项目目录必须是绝对路径|项目目录不能包含 \.\.|项目目录不存在：.+)）$/, "$1 ($2)"],
     [/^(\d+) 条$/, "$1 hook(s)"],
+    [/^取消标记 (.+)$/, "Unmark $1"],
+    [/^标记 (.+)$/, "Mark $1"],
+    [/^移动 (.+)$/, "Move $1"],
+    [/^([›⌄]) (.+) \((\d+)\)$/, "$1 $2 ($3)"],
+    [/^读取 rollout 失败：(.+)$/, "Failed to read rollout: $1"],
+    [/^已导出为 Markdown：(.+)$/, "Exported as Markdown: $1"],
+    [/^历史不完整，缺少前序分片 (.+)，序号 (\d+) 之前的记录未导出。已导出可读取的部分：(.+)$/, "History is incomplete; earlier segment $1 is missing. Records before ordinal $2 were not exported. Exported the readable part: $3"],
+    [/^历史不完整，缺少前序分片 (.+)，更早的记录未导出。已导出可读取的部分：(.+)$/, "History is incomplete; earlier segment $1 is missing. Earlier records were not exported. Exported the readable part: $2"],
+    [/^历史不完整，缺少前序分片 (.+)，序号 (\d+) 之前的记录未导出。$/, "History is incomplete; earlier segment $1 is missing. Records before ordinal $2 were not exported."],
+    [/^历史不完整，缺少前序分片 (.+)，更早的记录未导出。$/, "History is incomplete; earlier segment $1 is missing. Earlier records were not exported."],
+    [/^(.+) \(不可用\)$/, "$1 (Unavailable)"],
+    [/^(.+) \(当前值\)$/, "$1 (Current value)"],
+    [/^未知操作：(.+)$/, "Unknown action: $1"],
+    [/^查询微信扫码状态失败：(.+)$/, "Failed to check WeChat QR status: $1"],
+    [/^生成微信登录二维码失败：(.+)$/, "Failed to generate the WeChat sign-in QR code: $1"],
+    [/^微信登录成功，但读取连接设置失败：(.+)$/, "WeChat sign-in succeeded, but reading connection settings failed: $1"],
+    [/^微信登录成功，但保存连接凭据失败：(.+)$/, "WeChat sign-in succeeded, but saving connection credentials failed: $1"],
+    [/^微信登录成功，但旧连接退出异常：(.+)$/, "WeChat sign-in succeeded, but the previous connection did not exit cleanly: $1"],
+    [/^微信登录成功，但启动连接失败：(.+)$/, "WeChat sign-in succeeded, but starting the connection failed: $1"],
+    [/^保存微信连接设置失败：(.+)$/, "Failed to save WeChat connection settings: $1"],
+    [/^启动微信连接失败：(.+)$/, "Failed to start the WeChat connection: $1"],
+    [/^已请求停止微信连接，但保存设置失败，下次启动时可能自动连接：(.+)$/, "Stop requested, but saving settings failed. The connection may start automatically next time: $1"],
+    [/^保存重置请求失败：(.+)$/, "Failed to save the reset request: $1"],
+    [/^读取微信连接设置失败：(.+)$/, "Failed to read WeChat connection settings: $1"],
+    [/^无法读取当前工作目录：(.+)$/, "Could not read the current working directory: $1"],
+    [/^读取微信连接项目失败：(.+)$/, "Failed to read WeChat connection projects: $1"],
     [/^打开日志位置失败：(.+)$/, "Failed to open the log location: $1"],
     [/^Codex 钩子配置未能同步：(.+)$/, "Could not sync Codex hooks: $1"],
     [/^读取 AI 体检配置失败：(.+)$/, "Failed to load AI diagnostic settings: $1"],
@@ -4462,7 +4512,7 @@
     "Codex 会恢复接入本地服务之前的设置，下面是要改回的内容。": "Codex 會恢復接入本機服務之前的設定，下面是要改回的內容。",
     "Codex 会话身份": "Codex 會話身份",
     "Codex 全局状态拒绝写入 electron-persisted-atom-state": "Codex 全域性狀態拒絕寫入 electron-persisted-atom-state",
-    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。": "Codex 原生「設定 → 一般」中的推理檔位選單受 Statsig 開關 3693343337 控制，API Key 模式下可直接在這裡設定。",
+    "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。模型支持 Persistent 时，它不在滑块刻度上：把滑块拖过最右端并停住约 1 秒即可选中。": "Codex 原生「設定 → 一般」中的推理檔位選單受 Statsig 開關 3693343337 控制，API Key 模式下可直接在這裡設定。模型支援 Persistent 時，它不在滑桿刻度上：把滑桿拖過最右端並停住約 1 秒即可選取。",
     "Codex 启动参数": "Codex 啟動引數",
     "Codex 启动参数：{0}": "Codex 啟動引數：{0}",
     "Codex 启动时会按远程开关推送默认值，没写过时以推送为准；在这里写入后以 config.toml 为准。": "Codex 啟動時會按遠端開關推送預設值，沒寫過時以推送為準；在這裡寫入後以 config.toml 為準。",
@@ -8974,11 +9024,13 @@ function buildExtensionShareMarkdown({ name, repo, description, version }, engli
         background: var(--color-secondary-ghost-hover, var(--codex-plus-bg-selected));
       }
       button[data-codex-plus-more] {
-        display: flex; justify-content: flex-start; align-items: center; width: 100%; text-align: start;
-        padding-inline-start: var(--plus-menu-inset, 12px);
+        display: grid !important; grid-template-columns: minmax(0, 1fr);
+        align-items: center; width: 100% !important; box-sizing: border-box;
+        text-align: start !important; padding-inline-start: var(--plus-menu-inset, 12px) !important;
       }
       button[data-codex-plus-more] > span {
-        display: flex; flex: 1; justify-content: flex-start; gap: var(--plus-menu-gap, 8px);
+        display: grid !important; grid-template-columns: 16px minmax(0, 1fr);
+        justify-self: stretch; align-items: center; column-gap: var(--plus-menu-gap, 8px) !important;
       }
       .sidebar-navigation[style*="--codex-plus-sidebar-rows"]:has([data-codex-plus-customize]) {
         --sidebar-customization-row-count: var(--codex-plus-sidebar-rows) !important;
@@ -57909,7 +57961,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       description: "控制模型选择器里开放的推理强度列表（26.1201 新增 ultra 与 persistent 两档）。",
       kind: "efforts",
       defaultValue: ["low", "medium", "high", "xhigh", "ultra", "persistent"],
-      hint: "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。",
+      hint: "Codex 原生「设置 → 常规」中的推理档位菜单受 Statsig 开关 3693343337 控制，API Key 模式下可直接在此配置。模型支持 Persistent 时，它不在滑块刻度上：把滑块拖过最右端并停住约 1 秒即可选中。",
     },
     {
       group: "模型与推理",
@@ -63055,10 +63107,14 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
     const result = new Map(), roots = new Map(), seen = new Set();
     const normalize = raw => {
       if (typeof raw !== "string" || !/^(?:\/|[A-Za-z]:[\\/])/.test(raw) || /[\x00-\x1f]/.test(raw)) return "";
-      const path = raw.replace(/\\/g, "/").replace(/\/+$/, "");
+      // 去掉末尾斜杠后盘符根目录只剩 `C:`，大小写折叠也依赖盘符后的斜杠。
+      let path = raw.replace(/\\/g, "/");
+      if (path !== "/") path = path.replace(/\/+$/, "");
+      if (/^[A-Za-z]:$/.test(path)) path += "/";
       if (!path || path.startsWith("//") || path.split("/").some(p => p === ".." || p === ".")) return "";
       return /^[A-Za-z]:\//.test(path) ? path.toLowerCase() : path;
     };
+    const folderName = path => path === "/" ? "/" : (path.split("/").filter(Boolean).at(-1) || path);
     for (const p of projects) {
       const id = p?.projectId || p?.id;
       if (typeof id !== "string" || !id || p.archived || (p.hostId && p.hostId !== "local")) continue;
@@ -63066,7 +63122,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       if (!paths.length) continue;
       const key = "p:" + id;
       for (const path of paths) roots.set(path, roots.has(path) && roots.get(path) !== key ? null : key);
-      result.set(key, { key, label: String(p.name || p.label || paths[0].split("/").at(-1)), path: paths[0], threads: [] });
+      result.set(key, { key, label: String(p.name || p.label || folderName(paths[0])), path: paths[0], threads: [] });
     }
     for (const t of threads) {
       const thread = normalizedCodexThreadUuid(t?.id);
@@ -63078,7 +63134,7 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       // 原生无项目会话可能各有一个自动生成的工作目录，不将它们变成几百个空项目。
       if (!known && (known === null || (t.source === "vscode" && t.originator === "Codex Desktop"))) continue;
       const key = known || "d:" + path;
-      if (!result.has(key)) result.set(key, { key, label: path.split("/").at(-1), path, threads: [] });
+      if (!result.has(key)) result.set(key, { key, label: folderName(path), path, threads: [] });
       const title = String(t.name || t.preview || "").trim().split(/\r?\n/)[0].slice(0, 100);
       result.get(key).threads.push({ thread, title: title || thread.slice(0, 8) });
       seen.add(thread);
@@ -64376,15 +64432,12 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
           resolveRuntime: codexRspackRuntime,
           options() {
             const s = codexPlusBackendSettings;
-            const profile = s.activeRelayProfilePublic;
             return {
               manual: s.codexAppPredictionManual === true,
               cache: s.codexAppPredictionCache === true,
               source: s.modelCatalogSourceIdentity,
               compact: s.codexAppPredictionCompact === true,
-              managed: s.relayProfilesEnabled === true && profile?.aggregate === false &&
-                ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
-                s.activeRelayCodexProvider === s.nativePredictionsProvider,
+              managed: codexPlusNativePredictionCompactManaged(s),
             };
           },
         });
@@ -64396,6 +64449,21 @@ ${entry.proxy ?? ""}${access}${active}${revision}`)}`;
       { id: "native-browser-identification", name: "原生 Edge / Chrome 请求标识兼容" },
       { id: "standalone-quota-unlock", name: "官方额度解锁" },
     ];
+  }
+
+  /** 精简预测只走 Codex++ 管理的单一 Responses 供应商。模型路由会把请求转到别的供应商，后端会拒绝。 */
+  function codexPlusNativePredictionCompactManaged(settings) {
+    const profile = settings?.activeRelayProfilePublic;
+    const profiles = Array.isArray(settings?.relayProfiles) ? settings.relayProfiles : [];
+    const activeId = settings?.activeRelayId || profile?.id;
+    const active = profiles.find((entry) => entry?.id === activeId);
+    const routes = Array.isArray(active?.modelRoutes) ? active.modelRoutes : [];
+    const routed = routes.some((route) =>
+      String(route?.model || "").trim() && String(route?.targetRelayId || "").trim());
+    return settings?.relayProfilesEnabled === true && profile?.aggregate === false &&
+      ["pureApi", "mixedApi"].includes(profile.relayMode) && profile.protocol === "responses" &&
+      settings.activeRelayCodexProvider === settings.nativePredictionsProvider &&
+      active != null && !routed;
   }
 
   /** 下发的停用 / 顶替状态：{ disabled: [id], replacedBy: { id: 拓展 key } }。 */

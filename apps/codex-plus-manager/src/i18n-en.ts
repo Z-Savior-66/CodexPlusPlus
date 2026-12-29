@@ -1380,6 +1380,9 @@ export const EN_PLAIN: Record<string, string> = {
   "皮肤": "Skin",
   "应用与入口": "App and entry",
   "已手动指定": "Set manually",
+  "Codex 启动代理": "Codex launch proxy",
+  "仅用于从 Codex++ 启动的 Codex 及其子进程。填写可用的 HTTP(S) 代理地址，留空沿用原网络设置。完全退出并重新启动 Codex 后生效。": "Applies only to Codex launched by Codex++ and its child processes. Enter a working HTTP(S) proxy or leave blank to keep your network settings. Fully quit and restart Codex to apply.",
+  "代理未保存。请填写 http://主机:端口 或 https://主机:端口，不含账号、密码或路径。": "Proxy not saved. Enter http://host:port or https://host:port without credentials or a path.",
   "额外启动参数": "Extra launch arguments",
   "启动 Codex App 时追加的命令行参数": "Command-line arguments added when launching the Codex app",
   "对话": "Conversation",
@@ -3307,8 +3310,8 @@ export const EN_PLAIN: Record<string, string> = {
   "启动前检查会话数据库中缺失的消息投影并补齐；只增不改，不会改写会话归属。运行期间每 30 分钟复查索引。保存设置后生效。":
     "Scans the session database before launch and backfills missing message projections; append-only and never rewrites thread ownership. Re-checks the index every 30 minutes while running. Applies after saving settings.",
   "切换供应商时同步会话归属": "Sync thread ownership when switching providers",
-  "启动前把历史会话的供应商归属批量改写到当前供应商，让不同供应商名下的会话归入当前列表。只改写归属，不删除会话。保存设置后生效。":
-    "Rewrites the provider ownership of historical threads to the current provider before launch, so threads from other providers appear in the current list. Ownership only; no threads are deleted. Applies after saving settings.",
+  "启动前将未压缩的会话归入当前供应商。含压缩分片的会话保持原归属，可在「修复与维护」中手动运行「修复历史会话」。":
+    "Assigns uncompressed threads to the current provider before launch. Threads with compressed segments keep their provider until you run Repair historical sessions under Repair and maintenance.",
   "纯 API 模式禁用 Work 视图": "Disable Work view in Pure API mode",
   "Work 视图要求 ChatGPT 账号身份，纯 API Key 下发送消息会报 Work browser access requires an authenticated account。开启后每次启动 Codex 前把详情模式写回 Codex；重新启动 Codex 后生效。": "Work view requires a ChatGPT account identity; with a Pure API key, sending a message fails with \"Work browser access requires an authenticated account\". When enabled, the detail mode is switched back to Codex before each launch. Restart Codex to apply.",
   "自动审批模型": "Auto-review model",

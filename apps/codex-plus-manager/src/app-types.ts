@@ -84,6 +84,7 @@ export type BackendSettings = WhaleBalanceSettings & {
   claudeAppExtensions?: boolean;
   claudeDesktopLocal?: ClaudeLocalConfig;
   codexExtraArgs: string[];
+  codexLaunchProxy: string;
   dictation: DictationSettings;
   webSearch: WebSearchSettings;
   providerSyncEnabled: boolean;
