@@ -1494,6 +1494,18 @@ fn launch_env_after_codex_stopped(
 /// 启动 Codex 桌面端时需要透传的额外环境变量（兼容服务 + 可选跳过云会话连接，#3435）。
 fn codex_launch_env(settings: &BackendSettings, app_dir: &Path, home: &Path) -> Vec<(&'static str, String)> {
     let mut env = chatgpt_compat_launch_env(settings, app_dir, home);
+    #[cfg(windows)]
+    if settings.codex_browser_proxy_enabled {
+        match crate::browser_repl_proxy::launch_env(&settings.codex_launch_proxy) {
+            Ok(entry) => env.extend(entry),
+            Err(error) => {
+                let _ = crate::diagnostic_log::append_diagnostic_log(
+                    "launcher.browser_proxy_unavailable",
+                    serde_json::json!({"error": error.to_string()}),
+                );
+            }
+        }
+    }
     // app-server 不读 Chromium 参数。沿用各平台的子进程环境传递和 NO_PROXY 回环豁免。
     if let Ok(proxy) = crate::proxy::codex_launch_proxy(&settings.codex_launch_proxy)
         && !proxy.is_empty()
@@ -1537,7 +1549,9 @@ fn chatgpt_compat_launch_args(settings: &BackendSettings, home: &Path) -> Vec<St
 }
 
 fn should_start_isolated_quota_gate(settings: &BackendSettings) -> bool {
-    !settings.enhancements_enabled && settings.codex_app_standalone_quota_unlock
+    // 独立门禁脚本不在 renderer bundle 中。增强总开关打开时也必须启动，
+    // 否则设置页显示已开启，Codex 页面却完全没有额度解锁注入。
+    settings.codex_app_standalone_quota_unlock
 }
 
 fn relay_protocol_proxy_enabled(settings: &BackendSettings) -> bool {
@@ -10209,7 +10223,7 @@ mod tests {
     }
 
     #[test]
-    fn standalone_quota_unlock_is_opt_in_and_does_not_duplicate_full_enhancements() {
+    fn standalone_quota_unlock_starts_the_gate_regardless_of_enhancements() {
         let mut settings = BackendSettings::default();
         for enhancements in [false, true] {
             for standalone in [false, true] {
@@ -10217,7 +10231,7 @@ mod tests {
                 settings.codex_app_standalone_quota_unlock = standalone;
                 assert_eq!(
                     should_start_isolated_quota_gate(&settings),
-                    !enhancements && standalone
+                    standalone
                 );
             }
         }

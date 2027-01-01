@@ -21,6 +21,95 @@ use codex_plus_core::settings::{
     BackendSettings, RelayMode, RelayModelRoute, RelayProfile, RelayProtocol,
 };
 
+#[test]
+fn hook_groups_survive_config_recovery_and_resync() {
+    use codex_plus_core::extension_hooks::sync_config_text;
+    use codex_plus_core::relay_config::normalize_config_text;
+
+    let exe = std::path::Path::new("fixture/codex-plus-plus.exe");
+    let events = ["Stop", "PostModelRequest"];
+    let original = sync_config_text("[hooks]\n", exe, &events).unwrap();
+    let mut snapshot = String::from("[hooks]\n");
+    for event in events {
+        let header = format!("[[hooks.{event}]]");
+        assert!(original.contains(&header));
+        snapshot.push_str(&format!("{header}\n"));
+    }
+    snapshot.push_str("[features]\ngoals = true\n");
+    for event in events {
+        let child = format!("[[hooks.{event}.hooks]]");
+        let (_, body) = original.split_once(&child).unwrap();
+        let body = body.split("[[").next().unwrap();
+        snapshot.push_str(&format!("[hooks.state.'{event}:0']\ntrusted_hash = 'keep'\n{child}{body}\n"));
+    }
+    // 启动时拼接两份各自合法的配置，重叠的 MCP 表触发分块合并。
+    snapshot.push_str("[mcp_servers.example]\ncommand = 'fixture'\n");
+    let context = "[mcp_servers.example]\nenabled = true";
+    let before: toml::Table = snapshot.parse().unwrap();
+    assert!(events.iter().all(|event| before["hooks"][*event].is_array()));
+    assert!(context.parse::<toml::Table>().is_ok());
+    let joined = [snapshot.trim(), context].join("\n\n");
+    assert!(joined.parse::<toml::Table>().is_err());
+    let normalized = normalize_config_text(&joined);
+    let doc: toml::Table = normalized.parse().unwrap();
+    assert_eq!(doc["mcp_servers"]["example"]["command"].as_str(), Some("fixture"));
+    assert_eq!(doc["mcp_servers"]["example"]["enabled"].as_bool(), Some(true));
+    for event in events {
+        let groups = doc["hooks"][event].as_array().expect("lost hook parent");
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+        let state = format!("{event}:0");
+        assert_eq!(doc["hooks"]["state"][state.as_str()]["trusted_hash"].as_str(), Some("keep"));
+    }
+    assert_eq!(sync_config_text(&normalized, exe, &events).unwrap(), normalized);
+}
+
+#[test]
+fn sync_writes_header_only_repairs_without_duplicating_actions() {
+    use codex_plus_core::extension_hooks::sync_config_text;
+
+    let exe = std::path::Path::new("fixture/codex-plus-plus.exe");
+    let events = ["Stop"];
+    let original = sync_config_text("[hooks]\n", exe, &events).unwrap();
+    let broken = original.replace("[[hooks.Stop]]", "");
+    let fixed = sync_config_text(&broken, exe, &events).unwrap();
+    let doc: toml::Table = fixed.parse().unwrap();
+    let groups = doc["hooks"]["Stop"].as_array().expect("missing Stop header");
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["hooks"].as_array().unwrap().len(), 1);
+    assert_eq!(sync_config_text(&fixed, exe, &events).unwrap(), fixed);
+}
+
+#[test]
+fn relay_writes_repaired_dispatch_groups_and_rejects_foreign_orphans() {
+    use codex_plus_core::extension_hooks::sync_config_text;
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let path = home.join("config.toml");
+    let exe = home.join("codex-plus-plus.exe");
+    let events = ["Stop", "PostModelRequest"];
+    let initial = sync_config_text("[hooks.state.'key']\ntrusted_hash = 'keep'\n", &exe, &events).unwrap();
+    std::fs::write(&path, &initial).unwrap();
+    let broken = initial.replace("[[hooks.Stop]]", "").replace("[[hooks.PostModelRequest]]", "");
+    for template in [broken.as_str(), "model = 'fixture'\n"] {
+        apply_relay_files_to_home(home, template, "{}").unwrap();
+        let written = std::fs::read_to_string(&path).unwrap();
+        let doc: toml::Table = written.parse().unwrap();
+        for event in events {
+            assert_eq!(doc["hooks"][event].as_array().unwrap().len(), 1);
+        }
+        assert_eq!(doc["hooks"]["state"]["key"]["trusted_hash"].as_str(), Some("keep"));
+        assert_eq!(sync_config_text(&written, &exe, &events).unwrap(), written);
+    }
+    let before = std::fs::read(&path).unwrap();
+    let auth = std::fs::read(home.join("auth.json")).unwrap();
+    let foreign = "[[hooks.Stop.hooks]]\ncommand = 'foreign'\n";
+    assert!(apply_relay_files_to_home(home, foreign, r#"{"fixture":true}"#).is_err());
+    assert_eq!(std::fs::read(path).unwrap(), before);
+    assert_eq!(std::fs::read(home.join("auth.json")).unwrap(), auth);
+}
+
 /// 把路径安全地写进 config.toml 的种子文本里。
 ///
 /// 不能直接塞进 basic string（双引号）：Windows 路径里的反斜杠在那里是转义引导符，
@@ -9928,4 +10017,104 @@ fn loading_settings_collapses_duplicated_worktree_preferences() {
     .unwrap();
     let settings = codex_plus_core::settings::SettingsStore::new(path).load().unwrap();
     assert_eq!(worktree_preferences(&settings.relay_profiles[0].config_contents).len(), 2);
+}
+
+#[test]
+fn inline_table_merge_common_config_preserves_other_features_keys() {
+    let profile = "features = { goals = false, shell_tool = true }\n";
+    let common = "sandbox_mode = \"workspace-write\"\n";
+    let merged = merge_common_config_into_config(profile, common).unwrap();
+    let parsed: toml::Value = toml::from_str(&merged).unwrap();
+    let features = parsed
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .expect("features table should exist");
+    assert_eq!(
+        features.get("goals").and_then(toml::Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        features.get("shell_tool").and_then(toml::Value::as_bool),
+        Some(true),
+        "merged config dropped sibling inline features key: {merged}"
+    );
+}
+
+#[test]
+fn inline_table_set_goals_preserves_siblings_and_clears_goals() {
+    let temp = tempfile::tempdir().unwrap();
+    let config_path = temp.path().join("config.toml");
+    std::fs::write(&config_path, "features = { shell_tool = true }\n").unwrap();
+
+    set_codex_goals_feature_in_home(temp.path(), true).unwrap();
+    let enabled_text = std::fs::read_to_string(&config_path).unwrap();
+    let enabled_doc: toml::Value = toml::from_str(&enabled_text).unwrap();
+    let enabled_features = enabled_doc["features"].as_table().unwrap();
+    assert_eq!(
+        enabled_features.get("goals").and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        enabled_features
+            .get("shell_tool")
+            .and_then(toml::Value::as_bool),
+        Some(true),
+        "enabling goals wiped inline sibling feature: {enabled_text}"
+    );
+
+    // 写回内联表后再关闭 goals，应移除 goals 并保留 shell_tool。
+    std::fs::write(
+        &config_path,
+        "features = { goals = true, shell_tool = true }\n",
+    )
+    .unwrap();
+    set_codex_goals_feature_in_home(temp.path(), false).unwrap();
+    let disabled_text = std::fs::read_to_string(&config_path).unwrap();
+    let disabled_doc: toml::Value = toml::from_str(&disabled_text).unwrap();
+    let disabled_features = disabled_doc["features"].as_table().unwrap();
+    assert!(
+        disabled_features.get("goals").is_none(),
+        "disabling goals left goals key in inline features: {disabled_text}"
+    );
+    assert_eq!(
+        disabled_features
+            .get("shell_tool")
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+}
+
+#[test]
+fn inline_table_clear_relay_config_removes_managed_provider_and_keeps_custom_one() {
+    let temp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        temp.path().join("config.toml"),
+        r#"model = "gpt-5"
+model_provider = "custom"
+model_providers = { custom = { name = "custom", wire_api = "responses", base_url = "https://relay.example.test/v1", experimental_bearer_token = "sk-test-redacted" }, custom1 = { name = "custom1", wire_api = "responses", base_url = "https://keep.example.test/v1" } }
+"#,
+    )
+    .unwrap();
+
+    clear_relay_config_to_home(temp.path()).unwrap();
+    let updated = std::fs::read_to_string(temp.path().join("config.toml")).unwrap();
+    let parsed: toml::Value = toml::from_str(&updated).unwrap();
+    let providers = parsed
+        .get("model_providers")
+        .and_then(toml::Value::as_table)
+        .expect("custom1 provider should remain");
+    assert!(
+        providers.get("custom").is_none(),
+        "managed inline provider was not removed: {updated}"
+    );
+    assert!(!updated.contains("https://relay.example.test/v1"));
+    assert!(!updated.contains("sk-test-redacted"));
+    assert_eq!(
+        providers
+            .get("custom1")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("base_url"))
+            .and_then(toml::Value::as_str),
+        Some("https://keep.example.test/v1")
+    );
 }
