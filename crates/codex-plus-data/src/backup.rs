@@ -392,7 +392,7 @@ impl BackupStore {
             if checked_entry(&path, false)?.is_none() {
                 return Ok(None);
             }
-            let backup: Value = serde_json::from_slice(&fs::read(path)?)?;
+            let mut backup: Value = serde_json::from_slice(&fs::read(path)?)?;
             ensure!(matches!(backup["version"].as_u64(), Some(1 | 2)), "unsupported backup version");
             ensure!(backup["token"].as_str() == Some(token), "backup token does not match manifest");
             let session_id = backup["session_id"].as_str().context("missing backup session ID")?;
@@ -404,10 +404,27 @@ impl BackupStore {
             let db_path = PathBuf::from(backup["source_db"].as_str().context("missing backup DB path")?);
             part.db_path = db_path.to_str().map(str::to_owned);
             ensure!(
-                db_path.is_absolute() && checked_entry(&db_path, false)?.is_some()
-                    && allowed_db_paths.iter().any(|path| path == &db_path),
+                db_path.is_absolute() && checked_entry(&db_path, false)?.is_some(),
                 "backup database is missing or not allowed"
             );
+            let allowed = allowed_db_paths.iter().find(|path| *path == &db_path);
+            #[cfg(windows)]
+            let allowed = allowed.or_else(|| {
+                use codex_plus_core::paths::strip_verbatim_prefix;
+
+                let normalized = strip_verbatim_prefix(&db_path);
+                let canonical = fs::canonicalize(&db_path).ok()?;
+                allowed_db_paths.iter().find(|path| {
+                    strip_verbatim_prefix(path) == normalized
+                        && checked_entry(path, false).is_ok_and(|entry| entry.is_some())
+                        && fs::canonicalize(path).is_ok_and(|resolved| resolved == canonical)
+                })
+            });
+            let allowed = allowed.context("backup database is missing or not allowed")?;
+            // 后续按发现的数据库路径分组，磁盘上的清单和展示路径保持原样。
+            if allowed != &db_path {
+                backup["source_db"] = serde_json::to_value(allowed)?;
+            }
             crate::storage::validate_restore_backup(&backup)?;
             if let Some(files) = backup["tables"]["__files"].as_array() {
                 for file in files {
