@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn identity_ignores_per_turn_codex_headers_but_keeps_originator() {
-        // #2783：轮次级的身份头每轮都变，不能让协商缓存每轮失效；originator 这类稳定头照常算进键。
+        // 已透传的轮次和父线程信息不参与协商缓存；originator 仍区分客户端。
         let body = serde_json::json!({"model":"one","tools":[{"type":"custom","name":"exec"}]});
         let client = reqwest::Client::new();
         let request = |turn: &str, originator: &str| {
@@ -291,8 +291,7 @@ mod tests {
                     "x-codex-turn-metadata",
                     format!("{{\"turn_id\":\"{turn}\"}}"),
                 )
-                .header("x-codex-window-id", format!("win:{turn}"))
-                .header("x-client-request-id", turn)
+                .header("x-codex-parent-thread-id", format!("parent:{turn}"))
                 .build()
                 .unwrap()
         };
