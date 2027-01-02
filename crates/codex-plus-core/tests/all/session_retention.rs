@@ -351,6 +351,7 @@ fn sqlite(path: &Path, schema: &str) {
 
 #[test]
 fn strict_discovery_scans_home_and_configured_sqlite_home() {
+    let _guard = super::common::global_state_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let home = root.join("home");
@@ -374,12 +375,20 @@ fn strict_discovery_scans_home_and_configured_sqlite_home() {
         &home.join("logs_2.sqlite"),
         "CREATE TABLE logs(message TEXT)",
     );
-    expected.sort();
-    assert_eq!(checked_session_db_paths_from_home(&home).unwrap(), expected);
+    // Windows 上主目录和配置目录的路径可能使用不同的前缀。
+    let mut actual: Vec<_> = checked_session_db_paths_from_home(&home)
+        .unwrap()
+        .into_iter()
+        .map(|path| fs::canonicalize(path).unwrap())
+        .collect();
+    actual.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 #[test]
 fn strict_discovery_rejects_corrupt_databases_and_ambiguous_layouts() {
+    let _guard = super::common::global_state_lock();
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let corrupt = root.join("corrupt");
